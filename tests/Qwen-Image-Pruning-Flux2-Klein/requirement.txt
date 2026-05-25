@@ -1,0 +1,20 @@
+torch==2.6.0
+torchvision==0.21.0
+torchmetrics==1.7.0
+torchaudio==2.6.0
+timm==1.0.15 
+webdataset==0.2.86 
+torchdata==0.7.1 
+braceexpand==0.1.7 
+tokenizers==0.22.0 
+accelerate==1.1.0
+# transformers>=4.51 is required for Qwen3ForCausalLM (Klein text encoder); 4.57.1 verified
+transformers==4.57.1
+# FLUX.2-Klein needs the local diffusers checkout with Flux2 support
+# (Flux2Transformer2DModel, AutoencoderKLFlux2, Flux2KleinPipeline).
+# The Klein scripts add /home/gtm/2026/mmdit_pruning/diffusers/src to sys.path,
+# so install that checkout in editable mode rather than the public release:
+#   pip install -e /home/gtm/2026/mmdit_pruning/diffusers
+bitsandbytes==0.45.5
+opencv-python==4.11.0.86
+safetensors
