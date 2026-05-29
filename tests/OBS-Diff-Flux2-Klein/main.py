@@ -242,7 +242,7 @@ def main():
         img = pipe(
             prompt="A cat holding a sign that says hello world",
             height=1024, width=1024,
-            num_inference_steps=25, guidance_scale=4.0,
+            num_inference_steps=4, guidance_scale=1.0,
             generator=torch.Generator("cuda").manual_seed(0),
         ).images[0]
         img.save(f"./eval_output/{args.demo_dir}")
@@ -250,11 +250,12 @@ def main():
 
     # ------------------------------------------------------------------
     # Save pruned transformer
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------------\
+    from safetensors.torch import save_file
     if args.save_model:
         os.makedirs(args.save_model, exist_ok=True)
-        save_path = os.path.join(args.save_model, "pruned_transformer.pth")
-        torch.save(pipe.transformer, save_path)
+        save_path = os.path.join(args.save_model, "pruned_transformer.safetensors")
+        save_file(pipe.transformer.state_dict(), save_path)
         print(f"Pruned transformer saved to {save_path}")
 
 

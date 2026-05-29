@@ -83,7 +83,7 @@ Identifies which blocks/intervals are safe to drop. Single blocks are the
 expected primary target (20 of them, individually more redundant).
 ```bash
 python script/block_scan_klein.py \
-    --model_path /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
+    --model_path /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B \
     --prompts_file ./benchmark_prompts.txt \
     --scan_mode both \
     --output_dir ./scan_results

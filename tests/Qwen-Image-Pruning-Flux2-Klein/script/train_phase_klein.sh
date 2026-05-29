@@ -12,14 +12,10 @@
 export CC=gcc
 export CXX=g++
 
-TEACHER="/home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B"
+TEACHER="/home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B"
 
-accelerate launch --config_file "accelerate_config.yaml" \
-    --machine_rank 0 \
-    --main_process_ip "127.0.0.1" \
-    --main_process_port 29001 \
-    --num_machines 1 \
-    --num_processes 1 \
+accelerate launch --config_file "/home/sr5/n.goutham/.cache/huggingface/accelerate/default_config.yaml" \
+    --num_processes 4 \
     script/train_phase_klein.py \
     --teacher_path "$TEACHER" \
     --layer_indexs_double "[]" \

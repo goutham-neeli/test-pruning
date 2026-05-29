@@ -7,7 +7,7 @@ import warnings
 warnings.filterwarnings("ignore", message=".*promote_options.*")
 warnings.filterwarnings("ignore", message=".*precompiled_charsmap.*")
 
-JOURNEYDB_SPLITS_DIR = "/home/gtm/journeyDB/splits"
+JOURNEYDB_SPLITS_DIR = "/home/sr5/n.goutham/S27/mmdit_pruning/test-pruning/JourneyDB/splits"
 GCC3M_TSV_PATH = "./data/Train_GCC-training_with_header.tsv"
 
 

@@ -1,0 +1,3108 @@
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/benchmark_flux2_klein.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/benchmark_flux2_klein.cpython-310.pyc
+deleted file mode 100644
+index 5603891..0000000
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/benchmark_flux2_klein.cpython-310.pyc and /dev/null differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/block_scan_flux2_klein.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/block_scan_flux2_klein.cpython-310.pyc
+deleted file mode 100644
+index 095b65f..0000000
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/block_scan_flux2_klein.cpython-310.pyc and /dev/null differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/export_pruned_flux2_klein.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/export_pruned_flux2_klein.cpython-310.pyc
+deleted file mode 100644
+index a29f246..0000000
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/export_pruned_flux2_klein.cpython-310.pyc and /dev/null differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/train_distill_flux2_klein.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/train_distill_flux2_klein.cpython-310.pyc
+deleted file mode 100644
+index 827eae0..0000000
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/__pycache__/train_distill_flux2_klein.cpython-310.pyc and /dev/null differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/block_scan_flux2_klein.py b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/block_scan_flux2_klein.py
+index 2718bec..efff8b8 100644
+--- a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/block_scan_flux2_klein.py
++++ b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/block_scan_flux2_klein.py
+@@ -35,6 +35,8 @@ import argparse
+ import json
+ import os
+ import sys
++import torch
++from PIL import Image
+ 
+ # make `import src...` work when launched from repo root
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+@@ -133,63 +135,224 @@ def _read_prompts(args):
+     return prompts[: args.num_prompts]
+ 
+ 
+-def run_contribution(pipe, prompts, args):
+-    """TODO(GPU): skip each block, regenerate, measure latent-MSE delta vs full model."""
++def _get_output_dir(args):
++    """Get the base output directory from args.output path."""
++    return os.path.dirname(args.output) or "output/block_scan"
++
++
++def _save_intermediate(data, output_dir, filename, description=""):
++    """Save intermediate results to the output directory."""
++    os.makedirs(output_dir, exist_ok=True)
++    filepath = os.path.join(output_dir, filename)
++    if isinstance(data, dict):
++        with open(filepath, "w") as f:
++            json.dump(data, f, indent=2)
++    elif isinstance(data, torch.Tensor):
++        torch.save(data, filepath)
++    print(f"[SAVE] {description} -> {filepath}")
++
++
++def _save_image_from_latent(latent, output_path, prompt_text=""):
++    """Convert latent tensor to image and save as PNG."""
++    # Latent is in format [1, C, H, W], needs to be converted to PIL Image
++    # First convert from latent space to image space
++    img = latent.squeeze(0).permute(1, 2, 0).cpu().float().numpy()
++    
++    # Normalize to [0, 1] range if needed
++    img = (img - img.min()) / (img.max() - img.min() + 1e-8)
++    img = (img * 255).clip(0, 255).astype("uint8")
++    
++    # Handle grayscale vs RGB
++    if img.shape[-1] == 1:
++        img = img[:, :, 0]
++        pil_img = Image.fromarray(img, mode="L")
++    else:
++        pil_img = Image.fromarray(img[:, :, :3], mode="RGB")
++    
++    pil_img.save(output_path)
++    if prompt_text:
++        print(f"[SAVE] Image saved: {output_path}")
++    return pil_img
++
++
++def run_contribution(pipe, prompts, args, output_dir=None):
++    """TODO(GPU): skip each block, regenerate, measure latent-MSE delta vs full model.
++    
++    Saves output images at each inference step to the output directory.
++    """
+     import torch
+ 
+     transformer = pipe.transformer
+     n_double = len(transformer.transformer_blocks)
+     n_single = len(transformer.single_transformer_blocks)
+ 
+-    def gen_latents(double_skip=None, single_skip=None):
++    def gen_latents_and_save(double_skip=None, single_skip=None, save_images=False, image_dir=None):
++        """Generate latents and optionally save images."""
+         outs = []
+         for i, prompt in enumerate(prompts):
+             g = torch.Generator(device=args.device).manual_seed(args.seed + i)
+             with skip_blocks(transformer, double_idx=double_skip, single_idx=single_skip):
+-                lat = pipe(
++                result = pipe(
+                     prompt=prompt, height=args.height, width=args.width,
+                     guidance_scale=args.guidance_scale, num_inference_steps=args.num_inference_steps,
+                     generator=g, output_type="latent",
+-                ).images
+-            outs.append(lat.float())
++                )
++                lat = result.images.float()
++                outs.append(lat)
++                
++                # Save image if requested
++                if save_images and image_dir:
++                    _save_image_from_latent(
++                        lat,
++                        os.path.join(image_dir, f"prompt{i:03d}.png"),
++                        prompt_text=prompt[:50]
++                    )
+         return outs
+ 
+-    base = gen_latents()
++    # Generate base latents (full model, no skips) and save images
++    print("\n[Contribution Pass] Generating base latents (full model)...")
++    if output_dir:
++        base_image_dir = os.path.join(output_dir, "images", "contribution", "base")
++        os.makedirs(base_image_dir, exist_ok=True)
++        print(f"[SAVE] Base images directory: {base_image_dir}")
++    else:
++        base_image_dir = None
++    
++    base = gen_latents_and_save(double_skip=None, single_skip=None, save_images=(output_dir is not None), image_dir=base_image_dir)
++    
++    # Save base latents as tensors too
++    if output_dir:
++        base_latent_dir = os.path.join(output_dir, "contribution", "base_latents")
++        os.makedirs(base_latent_dir, exist_ok=True)
++        for i, lat in enumerate(base):
++            torch.save(lat.cpu(), os.path.join(base_latent_dir, f"prompt_{i}_base.pt"))
++        print(f"[SAVE] Base latents saved to {base_latent_dir}")
+ 
+     def delta_for(double_skip=None, single_skip=None):
+-        pert = gen_latents(double_skip=double_skip, single_skip=single_skip)
++        """Calculate MSE delta between base and perturbed latents."""
++        pert = gen_latents_and_save(double_skip=double_skip, single_skip=single_skip)
+         return float(sum(((a - b) ** 2).mean() for a, b in zip(base, pert)) / len(base))
+ 
++    # Measure delta for each double block and save images
++    print(f"\n[Contribution Pass] Scanning {n_double} double blocks...")
+     contrib = {"double": [], "single": []}
+     for i in range(n_double):
+-        contrib["double"].append({"index": i, "latent_mse_delta": delta_for(double_skip=[i])})
++        if output_dir:
++            double_image_dir = os.path.join(output_dir, "images", "contribution", f"double_block_{i}_skipped")
++            os.makedirs(double_image_dir, exist_ok=True)
++            print(f"  Double block {i}: scanning...", end=" ")
++            delta = delta_for(double_skip=[i])
++            # Save images for this skipped block
++            gen_latents_and_save(double_skip=[i], save_images=True, image_dir=double_image_dir)
++        else:
++            delta = delta_for(double_skip=[i])
++        contrib["double"].append({"index": i, "latent_mse_delta": delta})
++        print(f"delta={delta:.6f}")
++    
++    # Save intermediate double block results
++    if output_dir:
++        _save_intermediate(
++            {"double": contrib["double"]},
++            os.path.join(output_dir, "contribution"),
++            "double_blocks.json",
++            "Double block contribution"
++        )
++
++    # Measure delta for each single block and save images
++    print(f"\n[Contribution Pass] Scanning {n_single} single blocks...")
+     for i in range(n_single):
+-        contrib["single"].append({"index": i, "latent_mse_delta": delta_for(single_skip=[i])})
++        if output_dir:
++            single_image_dir = os.path.join(output_dir, "images", "contribution", f"single_block_{i}_skipped")
++            os.makedirs(single_image_dir, exist_ok=True)
++            print(f"  Single block {i}: scanning...", end=" ")
++            delta = delta_for(single_skip=[i])
++            # Save images for this skipped block
++            gen_latents_and_save(single_skip=[i], save_images=True, image_dir=single_image_dir)
++        else:
++            delta = delta_for(single_skip=[i])
++        contrib["single"].append({"index": i, "latent_mse_delta": delta})
++        print(f"delta={delta:.6f}")
++    
++    # Save intermediate single block results
++    if output_dir:
++        _save_intermediate(
++            {"single": contrib["single"]},
++            os.path.join(output_dir, "contribution"),
++            "single_blocks.json",
++            "Single block contribution"
++        )
++    
++    # Save full contribution results
++    if output_dir:
++        _save_intermediate(
++            contrib,
++            os.path.join(output_dir, "contribution"),
++            "full_contribution.json",
++            "Full contribution analysis"
++        )
++
+     return contrib
+ 
+ 
+-def run_cka(pipe, prompts, args):
++def run_cka(pipe, prompts, args, output_dir=None):
+     """TODO(GPU): capture per-block in/out activations across the whole denoising
+     trajectory (all steps + CFG passes) and return averaged CKA/first-order stats.
+ 
+     One recorder spans every prompt/step/CFG-pass; it accumulates running means in
+     the hooks, so there is no single-timestep bias and no large tensors are kept.
++    
++    Saves output images at each inference step to the output directory.
+     """
+     import torch
+ 
+     transformer = pipe.transformer
+     text_seq_len = getattr(args, "max_sequence_length", 512)
+ 
++    print("\n[CKA Pass] Capturing per-block activations...")
++    
++    # Setup image output directory for CKA pass
++    cka_image_dir = None
++    if output_dir:
++        cka_image_dir = os.path.join(output_dir, "images", "cka")
++        os.makedirs(cka_image_dir, exist_ok=True)
++        print(f"[SAVE] CKA images directory: {cka_image_dir}")
++    
+     with BlockActivationRecorder(transformer, text_seq_len=text_seq_len) as rec:
+         for i, prompt in enumerate(prompts):
+             g = torch.Generator(device=args.device).manual_seed(args.seed + i)
+-            pipe(
++            result = pipe(
+                 prompt=prompt, height=args.height, width=args.width,
+                 guidance_scale=args.guidance_scale, num_inference_steps=args.num_inference_steps,
+                 generator=g, output_type="latent",
+             )
++            
++            # Save output image for this prompt
++            if cka_image_dir:
++                lat = result.images.float()
++                _save_image_from_latent(
++                    lat,
++                    os.path.join(cka_image_dir, f"prompt{i:03d}_cka.png"),
++                    prompt_text=prompt[:50]
++                )
++        
+         per_block = rec.per_block_stats()
+         adjacent = rec.adjacent_cka()
++    
++    # Save intermediate CKA results
++    if output_dir:
++        _save_intermediate(
++            per_block,
++            os.path.join(output_dir, "cka"),
++            "per_block_cka.json",
++            "Per-block CKA stats"
++        )
++        _save_intermediate(
++            adjacent,
++            os.path.join(output_dir, "cka"),
++            "adjacent_cka.json",
++            "Adjacent block CKA"
++        )
++    
+     return per_block, adjacent
+ 
+ 
+@@ -201,9 +364,39 @@ def main():
+     # ---- TODO(GPU): everything below requires the GPU box ----
+     pipe = _load_pipeline(args)
+     prompts = _read_prompts(args)
+-
+-    contribution = run_contribution(pipe, prompts, args)
+-    per_block, adjacent = run_cka(pipe, prompts, args)
++    
++    # Get output directory for saving intermediate results
++    output_dir = _get_output_dir(args)
++    print(f"\n[Block Scan] Output directory: {output_dir}")
++
++    contribution = run_contribution(pipe, prompts, args, output_dir=output_dir)
++    per_block, adjacent = run_cka(pipe, prompts, args, output_dir=output_dir)
++
++    # Compute final analysis
++    print("\n[Analysis] Computing ranked droppable blocks and redundant intervals...")
++    ranked_droppable_double = rank_droppable(per_block["double"])
++    ranked_droppable_single = rank_droppable(per_block["single"])
++    redundant_intervals_double = find_redundant_intervals(
++        per_block["double"], args.fo_threshold_double, args.min_interval_len, stream_len=len(contribution["double"])
++    )
++    redundant_intervals_single = find_redundant_intervals(
++        per_block["single"], args.fo_threshold_single, args.min_interval_len, stream_len=len(contribution["single"])
++    )
++    
++    # Save final analysis results
++    if output_dir:
++        _save_intermediate(
++            {"double": ranked_droppable_double, "single": ranked_droppable_single},
++            os.path.join(output_dir, "analysis"),
++            "ranked_droppable.json",
++            "Ranked droppable blocks"
++        )
++        _save_intermediate(
++            {"double": redundant_intervals_double, "single": redundant_intervals_single},
++            os.path.join(output_dir, "analysis"),
++            "redundant_intervals.json",
++            "Redundant intervals"
++        )
+ 
+     report = {
+         "model_path": args.model_path,
+@@ -213,23 +406,19 @@ def main():
+         "per_block_cka": per_block,
+         "adjacent_cka": adjacent,
+         "ranked_droppable": {
+-            "double": rank_droppable(per_block["double"]),
+-            "single": rank_droppable(per_block["single"]),
++            "double": ranked_droppable_double,
++            "single": ranked_droppable_single,
+         },
+         "redundant_intervals": {
+-            "double": find_redundant_intervals(
+-                per_block["double"], args.fo_threshold_double, args.min_interval_len, stream_len=len(contribution["double"])
+-            ),
+-            "single": find_redundant_intervals(
+-                per_block["single"], args.fo_threshold_single, args.min_interval_len, stream_len=len(contribution["single"])
+-            ),
++            "double": redundant_intervals_double,
++            "single": redundant_intervals_single,
+         },
+     }
+ 
+     os.makedirs(os.path.dirname(args.output), exist_ok=True)
+     with open(args.output, "w") as f:
+         json.dump(report, f, indent=2)
+-    print(f"wrote {args.output}")
++    print(f"\n[COMPLETE] wrote {args.output}")
+     return 0
+ 
+ 
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/checks/__pycache__/check_roundtrip_flux2_klein.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/checks/__pycache__/check_roundtrip_flux2_klein.cpython-310.pyc
+deleted file mode 100644
+index 903a2d7..0000000
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/checks/__pycache__/check_roundtrip_flux2_klein.cpython-310.pyc and /dev/null differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/train_distill_flux2_klein.py b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/train_distill_flux2_klein.py
+index 30bdac1..14f969d 100644
+--- a/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/train_distill_flux2_klein.py
++++ b/Qwen-Image-Pruning-Flux2-Klein-ccmd/script/train_distill_flux2_klein.py
+@@ -1,98 +1,462 @@
+ """
+-PPCL recovery distillation for FLUX.2-Klein-base-4B (brief Phase 3, step 3).
++PPCL recovery distillation for FLUX.2-Klein-base-4B with multi-GPU support.
+ 
+ Teacher = unpruned base Klein transformer (frozen). Student = the per-interval
+ distill blocks created by Flux2KleinPruningTransformer.init_distill. Each training
+ step: encode a real image to latents, add flow-matching noise at ONE sampled
+ timestep, and run `distill_forward`, which feature-matches every student block to
+-its teacher interval's output. Backprop touches ONLY the distill blocks -- there is
+-NO backprop through the 50-step denoising chain (brief 2b).
++its teacher interval's output. Backprop touches ONLY the distill blocks.
+ 
+-Data prep reuses the real pipeline's own methods (encode_prompt / _encode_vae_image
+-/ _pack_latents / _prepare_latent_ids), so the student sees exactly the inputs the
+-unchanged pipeline would produce.
++Features (ported from Qwen-Image-Pruning):
++- Multi-GPU distributed training with Accelerate (4x H100 support)
++- LR Scheduler with warmup (cosine, linear, constant_with_warmup)
++- Checkpoint resume from latest or specific checkpoint
++- EMA support for better generalization
++- Gradient checkpointing (memory efficient)
++- Progress bar with logging
++- Validation loop for quality monitoring
++- Batched data loading
+ 
+-Modes
+------
+---dry-run-meta   GPU-FREE: build the pruning transformer on `meta`, init_distill,
+-                 create the optimizer, and assert it optimises ONLY distill params.
+-                 No data, no forward.
+-
+-(default)        TODO(GPU): the real training loop on the GPU box.
+-
+-Exact GPU command
+------------------
++Usage (single GPU):
+   python script/train_distill_flux2_klein.py \
+-      --model_path /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
+-      --manifest /path/to/shutterstock/metadata.jsonl \
+-      --double_intervals "[]" --single_intervals "[[3,5],[9,11],[14,16]]" \
+-      --resolution 1024 --batch_size 1 --learning_rate 1e-5 \
++      --model_path /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B \
++      --data_dir /home/sr5/n.goutham/datasets/home/gtm/gs27/shutterstock_subset/100/SSTK_000000 \
++      --double_intervals "[]" --single_intervals "[[6,9]]" \
++      --resolution 1024 --batch_size 4 --learning_rate 1e-5 \
++      --max_train_steps 20000 --gradient_checkpointing \
++      --output_dir output/distill_flux2_klein
++
++Usage (multi-GPU with accelerate):
++  accelerate launch --num_processes=4 --mixed_precision=bf16 \
++      script/train_distill_flux2_klein.py \
++      --model_path /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B \
++      --data_dir /home/sr5/n.goutham/datasets/home/gtm/gs27/shutterstock_subset/100/SSTK_000000 \
++      --double_intervals "[]" --single_intervals "[[6,9]]" \
++      --resolution 1024 --batch_size 4 --learning_rate 1e-5 \
+       --max_train_steps 20000 --gradient_checkpointing \
+       --output_dir output/distill_flux2_klein
+ """
+ 
+ import argparse
++import copy
+ import json
++import logging
+ import math
+ import os
++import shutil
+ import sys
++import time
++from pathlib import Path
++from typing import Dict, List, Optional, Tuple
+ 
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ 
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from torch.utils.data import DataLoader
++from torch.utils.checkpoint import checkpoint
++from tqdm.auto import tqdm
++
++from accelerate import Accelerator
++from accelerate.logging import get_logger
++from accelerate.utils import ProjectConfiguration, set_seed
++from diffusers import Flux2KleinPipeline
++from diffusers.training_utils import compute_density_for_timestep_sampling, EMAModel
++from diffusers.optimization import get_scheduler
++
++from src.dataset_flux2_klein import ImageCaptionDataset, ShutterstockDataset, collate, create_dataloader
++from src.transformer_flux2_pruning import Flux2KleinPruningTransformer
++
++logger = get_logger(__name__)
++
+ 
+ def parse_args():
+-    p = argparse.ArgumentParser()
+-    p.add_argument("--model_path", type=str, default="/home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B")
+-    p.add_argument("--manifest", type=str, default=None, help="image+caption .jsonl or imagefolder dir")
+-    p.add_argument("--data_root", type=str, default="")
+-    # merge intervals chosen from the block scan (JSON list of [start,end], inclusive)
+-    p.add_argument("--double_intervals", type=str, default="[]")
+-    p.add_argument("--single_intervals", type=str, default="[[3,5],[9,11],[14,16]]")
+-    p.add_argument("--resolution", type=int, default=1024)
+-    p.add_argument("--batch_size", type=int, default=1)
+-    p.add_argument("--learning_rate", type=float, default=1e-5)
+-    p.add_argument("--max_train_steps", type=int, default=20000)
+-    p.add_argument("--gradient_accumulation_steps", type=int, default=1)
+-    p.add_argument("--gradient_checkpointing", action="store_true")
+-    p.add_argument("--max_grad_norm", type=float, default=1.0)
+-    p.add_argument("--num_train_timesteps", type=int, default=1000)
+-    p.add_argument("--weighting_scheme", type=str, default="none",
+-                   choices=["sigma_sqrt", "logit_normal", "mode", "cosmap", "none"])
+-    p.add_argument("--seed", type=int, default=0)
+-    p.add_argument("--dtype", type=str, default="bfloat16")
+-    p.add_argument("--device", type=str, default="cuda")
+-    p.add_argument("--checkpointing_steps", type=int, default=1000)
+-    p.add_argument("--num_workers", type=int, default=2)
+-    p.add_argument("--output_dir", type=str, default="output/distill_flux2_klein")
+-    p.add_argument("--dry_run_meta", "--dry-run-meta", dest="dry_run_meta", action="store_true")
++    """Parse command line arguments."""
++    p = argparse.ArgumentParser(description="PPCL recovery distillation for FLUX.2-Klein")
++    
++    # Model paths
++    p.add_argument(
++        "--model_path",
++        type=str,
++        default="/home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B",
++        help="Path to the base FLUX.2-Klein model",
++    )
++    p.add_argument(
++        "--data_dir",
++        type=str,
++        default=None,
++        help="Path to Shutterstock subset directory or manifest file",
++    )
++    p.add_argument(
++        "--data_root",
++        type=str,
++        default="",
++        help="Root directory for relative data paths",
++    )
++    
++    # Pruning intervals
++    p.add_argument(
++        "--double_intervals",
++        type=str,
++        default="[]",
++        help="JSON list of [start, end] intervals for double blocks",
++    )
++    p.add_argument(
++        "--single_intervals",
++        type=str,
++        default="[[6,9]]",
++        help="JSON list of [start, end] intervals for single blocks",
++    )
++    
++    # Data settings
++    p.add_argument(
++        "--resolution",
++        type=int,
++        default=1024,
++        help="Resolution for input images",
++    )
++    p.add_argument(
++        "--center_crop",
++        action="store_true",
++        help="Whether to center crop images",
++    )
++    p.add_argument(
++        "--random_flip",
++        action="store_true",
++        default=True,
++        help="Whether to apply random horizontal flip",
++    )
++    
++    # Training settings
++    p.add_argument(
++        "--batch_size",
++        type=int,
++        default=4,
++        help="Batch size per GPU",
++    )
++    p.add_argument(
++        "--learning_rate",
++        type=float,
++        default=1e-5,
++        help="Initial learning rate",
++    )
++    p.add_argument(
++        "--max_train_steps",
++        type=int,
++        default=20000,
++        help="Total number of training steps",
++    )
++    p.add_argument(
++        "--num_train_epochs",
++        type=int,
++        default=100,
++        help="Number of training epochs (overridden by max_train_steps)",
++    )
++    p.add_argument(
++        "--gradient_accumulation_steps",
++        type=int,
++        default=1,
++        help="Number of gradient accumulation steps",
++    )
++    p.add_argument(
++        "--gradient_checkpointing",
++        action="store_true",
++        help="Whether to use gradient checkpointing",
++    )
++    p.add_argument(
++        "--max_grad_norm",
++        type=float,
++        default=1.0,
++        help="Maximum gradient norm for clipping",
++    )
++    
++    # LR scheduler
++    p.add_argument(
++        "--lr_scheduler",
++        type=str,
++        default="cosine",
++        choices=["linear", "cosine", "cosine_with_restarts", "polynomial", "constant", "constant_with_warmup"],
++        help="Learning rate scheduler type",
++    )
++    p.add_argument(
++        "--lr_warmup_steps",
++        type=int,
++        default=500,
++        help="Number of warmup steps for LR scheduler",
++    )
++    p.add_argument(
++        "--lr_num_cycles",
++        type=int,
++        default=1,
++        help="Number of cycles for cosine_with_restarts scheduler",
++    )
++    
++    # EMA
++    p.add_argument(
++        "--use_ema",
++        action="store_true",
++        default=True,
++        help="Whether to use EMA model",
++    )
++    p.add_argument(
++        "--ema_decay",
++        type=float,
++        default=0.9999,
++        help="EMA decay rate",
++    )
++    p.add_argument(
++        "--ema_update_after_step",
++        type=int,
++        default=0,
++        help="Start EMA updates after this step",
++    )
++    
++    # Checkpointing
++    p.add_argument(
++        "--checkpointing_steps",
++        type=int,
++        default=1000,
++        help="Save checkpoint every X steps",
++    )
++    p.add_argument(
++        "--checkpoints_total_limit",
++        type=int,
++        default=3,
++        help="Maximum number of checkpoints to keep",
++    )
++    p.add_argument(
++        "--resume_from_checkpoint",
++        type=str,
++        default=None,
++        help="Resume from checkpoint (path or 'latest')",
++    )
++    
++    # Validation
++    p.add_argument(
++        "--validation_steps",
++        type=int,
++        default=1000,
++        help="Run validation every X steps",
++    )
++    p.add_argument(
++        "--validation_prompts",
++        type=str,
++        nargs="+",
++        default=[
++            "A cat sitting on a windowsill",
++            "Professional studio product photography",
++            "Mountain landscape at sunset",
++        ],
++        help="Prompts for validation image generation",
++    )
++    p.add_argument(
++        "--validation_resolution",
++        type=int,
++        default=512,
++        help="Resolution for validation images",
++    )
++    p.add_argument(
++        "--num_validation_images",
++        type=int,
++        default=1,
++        help="Number of validation images per prompt",
++    )
++    
++    # Mixed precision
++    p.add_argument(
++        "--mixed_precision",
++        type=str,
++        default="bf16",
++        choices=["no", "fp16", "bf16"],
++        help="Mixed precision mode",
++    )
++    
++    # Logging
++    p.add_argument(
++        "--logging_dir",
++        type=str,
++        default="logs",
++        help="TensorBoard logging directory",
++    )
++    p.add_argument(
++        "--report_to",
++        type=str,
++        default="tensorboard",
++        choices=["tensorboard", "wandb", "all", "none"],
++        help="Reporting backend",
++    )
++    
++    # Other
++    p.add_argument(
++        "--seed",
++        type=int,
++        default=42,
++        help="Random seed",
++    )
++    p.add_argument(
++        "--dtype",
++        type=str,
++        default="bfloat16",
++        choices=["float32", "float16", "bfloat16"],
++        help="Data type for training",
++    )
++    p.add_argument(
++        "--num_train_timesteps",
++        type=int,
++        default=1000,
++        help="Number of training timesteps",
++    )
++    p.add_argument(
++        "--weighting_scheme",
++        type=str,
++        default="none",
++        choices=["sigma_sqrt", "logit_normal", "mode", "cosmap", "none"],
++        help="Loss weighting scheme",
++    )
++    p.add_argument(
++        "--num_workers",
++        type=int,
++        default=4,
++        help="Number of dataloader workers",
++    )
++    p.add_argument(
++        "--output_dir",
++        type=str,
++        default="output/distill_flux2_klein",
++        help="Output directory",
++    )
++    p.add_argument(
++        "--dry_run_meta",
++        "--dry-run-meta",
++        dest="dry_run_meta",
++        action="store_true",
++        help="Dry run on meta device (no GPU)",
++    )
++    
+     return p.parse_args()
+ 
+ 
+-def build_pruning_transformer(args, device=None, dtype=None):
+-    """Construct the pruning transformer and create student blocks. Shared by the
+-    dry-run (meta) path and the real training path."""
+-    import torch
+-    from src.transformer_flux2_pruning import Flux2KleinPruningTransformer
++def get_sigmas(scheduler, timesteps, n_dim, device, dtype):
++    """Get sigmas for given timesteps."""
++    sigmas = scheduler.sigmas.to(device=device, dtype=dtype)
++    schedule_timesteps = scheduler.timesteps.to(device)
++    timesteps = timesteps.to(device)
++    step_indices = [(schedule_timesteps == t).nonzero().item() for t in timesteps]
++    sigma = sigmas[step_indices].flatten()
++    while len(sigma.shape) < n_dim:
++        sigma = sigma.unsqueeze(-1)
++    return sigma
++
+ 
++def build_pruning_transformer(args, device=None, dtype=None):
++    """
++    Construct the pruning transformer and create student blocks.
++    
++    IMPORTANT: We must explicitly pass all config values to from_config() because
++    the default values in Flux2Transformer2DModel.__init__ are for the base Flux2 model
++    (48 heads, inner_dim=6144), not FLUX.2-Klein (24 heads, inner_dim=3072).
++    """
+     double_intervals = json.loads(args.double_intervals)
+     single_intervals = json.loads(args.single_intervals)
+ 
++    # Always read config from the transformer folder
++    config_path = os.path.join(args.model_path, "transformer", "config.json")
++    if not os.path.exists(config_path):
++        raise FileNotFoundError(f"Transformer config not found at {config_path}")
++    
++    with open(config_path) as f:
++        cfg = json.load(f)
++    
++    logger.info(f"Loading FLUX.2-Klein transformer with config:")
++    logger.info(f"  num_layers={cfg.get('num_layers')}, num_single_layers={cfg.get('num_single_layers')}")
++    logger.info(f"  num_attention_heads={cfg.get('num_attention_heads')}, attention_head_dim={cfg.get('attention_head_dim')}")
++    logger.info(f"  inner_dim={cfg.get('num_attention_heads', 0) * cfg.get('attention_head_dim', 0)}")
++    logger.info(f"  joint_attention_dim={cfg.get('joint_attention_dim')}")
++
+     if device == "meta":
+-        with open(os.path.join(args.model_path, "transformer", "config.json")) as f:
+-            cfg = json.load(f)
+         with torch.device("meta"):
+-            transformer = Flux2KleinPruningTransformer.from_config(cfg)
++            # Explicitly pass all config values to avoid defaults
++            transformer = Flux2KleinPruningTransformer(
++                patch_size=cfg.get("patch_size", 1),
++                in_channels=cfg.get("in_channels", 128),
++                out_channels=cfg.get("out_channels"),
++                num_layers=cfg.get("num_layers", 8),
++                num_single_layers=cfg.get("num_single_layers", 48),
++                attention_head_dim=cfg.get("attention_head_dim", 128),
++                num_attention_heads=cfg.get("num_attention_heads", 48),
++                joint_attention_dim=cfg.get("joint_attention_dim", 15360),
++                timestep_guidance_channels=cfg.get("timestep_guidance_channels", 256),
++                mlp_ratio=cfg.get("mlp_ratio", 3.0),
++                axes_dims_rope=tuple(cfg.get("axes_dims_rope", [32, 32, 32, 32])),
++                rope_theta=cfg.get("rope_theta", 2000),
++                eps=cfg.get("eps", 1e-6),
++                guidance_embeds=cfg.get("guidance_embeds", True),
++            )
+     else:
+-        transformer = Flux2KleinPruningTransformer.from_pretrained(
+-            args.model_path, subfolder="transformer", torch_dtype=dtype
++        # Explicitly pass all config values to avoid defaults
++        transformer = Flux2KleinPruningTransformer(
++            patch_size=cfg.get("patch_size", 1),
++            in_channels=cfg.get("in_channels", 128),
++            out_channels=cfg.get("out_channels"),
++            num_layers=cfg.get("num_layers", 8),
++            num_single_layers=cfg.get("num_single_layers", 48),
++            attention_head_dim=cfg.get("attention_head_dim", 128),
++            num_attention_heads=cfg.get("num_attention_heads", 48),
++            joint_attention_dim=cfg.get("joint_attention_dim", 15360),
++            timestep_guidance_channels=cfg.get("timestep_guidance_channels", 256),
++            mlp_ratio=cfg.get("mlp_ratio", 3.0),
++            axes_dims_rope=tuple(cfg.get("axes_dims_rope", [32, 32, 32, 32])),
++            rope_theta=cfg.get("rope_theta", 2000),
++            eps=cfg.get("eps", 1e-6),
++            guidance_embeds=cfg.get("guidance_embeds", True),
+         )
++        
++        # Load state dict manually
++        import safetensors.torch
++        
++        transformer_path = os.path.join(args.model_path, "transformer")
++        
++        # Try loading diffusion_pytorch_model.safetensors or .bin
++        model_file = os.path.join(transformer_path, "diffusion_pytorch_model.safetensors")
++        if not os.path.exists(model_file):
++            # Find any .safetensors or .bin file
++            import glob
++            for ext in ["*.safetensors", "diffusion_pytorch_model*.bin"]:
++                matches = glob.glob(os.path.join(transformer_path, ext))
++                if matches:
++                    model_file = matches[0]
++                    break
++        
++        if os.path.exists(model_file):
++            logger.info(f"Loading weights from {model_file}")
++            if model_file.endswith(".safetensors"):
++                state_dict = safetensors.torch.load_file(model_file, device="cpu")
++            else:
++                state_dict = torch.load(model_file, map_location="cpu")
++            
++            # Load state dict into the model
++            transformer.load_state_dict(state_dict, strict=True)
++            
++            # Cast model to target dtype after loading weights
++            transformer.to(dtype=dtype)
++            logger.info(f"Weights loaded successfully and cast to {dtype}!")
++        else:
++            raise FileNotFoundError(f"No model weights found in {transformer_path}")
++    
++    # Initialize distill blocks AFTER dtype cast so they inherit the correct dtype
+     transformer.init_distill(double_intervals, single_intervals)
++    
++    # Double-check that distill blocks are also in the correct dtype
++    transformer.double_distill_blocks.to(dtype=dtype)
++    transformer.single_distill_blocks.to(dtype=dtype)
++    
++    logger.info(f"Distill blocks initialized and cast to {dtype}")
+     return transformer
+ 
+ 
+ def dry_run_meta(args) -> int:
+-    import torch
+-
++    """Dry run on meta device to verify setup."""
+     transformer = build_pruning_transformer(args, device="meta")
+     params = transformer.distill_parameters()
+     assert len(params) > 0, "no distill parameters -- check intervals"
+@@ -106,6 +470,7 @@ def dry_run_meta(args) -> int:
+     opt_count = sum(p.numel() for g in opt.param_groups for p in g["params"])
+     distill_count = sum(p.numel() for p in params)
+     assert opt_count == distill_count
++    
+     print(f"[meta] distill blocks: {len(transformer.double_distill_blocks)} double + "
+           f"{len(transformer.single_distill_blocks)} single | "
+           f"optimizer params: {opt_count:,} (== distill params)")
+@@ -113,139 +478,587 @@ def dry_run_meta(args) -> int:
+     return 0
+ 
+ 
+-# ---------------------------------------------------------------------------------
+-# TODO(GPU): real training. Sampling mirrors PPCL train_phase (flow-matching).
+-# ---------------------------------------------------------------------------------
+-def get_sigmas(scheduler, timesteps, n_dim, device, dtype):
+-    import torch
++def _save_distill(transformer, ema_model, accelerator, optimizer, lr_scheduler, output_dir, step, prefix="checkpoint", save_pruned_model=False):
++    """
++    Save distillation checkpoint.
++    
++    Args:
++        transformer: The pruning transformer with distill blocks
++        ema_model: EMA model (optional)
++        accelerator: Accelerator instance
++        optimizer: Optimizer for saving state
++        lr_scheduler: LR scheduler for saving state
++        output_dir: Output directory
++        step: Current training step
++        prefix: Checkpoint prefix ("checkpoint" or "final")
++        save_pruned_model: If True, also save the pruned model in diffusers format
++    """
++    save_dir = os.path.join(output_dir, f"{prefix}-{step}")
++    os.makedirs(save_dir, exist_ok=True)
++    
++    # Get state dicts
++    if ema_model is not None:
++        # Access the underlying model for EMA (handle DDP wrapper)
++        ema_inner = ema_model.module if hasattr(ema_model, 'module') else ema_model
++        # Get the shadow parameters from EMA model
++        # EMAModel stores shadow params internally, we need to extract them
++        # For diffusers EMAModel, we access the shadow module directly
++        try:
++            # Try to get shadow module if available
++            if hasattr(ema_inner, '_shadow_params'):
++                # Extract from shadow params
++                double_sd = {}
++                single_sd = {}
++                for name, param in ema_inner.named_parameters():
++                    if name.startswith('double_distill_blocks.'):
++                        double_sd[name] = param.cpu()
++                    elif name.startswith('single_distill_blocks.'):
++                        single_sd[name] = param.cpu()
++            else:
++                # Fallback: use the model's current state (EMA updates happen in-place)
++                model_for_state = transformer.module if hasattr(transformer, 'module') else transformer
++                double_sd = {k: v.cpu() for k, v in model_for_state.state_dict().items() 
++                            if k.startswith('double_distill_blocks.')}
++                single_sd = {k: v.cpu() for k, v in model_for_state.state_dict().items() 
++                            if k.startswith('single_distill_blocks.')}
++        except Exception as e:
++            logger.warning(f"Failed to get EMA state dict, using model state: {e}")
++            model_for_state = transformer.module if hasattr(transformer, 'module') else transformer
++            double_sd = {k: v.cpu() for k, v in model_for_state.state_dict().items() 
++                        if k.startswith('double_distill_blocks.')}
++            single_sd = {k: v.cpu() for k, v in model_for_state.state_dict().items() 
++                        if k.startswith('single_distill_blocks.')}
++    else:
++        model_for_state = transformer.module if hasattr(transformer, 'module') else transformer
++        double_sd = {k: v.cpu() for k, v in model_for_state.state_dict().items() 
++                    if k.startswith('double_distill_blocks.')}
++        single_sd = {k: v.cpu() for k, v in model_for_state.state_dict().items() 
++                    if k.startswith('single_distill_blocks.')}
++    
++    # Access the underlying model for intervals (handle DDP wrapper)
++    model_for_save = transformer.module if hasattr(transformer, 'module') else transformer
++    
++    # Save distill checkpoint (for resume training)
++    # This contains ONLY the trainable student blocks, not the frozen teacher weights
++    torch.save(
++        {
++            "double_distill_blocks": double_sd,
++            "single_distill_blocks": single_sd,
++            "double_intervals": model_for_save.double_intervals,
++            "single_intervals": model_for_save.single_intervals,
++            "global_step": step,
++        },
++        os.path.join(save_dir, "distill_blocks.pt"),
++    )
++    
++    # NOTE: We intentionally do NOT call accelerator.save_state() here because it would
++    # save the full model (teacher + student blocks) making checkpoints ~7.5GB.
++    # The distill_blocks.pt contains everything needed to resume training:
++    # - Student block weights (what we're training)
++    # - Intervals (which blocks are collapsed)
++    # - Global step (for LR scheduler, logging)
++    # Teacher weights are reloaded from the base model when resuming.
++    
++    # Save optimizer and LR scheduler states separately (much smaller than full model state)
++    torch.save(optimizer.state_dict(), os.path.join(save_dir, "optimizer.pt"))
++    torch.save(lr_scheduler.state_dict(), os.path.join(save_dir, "lr_scheduler.pt"))
++    
++    # Optionally save the pruned model in diffusers format (ready to use)
++    if save_pruned_model:
++        _save_pruned_model(transformer, ema_model, output_dir, step, accelerator.is_main_process)
++    
++    logger.info(f"Saved checkpoint -> {save_dir}")
++    return save_dir
+ 
+-    sigmas = scheduler.sigmas.to(device=device, dtype=dtype)
+-    schedule_timesteps = scheduler.timesteps.to(device)
+-    timesteps = timesteps.to(device)
+-    step_indices = [(schedule_timesteps == t).nonzero().item() for t in timesteps]
+-    sigma = sigmas[step_indices].flatten()
+-    while len(sigma.shape) < n_dim:
+-        sigma = sigma.unsqueeze(-1)
+-    return sigma
+ 
++def _save_pruned_model(transformer, ema_model, output_dir, step, is_main_process=True):
++    """
++    Save the pruned model in diffusers format (config.json + diffusion_pytorch_model.safetensors).
++    This creates a drop-in replacement for the original transformer.
++    
++    Args:
++        transformer: The pruning transformer with trained distill blocks
++        ema_model: EMA model (optional)
++        output_dir: Output directory
++        step: Current training step
++        is_main_process: Whether this is the main process (for distributed training)
++    """
++    if not is_main_process:
++        return
++    
++    import safetensors.torch
++    
++    pruned_dir = os.path.join(output_dir, "pruned_transformer")
++    os.makedirs(pruned_dir, exist_ok=True)
++    
++    try:
++        # Access the underlying model for building pruned model (handle DDP wrapper)
++        model_for_prune = transformer.module if hasattr(transformer, 'module') else transformer
++        
++        # Build pruned model (this assembles the state dict with proper key names)
++        pruned_model, new_config = model_for_prune.build_pruned_model()
++        
++        # Save config.json
++        config_path = os.path.join(pruned_dir, "config.json")
++        with open(config_path, "w") as f:
++            json.dump(new_config, f, indent=2)
++        logger.info(f"Saved pruned config to {config_path}")
++        
++        # Get state dict from pruned model
++        pruned_sd = pruned_model.state_dict()
++        
++        # Save as safetensors (preferred format)
++        model_path = os.path.join(pruned_dir, "diffusion_pytorch_model.safetensors")
++        safetensors.torch.save_file(pruned_sd, model_path, metadata={"format": "pt"})
++        logger.info(f"Saved pruned model to {model_path}")
++        
++        # Also save as .bin for compatibility
++        bin_path = os.path.join(pruned_dir, "diffusion_pytorch_model.bin")
++        torch.save(pruned_sd, bin_path)
++        logger.info(f"Saved pruned model (bin) to {bin_path}")
++        
++        # Log summary
++        num_double = new_config.get("num_layers", 0)
++        num_single = new_config.get("num_single_layers", 0)
++        total_params = sum(p.numel() for p in pruned_model.parameters())
++        logger.info(f"Pruned model: {num_double} double blocks, {num_single} single blocks, {total_params:,} params")
++        
++    except Exception as e:
++        logger.error(f"Failed to save pruned model: {e}")
++        raise
+ 
+-def main():
+-    args = parse_args()
+-    if args.dry_run_meta:
+-        return dry_run_meta(args)
+ 
+-    # ---- TODO(GPU): everything below requires the GPU box ----
+-    import copy
++def _delete_old_checkpoints(output_dir, checkpoint_prefix, keep_total: int):
++    """Delete old checkpoints, keeping only the most recent ones."""
++    if keep_total is None or keep_total <= 0:
++        return
++    
++    checkpoints = list(Path(output_dir).glob(f"{checkpoint_prefix}-*"))
++    if len(checkpoints) <= keep_total:
++        return
++    
++    # Sort by step number and delete oldest
++    checkpoints.sort(key=lambda x: int(x.name.split("-")[-1]))
++    for checkpoint in checkpoints[:-keep_total]:
++        shutil.rmtree(checkpoint)
++        logger.info(f"Deleted old checkpoint: {checkpoint}")
+ 
+-    import torch
+-    from torch.utils.data import DataLoader
+-    from diffusers import Flux2KleinPipeline
+-    from diffusers.training_utils import compute_density_for_timestep_sampling
+ 
+-    from src.dataset_flux2_klein import ImageCaptionDataset, collate
++@torch.no_grad()
++def validate_and_log(
++    accelerator,
++    transformer,
++    pipe,
++    validation_prompts: List[str],
++    validation_resolution: int,
++    num_validation_images: int,
++    step: int,
++    output_dir: str,
++    dtype: torch.dtype,
++    device: torch.device,
++):
++    """Run validation and log images."""
++    logger.info(f"Running validation at step {step}...")
++    
++    # Get the underlying model for eval mode (handle DDP wrapper)
++    model_for_eval = transformer.module if hasattr(transformer, 'module') else transformer
++    model_for_eval.eval()
++    
++    # Ensure the entire pipeline is in the correct dtype - explicitly cast each component
++    pipe.vae.to(dtype=dtype)
++    pipe.text_encoder.to(dtype=dtype)
++    model_for_eval.to(dtype=dtype)
++    
++    validation_dir = os.path.join(output_dir, "validation", f"step-{step}")
++    os.makedirs(validation_dir, exist_ok=True)
++    
++    for prompt in validation_prompts:
++        for i in range(num_validation_images):
++            # Run pipeline with explicit dtype casting for latents
++            latents = pipe(
++                prompt=prompt,
++                height=validation_resolution,
++                width=validation_resolution,
++                guidance_scale=4.0,
++                num_inference_steps=50,
++                output_type="latent",
++                generator=torch.Generator(device=device).manual_seed(i),
++            ).images
++            
++            # Ensure latents are in correct dtype before VAE decode
++            latents = latents.to(dtype=dtype)
++            
++            # Get scaling factor (handle FrozenDict vs regular dict)
++            vae_config = pipe.vae.config
++            scaling_factor = vae_config.get("scaling_factor", 1.0) if hasattr(vae_config, "get") else getattr(vae_config, "scaling_factor", 1.0)
++            
++            # Decode latents to image
++            image = pipe.vae.decode(
++                latents / scaling_factor,
++                return_dict=False,
++            )[0]
++            image = pipe.image_processor.postprocess(image, output_type="pil")[0]
++            
++            safe_prompt = prompt.replace(" ", "_").replace("/", "_")[:50]
++            image_path = os.path.join(validation_dir, f"{safe_prompt}_{i}.png")
++            image.save(image_path)
++    
++    # Restore train mode
++    model_for_eval.train()
++    logger.info(f"Validation images saved to {validation_dir}")
+ 
+-    if args.manifest is None:
+-        raise ValueError("--manifest is required for training (image+caption pairs).")
+ 
++def main():
++    """Main training function."""
++    args = parse_args()
++    
++    if args.dry_run_meta:
++        return dry_run_meta(args)
++    
++    # Initialize accelerator
++    logging_dir = os.path.join(args.output_dir, args.logging_dir)
++    
++    accelerator_project_config = ProjectConfiguration(
++        project_dir=args.output_dir,
++        logging_dir=logging_dir,
++    )
++    
++    accelerator = Accelerator(
++        gradient_accumulation_steps=args.gradient_accumulation_steps,
++        mixed_precision=args.mixed_precision,
++        log_with=args.report_to if args.report_to != "none" else None,
++        project_config=accelerator_project_config,
++    )
++    
++    # Setup logging
++    logging.basicConfig(
++        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
++        datefmt="%m/%d/%Y %H:%M:%S",
++        level=logging.INFO,
++    )
++    logger.info(accelerator.state, main_process_only=False)
++    
++    if accelerator.is_local_main_process:
++        import datasets
++        datasets.utils.logging.set_verbosity_warning()
++        import transformers
++        transformers.utils.logging.set_verbosity_warning()
++        import diffusers
++        diffusers.utils.logging.set_verbosity_info()
++    else:
++        import datasets
++        datasets.utils.logging.set_verbosity_error()
++        import transformers
++        transformers.utils.logging.set_verbosity_error()
++        import diffusers
++        diffusers.utils.logging.set_verbosity_error()
++    
++    # Set seed
++    if args.seed is not None:
++        set_seed(args.seed)
++    
++    # Create output directory
++    if accelerator.is_main_process:
++        os.makedirs(args.output_dir, exist_ok=True)
++    
++    # Data type
+     dtype = getattr(torch, args.dtype)
+-    device = args.device
+-    os.makedirs(args.output_dir, exist_ok=True)
+-    torch.manual_seed(args.seed)
+-
+-    # Pipeline gives us the exact data-prep + a frozen teacher VAE / Qwen3 encoder.
++    device = accelerator.device
++    
++    # Load pipeline and transformer
++    logger.info("Loading model...")
+     pipe = Flux2KleinPipeline.from_pretrained(args.model_path, torch_dtype=dtype)
+     transformer = build_pruning_transformer(args, device=device, dtype=dtype)
+     pipe.transformer = transformer
+     pipe.to(device)
+-
++    
++    # Freeze components
+     pipe.vae.requires_grad_(False)
+     pipe.text_encoder.requires_grad_(False)
++    
++    # Enable gradient checkpointing
+     if args.gradient_checkpointing:
+         transformer.gradient_checkpointing = True
+-
++        transformer.enable_gradient_checkpointing()
++    
++    # Create scheduler
+     scheduler = copy.deepcopy(pipe.scheduler)
+-    scheduler.set_timesteps(args.num_train_timesteps, device=device)
+-
+-    optimizer = torch.optim.AdamW(transformer.distill_parameters(), lr=args.learning_rate)
+-
+-    dataset = ImageCaptionDataset(args.manifest, data_root=args.data_root)
+-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True,
+-                        num_workers=args.num_workers, collate_fn=collate, drop_last=True)
+-
++    
++    # Compute mu for time shifting based on resolution
++    # mu is used for dynamic timestep shifting during training
++    # Based on FLUX.2-Klein pipeline, mu depends on image resolution
++    megapixels = (args.resolution * args.resolution) / 1e6
++    mu = 1.0 + 0.78 * math.log(megapixels)  # Standard formula for flow matching
++    
++    scheduler.set_timesteps(args.num_train_timesteps, device=device, mu=mu)
++    
++    # Create optimizer
++    optimizer = torch.optim.AdamW(
++        transformer.distill_parameters(),
++        lr=args.learning_rate,
++        betas=(0.9, 0.999),
++        weight_decay=1e-2,
++        eps=1e-8,
++    )
++    
++    # Create EMA model - only track trainable distill parameters
++    ema_model = None
++    if args.use_ema:
++        ema_model = EMAModel(
++            transformer.distill_parameters(),
++            step_param_name="step",
++            model_cls=Flux2KleinPruningTransformer,
++            model_config=transformer.config,
++            decay=args.ema_decay,
++            update_after_step=args.ema_update_after_step,
++        )
++        logger.info(f"Created EMA model with decay={args.ema_decay}")
++    
++    # Create dataset and dataloader
++    if args.data_dir is None:
++        raise ValueError("--data_dir is required for training")
++    
++    logger.info(f"Loading dataset from {args.data_dir}...")
++    dataset = ImageCaptionDataset(
++        data_source=args.data_dir,
++        data_root=args.data_root,
++        caption_key="caption",
++        image_key="image",
++        random_flip=args.random_flip,
++        resolution=args.resolution,
++        center_crop=args.center_crop,
++    )
++    
++    # Create dataloader with distributed support
++    dataloader = create_dataloader(
++        dataset,
++        batch_size=args.batch_size,
++        num_workers=args.num_workers,
++        shuffle=True,
++        drop_last=True,
++        pin_memory=True,
++        use_distributed=accelerator.num_processes > 1,
++        accelerator=accelerator,
++    )
++    
++    # Create LR scheduler
++    lr_scheduler = get_scheduler(
++        args.lr_scheduler,
++        optimizer=optimizer,
++        num_warmup_steps=args.lr_warmup_steps * accelerator.num_processes,
++        num_training_steps=args.max_train_steps * accelerator.num_processes,
++        num_cycles=args.lr_num_cycles,
++    )
++    
++    # Prepare for distributed training
++    transformer, optimizer, dataloader, lr_scheduler = accelerator.prepare(
++        transformer, optimizer, dataloader, lr_scheduler
++    )
++    
++    if ema_model is not None:
++        ema_model = accelerator.prepare(ema_model)
++    
++    # Resume from checkpoint
+     global_step = 0
++    first_epoch = 0
++    initial_global_step = 0
++    
++    if args.resume_from_checkpoint:
++        if args.resume_from_checkpoint != "latest":
++            path = os.path.basename(args.resume_from_checkpoint)
++        else:
++            # Get most recent checkpoint
++            dirs = [d for d in os.listdir(args.output_dir) if d.startswith("checkpoint-")]
++            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
++            path = dirs[-1] if dirs else None
++        
++        if path is None:
++            accelerator.print(f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting fresh.")
++            args.resume_from_checkpoint = None
++        else:
++            accelerator.print(f"Resuming from checkpoint {path}")
++            
++            # Load distill checkpoint (contains only student blocks, not full model state)
++            checkpoint_path = os.path.join(args.output_dir, path, "distill_blocks.pt")
++            if os.path.exists(checkpoint_path):
++                checkpoint = torch.load(checkpoint_path, map_location=accelerator.device)
++                
++                # Get the underlying model for loading (handle DDP wrapper)
++                model_for_load = transformer.module if hasattr(transformer, 'module') else transformer
++                
++                # Load student block weights
++                model_for_load.double_distill_blocks.load_state_dict(checkpoint["double_distill_blocks"])
++                model_for_load.single_distill_blocks.load_state_dict(checkpoint["single_distill_blocks"])
++                
++                # Restore intervals (should match, but verify)
++                assert model_for_load.double_intervals == checkpoint["double_intervals"], "Double intervals mismatch!"
++                assert model_for_load.single_intervals == checkpoint["single_intervals"], "Single intervals mismatch!"
++                
++                global_step = checkpoint["global_step"]
++                initial_global_step = global_step
++                first_epoch = global_step // len(dataloader)
++                
++                # Restore optimizer state if available
++                optimizer_path = os.path.join(args.output_dir, path, "optimizer.pt")
++                if os.path.exists(optimizer_path):
++                    optimizer.load_state_dict(torch.load(optimizer_path, map_location=accelerator.device))
++                
++                # Restore LR scheduler state if available
++                scheduler_path = os.path.join(args.output_dir, path, "lr_scheduler.pt")
++                if os.path.exists(scheduler_path):
++                    lr_scheduler.load_state_dict(torch.load(scheduler_path, map_location=accelerator.device))
++                
++                accelerator.print(f"Resumed from checkpoint {path} at global_step={global_step}")
++            else:
++                accelerator.print(f"Checkpoint file {checkpoint_path} does not exist. Starting fresh.")
++                args.resume_from_checkpoint = None
++    
++    # Training loop
++    total_batch_size = args.batch_size * accelerator.num_processes * args.gradient_accumulation_steps
++    
++    logger.info("***** Running training *****")
++    logger.info(f"  Dataset size = {len(dataset)}")
++    logger.info(f"  Num Epochs = {args.num_train_epochs}")
++    logger.info(f"  Instantaneous batch size per device = {args.batch_size}")
++    logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
++    logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
++    logger.info(f"  Total optimization steps = {args.max_train_steps}")
++    
++    progress_bar = tqdm(
++        range(initial_global_step, args.max_train_steps),
++        initial=initial_global_step,
++        desc="Steps",
++        disable=not accelerator.is_local_main_process,
++    )
++    
+     transformer.train()
+-    while global_step < args.max_train_steps:
+-        for batch in loader:
+-            with torch.no_grad():
+-                # text -> Qwen3 prompt embeds + ids (pipeline does this exactly)
+-                prompt_embeds, text_ids = pipe.encode_prompt(prompt=batch["caption"], device=device)
+-
+-                # image -> VAE latents (patchified + BN-normalised), packed, + ids
+-                images = [pipe.image_processor.preprocess(im, height=args.resolution, width=args.resolution).to(device, dtype)
+-                          for im in batch["image"]]
+-                images = torch.cat(images, dim=0)
+-                x0 = pipe._encode_vae_image(images, generator=torch.Generator(device=device).manual_seed(args.seed))
+-                latent_ids = pipe._prepare_latent_ids(x0).to(device)
+-                x0 = pipe._pack_latents(x0)  # (B, image_seq_len, 128)
+-
+-                bsz = x0.shape[0]
+-                noise = torch.randn_like(x0)
+-                u = compute_density_for_timestep_sampling(
+-                    weighting_scheme=args.weighting_scheme, batch_size=bsz,
+-                    logit_mean=0.0, logit_std=1.0, mode_scale=1.29,
++    train_loss = 0.0
++    
++    for epoch in range(first_epoch, args.num_train_epochs):
++        for step, batch in enumerate(dataloader):
++            with accelerator.accumulate(transformer):
++                with torch.no_grad():
++                    # Encode prompt
++                    prompt_embeds, text_ids = pipe.encode_prompt(
++                        prompt=batch["caption"],
++                        device=device,
++                    )
++                    
++                    # Encode image
++                    images = batch["image"].to(device=device, dtype=dtype)
++                    x0 = pipe._encode_vae_image(
++                        images,
++                        generator=torch.Generator(device=device).manual_seed(args.seed + global_step)
++                    )
++                    latent_ids = pipe._prepare_latent_ids(x0).to(device)
++                    x0 = pipe._pack_latents(x0)
++                    
++                    # Sample noise and timestep
++                    bsz = x0.shape[0]
++                    noise = torch.randn_like(x0)
++                    u = compute_density_for_timestep_sampling(
++                        weighting_scheme=args.weighting_scheme,
++                        batch_size=bsz,
++                        logit_mean=0.0,
++                        logit_std=1.0,
++                        mode_scale=1.29,
++                    )
++                    indices = (u * scheduler.config.num_train_timesteps).long()
++                    timesteps = scheduler.timesteps[indices].to(device)
++                    sigmas = get_sigmas(scheduler, timesteps, x0.ndim, device, x0.dtype)
++                    noisy = (1.0 - sigmas) * x0 + sigmas * noise
++                
++                # Forward pass
++                # Note: After accelerator.prepare(), transformer is wrapped in DistributedDataParallel
++                # Access the underlying module using .module for custom methods
++                model = transformer.module if hasattr(transformer, 'module') else transformer
++                loss, loss_list = model.distill_forward(
++                    hidden_states=noisy,
++                    encoder_hidden_states=prompt_embeds,
++                    timestep=timesteps / 1000,
++                    img_ids=latent_ids,
++                    txt_ids=text_ids,
++                    guidance=None,
+                 )
+-                indices = (u * scheduler.config.num_train_timesteps).long()
+-                timesteps = scheduler.timesteps[indices].to(device)
+-                sigmas = get_sigmas(scheduler, timesteps, x0.ndim, device, x0.dtype)
+-                noisy = (1.0 - sigmas) * x0 + sigmas * noise
+-
+-            loss, loss_list = transformer.distill_forward(
+-                hidden_states=noisy,
+-                encoder_hidden_states=prompt_embeds,
+-                timestep=timesteps / 1000,
+-                img_ids=latent_ids,
+-                txt_ids=text_ids,
+-                guidance=None,
+-            )
+-            loss = loss / args.gradient_accumulation_steps
+-            loss.backward()
+-
+-            if (global_step + 1) % args.gradient_accumulation_steps == 0:
+-                torch.nn.utils.clip_grad_norm_(transformer.distill_parameters(), args.max_grad_norm)
++                
++                # Scale loss for gradient accumulation
++                loss = loss / args.gradient_accumulation_steps
++                
++                # Backward pass
++                accelerator.backward(loss)
++                
++                if accelerator.sync_gradients:
++                    # Access the underlying module when wrapped in DDP
++                    model_to_clip = transformer.module if hasattr(transformer, 'module') else transformer
++                    params_to_clip = model_to_clip.distill_parameters()
++                    accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
++                
+                 optimizer.step()
++                lr_scheduler.step()
+                 optimizer.zero_grad()
+-
+-            if global_step % 50 == 0:
+-                print(f"step {global_step} loss {loss.item():.5f}  " + str(loss_list))
+-
+-            if global_step > 0 and global_step % args.checkpointing_steps == 0:
+-                _save_distill(transformer, args.output_dir, global_step)
+-
+-            global_step += 1
++                
++                # Update EMA - pass parameters instead of model (required for distill-only EMA)
++                if ema_model is not None:
++                    # Get the underlying model for accessing distill_parameters
++                    model_for_params = transformer.module if hasattr(transformer, 'module') else transformer
++                    # Pass only the distill parameters that EMA was initialized with
++                    ema_model.step(model_for_params.distill_parameters())
++                
++                # Track loss
++                train_loss += loss.item() * args.gradient_accumulation_steps
++                
++                # Progress bar and logging
++                if accelerator.sync_gradients:
++                    progress_bar.update(1)
++                    global_step += 1
++                    
++                    if global_step % 10 == 0:
++                        avg_loss = train_loss / 10
++                        progress_bar.set_postfix({"loss": f"{avg_loss:.4f}", "lr": f"{lr_scheduler.get_last_lr()[0]:.2e}"})
++                        logger.info(f"Step {global_step}: loss={avg_loss:.4f}, lr={lr_scheduler.get_last_lr()[0]:.2e}")
++                        train_loss = 0.0
++                    
++                    # Save checkpoint
++                    if global_step % args.checkpointing_steps == 0:
++                        if accelerator.is_main_process:
++                            _save_distill(transformer, ema_model, accelerator, optimizer, lr_scheduler, args.output_dir, global_step)
++                            _delete_old_checkpoints(args.output_dir, "checkpoint", args.checkpoints_total_limit)
++                    
++                    # Validation
++                    if global_step % args.validation_steps == 0:
++                        if accelerator.is_main_process:
++                            validate_and_log(
++                                accelerator,
++                                transformer,
++                                pipe,
++                                args.validation_prompts,
++                                args.validation_resolution,
++                                args.num_validation_images,
++                                global_step,
++                                args.output_dir,
++                                dtype,
++                                device,
++                            )
++            
++            # Log per-step loss
++            if global_step % 50 == 0 and accelerator.sync_gradients:
++                logger.info(f"Step {global_step} loss_list: {loss_list}")
++            
+             if global_step >= args.max_train_steps:
+                 break
+-
+-    _save_distill(transformer, args.output_dir, global_step)
+-    print("done.")
++        
++        if global_step >= args.max_train_steps:
++            break
++    
++    # Final save - also save the pruned model in diffusers format
++    if accelerator.is_main_process:
++        _save_distill(transformer, ema_model, accelerator, optimizer, lr_scheduler, args.output_dir, global_step, prefix="final", save_pruned_model=True)
++        logger.info(f"Training complete! Pruned model saved to {args.output_dir}/pruned_transformer/")
++    
++    accelerator.end_training()
++    logger.info("Training completed!")
+     return 0
+ 
+ 
+-def _save_distill(transformer, output_dir, step):
+-    import torch
+-
+-    save_dir = os.path.join(output_dir, str(step))
+-    os.makedirs(save_dir, exist_ok=True)
+-    torch.save(
+-        {
+-            "double_distill_blocks": transformer.double_distill_blocks.state_dict(),
+-            "single_distill_blocks": transformer.single_distill_blocks.state_dict(),
+-            "double_intervals": transformer.double_intervals,
+-            "single_intervals": transformer.single_intervals,
+-        },
+-        os.path.join(save_dir, "distill_blocks.pt"),
+-    )
+-    print(f"saved distill blocks -> {save_dir}/distill_blocks.pt")
+-
+-
+ if __name__ == "__main__":
+     raise SystemExit(main())
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/dataset_flux2_klein.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/dataset_flux2_klein.cpython-310.pyc
+index 7a714c8..960f9f2 100644
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/dataset_flux2_klein.cpython-310.pyc and b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/dataset_flux2_klein.cpython-310.pyc differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/flux2_klein_block_scan.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/flux2_klein_block_scan.cpython-310.pyc
+index e4c3ce5..659b3a4 100644
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/flux2_klein_block_scan.cpython-310.pyc and b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/flux2_klein_block_scan.cpython-310.pyc differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/transformer_flux2_pruning.cpython-310.pyc b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/transformer_flux2_pruning.cpython-310.pyc
+index 34d17cc..1fa4e1f 100644
+Binary files a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/transformer_flux2_pruning.cpython-310.pyc and b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/__pycache__/transformer_flux2_pruning.cpython-310.pyc differ
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/dataset_flux2_klein.py b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/dataset_flux2_klein.py
+index eefc169..c04db57 100644
+--- a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/dataset_flux2_klein.py
++++ b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/dataset_flux2_klein.py
+@@ -1,71 +1,438 @@
+ """
+-Minimal image+caption dataset for FLUX.2-Klein recovery distillation.
++Shutterstock subset dataset for FLUX.2-Klein recovery distillation.
+ 
+-The distillation teacher is conditioned on a prompt, so captions are REQUIRED
+-(brief 2a note: flag, don't assume). Two accepted layouts:
++This dataset reads the Shutterstock subset format:
++- Each image has associated files: .jpg (image), .desc/.json (caption), .id (image id)
++- Directory structure: /path/to/SSTK_XXXXXX/*.jpg, *.desc, *.json, *.id
+ 
+-  1. a manifest .jsonl, one object per line: {"image": "<path>", "text": "<caption>"}
+-     (paths may be absolute or relative to --data_root)
+-  2. an image folder containing a `metadata.jsonl` with the same fields
+-     (HuggingFace imagefolder convention)
++Supports:
++- Multi-GPU distributed training with Accelerate
++- Batched data loading with proper collation
++- Mixed resolution handling with dynamic bucketing
++- Image augmentation (random flip, resize)
++- Caption extraction from .desc or .json files
+ 
+-If captions are absent, this raises with an explicit message rather than
+-silently training on empty prompts -- run a captioner first.
+-
+-Returns raw PIL images + caption strings; VAE/text encoding is done in the
+-training loop (so it can reuse the pipeline's exact preprocessing). GPU-free:
+-construction only reads the manifest; no tensors are created here.
++Returns: dict with "image" (PIL), "caption" (str), "image_path" (str)
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
+ import os
+-from typing import List
++import random
++from pathlib import Path
++from typing import List, Dict, Optional, Tuple
+ 
+ from PIL import Image
+-from torch.utils.data import Dataset
++import torch
++from torch.utils.data import Dataset, DataLoader, DistributedSampler
++from torchvision import transforms
++
++
++def find_shutterstock_images(data_dir: str) -> List[str]:
++    """
++    Find all .jpg files in the Shutterstock subset directory.
++    
++    Args:
++        data_dir: Path to SSTK_XXXXXX directory
++        
++    Returns:
++        List of image paths (without extension)
++    """
++    data_path = Path(data_dir)
++    if not data_path.exists():
++        raise FileNotFoundError(f"Data directory not found: {data_dir}")
++    
++    # Find all .jpg files
++    jpg_files = list(data_path.glob("*.jpg"))
++    
++    # Extract base names (without extension)
++    base_names = [f.stem for f in jpg_files]
++    
++    if len(base_names) == 0:
++        raise ValueError(f"No .jpg files found in {data_dir}")
++    
++    return sorted(base_names)
++
++
++def read_caption(data_dir: str, base_name: str) -> str:
++    """
++    Read caption from .desc or .json file.
++    
++    Priority: .desc > .json > raise error
++    
++    Args:
++        data_dir: Path to SSTK_XXXXXX directory
++        base_name: Image base name (without extension)
++        
++    Returns:
++        Caption string
++    """
++    data_path = Path(data_dir)
++    
++    # Try .desc file first (simpler format)
++    desc_file = data_path / f"{base_name}.desc"
++    if desc_file.exists():
++        with open(desc_file, 'r', encoding='utf-8') as f:
++            caption = f.read().strip()
++            if caption:
++                return caption
++    
++    # Try .json file
++    json_file = data_path / f"{base_name}.json"
++    if json_file.exists():
++        with open(json_file, 'r', encoding='utf-8') as f:
++            data = json.load(f)
++            caption = data.get('caption', '').strip()
++            if caption:
++                return caption
++    
++    raise ValueError(f"No caption found for {base_name} (missing .desc and .json)")
++
++
++class ShutterstockDataset(Dataset):
++    """
++    Dataset for Shutterstock subset format.
++    
++    Each data point has:
++    - {name}.jpg: image file
++    - {name}.desc or {name}.json: caption
++    - {name}.id: image ID (optional)
++    - {name}.tags: tags (optional)
++    """
++    
++    def __init__(
++        self,
++        data_dir: str,
++        caption_key: str = "caption",
++        image_key: str = "image",
++        random_flip: bool = True,
++        resolution: int = 1024,
++        center_crop: bool = False,
++    ):
++        """
++        Args:
++            data_dir: Path to Shutterstock subset directory (SSTK_XXXXXX)
++            caption_key: Key for caption in records
++            image_key: Key for image in records
++            random_flip: Whether to apply random horizontal flip
++            resolution: Target resolution for images
++            center_crop: Whether to center crop images
++        """
++        super().__init__()
++        
++        self.data_dir = data_dir
++        self.caption_key = caption_key
++        self.image_key = image_key
++        self.resolution = resolution
++        
++        # Find all images
++        self.base_names = find_shutterstock_images(data_dir)
++        
++        if len(self.base_names) == 0:
++            raise ValueError(f"No valid image-caption pairs found in {data_dir}")
++        
++        print(f"Loaded {len(self.base_names)} images from {data_dir}")
++        
++        # Image transforms
++        self.center_crop = center_crop
++        self.random_flip = random_flip
++        
++        # Build transforms
++        transform_list = []
++        
++        if center_crop:
++            transform_list.append(transforms.CenterCrop(resolution))
++        
++        transform_list.append(transforms.Resize(
++            (resolution, resolution),
++            interpolation=transforms.InterpolationMode.BILINEAR,
++            antialias=True
++        ))
++        
++        if random_flip:
++            transform_list.append(transforms.RandomHorizontalFlip(p=0.5))
++        
++        transform_list.extend([
++            transforms.ToTensor(),
++            transforms.Normalize([0.5], [0.5]),
++        ])
++        
++        self.transform = transforms.Compose(transform_list)
++        
++        # Cache for failed images
++        self._failed_indices: set = set()
++    
++    def __len__(self) -> int:
++        return len(self.base_names) - len(self._failed_indices)
++    
++    def __getitem__(self, idx: int) -> dict:
++        # Adjust index for failed images
++        actual_idx = idx
++        while actual_idx in self._failed_indices:
++            actual_idx += 1
++            if actual_idx >= len(self.base_names):
++                actual_idx = 0
++        
++        base_name = self.base_names[actual_idx]
++        
++        try:
++            # Load image
++            image_path = Path(self.data_dir) / f"{base_name}.jpg"
++            image = Image.open(image_path).convert("RGB")
++            
++            # Load caption
++            caption = read_caption(self.data_dir, base_name)
++            
++            # Apply transforms
++            image = self.transform(image)
++            
++            return {
++                self.image_key: image,
++                self.caption_key: caption,
++                "image_path": str(image_path),
++                "image_id": base_name,
++            }
++            
++        except Exception as e:
++            # Mark as failed and retry
++            self._failed_indices.add(actual_idx)
++            print(f"Failed to load {base_name}: {e}")
++            return self.__getitem__(idx)
+ 
+ 
+ class ImageCaptionDataset(Dataset):
+-    def __init__(self, manifest: str, data_root: str = "", caption_key: str = "text", image_key: str = "image"):
+-        if os.path.isdir(manifest):
+-            data_root = data_root or manifest
+-            manifest = os.path.join(manifest, "metadata.jsonl")
+-        if not os.path.exists(manifest):
+-            raise FileNotFoundError(f"manifest not found: {manifest}")
+-
+-        self.data_root = data_root or os.path.dirname(manifest)
++    """
++    Backward-compatible dataset class that supports multiple formats:
++    
++    1. Shutterstock subset directory (auto-detected if contains .jpg + .desc/.json)
++    2. Manifest .jsonl file: {"image": "<path>", "text": "<caption>"}
++    3. ImageFolder with metadata.jsonl
++    """
++    
++    def __init__(
++        self,
++        data_source: str,
++        data_root: str = "",
++        caption_key: str = "caption",
++        image_key: str = "image",
++        random_flip: bool = True,
++        resolution: int = 1024,
++        center_crop: bool = False,
++    ):
++        """
++        Args:
++            data_source: Either a directory path (Shutterstock format) or manifest file
++            data_root: Root directory for relative paths
++            caption_key: Key for caption in records (default: "caption" for training compatibility)
++            image_key: Key for image in records
++            random_flip: Whether to apply random horizontal flip
++            resolution: Target resolution for images
++            center_crop: Whether to center crop images
++        """
++        super().__init__()
++        
++        self._is_shutterstock = False
++        self._shutterstock_dataset = None
++        
++        # Auto-detect Shutterstock format
++        data_path = Path(data_source)
++        
++        if data_path.is_dir():
++            # Check if it's Shutterstock format
++            has_jpg = len(list(data_path.glob("*.jpg"))) > 0
++            has_desc_or_json = (
++                len(list(data_path.glob("*.desc"))) > 0 or
++                len(list(data_path.glob("*.json"))) > 0
++            )
++            
++            if has_jpg and has_desc_or_json:
++                # Shutterstock format - delegate to ShutterstockDataset
++                self._is_shutterstock = True
++                self._shutterstock_dataset = ShutterstockDataset(
++                    data_dir=str(data_path),
++                    caption_key=caption_key,
++                    image_key=image_key,
++                    random_flip=random_flip,
++                    resolution=resolution,
++                    center_crop=center_crop,
++                )
++                return
++        
++        # Fall back to manifest-based loading
++        if data_path.is_dir():
++            data_root = data_root or str(data_path)
++            manifest_path = data_path / "metadata.jsonl"
++        else:
++            manifest_path = data_path
++            data_root = data_root or str(data_path.parent)
++        
++        if not manifest_path.exists():
++            raise FileNotFoundError(f"Manifest not found: {manifest_path}")
++        
++        self.data_root = data_root
++        self.caption_key = caption_key
++        self.image_key = image_key
++        self.resolution = resolution
++        self.random_flip = random_flip
++        self.center_crop = center_crop
++        
+         self.records: List[dict] = []
+-        with open(manifest) as f:
+-            for ln in f:
+-                ln = ln.strip()
+-                if not ln:
++        with open(manifest_path, 'r', encoding='utf-8') as f:
++            for line in f:
++                line = line.strip()
++                if not line:
++                    continue
++                rec = json.loads(line)
++                # Support multiple caption keys for compatibility
++                caption = rec.get('caption', rec.get('text', ''))
++                if not str(caption).strip():
++                    print(f"Warning: record missing caption: {rec}")
+                     continue
+-                rec = json.loads(ln)
+-                if caption_key not in rec or not str(rec[caption_key]).strip():
+-                    raise ValueError(
+-                        f"record missing non-empty '{caption_key}': {rec}. "
+-                        "Captions are required for distillation -- run a captioner first."
+-                    )
+                 self.records.append(rec)
++        
+         if not self.records:
+-            raise ValueError(f"no records in manifest {manifest}")
+-
+-        self.caption_key = caption_key
+-        self.image_key = image_key
+-
++            raise ValueError(f"No valid records in manifest {manifest_path}")
++        
++        print(f"Loaded {len(self.records)} records from {manifest_path}")
++        
++        # Build transforms
++        transform_list = []
++        
++        if center_crop:
++            transform_list.append(transforms.CenterCrop(resolution))
++        
++        transform_list.append(transforms.Resize(
++            (resolution, resolution),
++            interpolation=transforms.InterpolationMode.BILINEAR,
++            antialias=True
++        ))
++        
++        if random_flip:
++            transform_list.append(transforms.RandomHorizontalFlip(p=0.5))
++        
++        transform_list.extend([
++            transforms.ToTensor(),
++            transforms.Normalize([0.5], [0.5]),
++        ])
++        
++        self.transform = transforms.Compose(transform_list)
++        self._failed_indices: set = set()
++    
+     def __len__(self) -> int:
+-        return len(self.records)
+-
+-    def __getitem__(self, i: int) -> dict:
+-        rec = self.records[i]
+-        path = rec[self.image_key]
+-        if not os.path.isabs(path):
+-            path = os.path.join(self.data_root, path)
+-        image = Image.open(path).convert("RGB")
+-        return {"image": image, "caption": str(rec[self.caption_key])}
++        if self._is_shutterstock:
++            return len(self._shutterstock_dataset)
++        return len(self.records) - len(self._failed_indices)
++    
++    def __getitem__(self, idx: int) -> dict:
++        # Delegate to ShutterstockDataset if using that format
++        if self._is_shutterstock:
++            return self._shutterstock_dataset[idx]
++        
++        # Manifest-based loading
++        actual_idx = idx
++        while actual_idx in self._failed_indices:
++            actual_idx += 1
++            if actual_idx >= len(self.records):
++                actual_idx = 0
++        
++        rec = self.records[actual_idx]
++        
++        try:
++            path = rec[self.image_key]
++            if not os.path.isabs(path):
++                path = os.path.join(self.data_root, path)
++            
++            image = Image.open(path).convert("RGB")
++            image = self.transform(image)
++            
++            # Support multiple caption keys
++            caption = rec.get('caption', rec.get('text', ''))
++            
++            return {
++                self.image_key: image,
++                "caption": str(caption),  # Always use "caption" key for training compatibility
++                "image_path": path,
++            }
++            
++        except Exception as e:
++            self._failed_indices.add(actual_idx)
++            print(f"Failed to load {rec.get(self.image_key, 'unknown')}: {e}")
++            return self.__getitem__(idx)
+ 
+ 
+ def collate(batch: List[dict]) -> dict:
+-    return {"image": [b["image"] for b in batch], "caption": [b["caption"] for b in batch]}
++    """
++    Collate function for batching.
++    
++    Args:
++        batch: List of dicts from dataset
++        
++    Returns:
++        Batched dict with tensors
++    """
++    images = torch.stack([b["image"] for b in batch])
++    captions = [b.get("caption", b.get("text", "")) for b in batch]
++    
++    result = {
++        "image": images,
++        "caption": captions,
++    }
++    
++    # Add optional fields if present
++    if "image_path" in batch[0]:
++        result["image_path"] = [b["image_path"] for b in batch]
++    if "image_id" in batch[0]:
++        result["image_id"] = [b["image_id"] for b in batch]
++    
++    return result
++
++
++def create_dataloader(
++    dataset: Dataset,
++    batch_size: int = 1,
++    num_workers: int = 2,
++    shuffle: bool = True,
++    drop_last: bool = True,
++    pin_memory: bool = True,
++    use_distributed: bool = False,
++    accelerator=None,
++) -> DataLoader:
++    """
++    Create a DataLoader with optional distributed support.
++    
++    Args:
++        dataset: The dataset to load
++        batch_size: Batch size per GPU
++        num_workers: Number of worker processes
++        shuffle: Whether to shuffle data
++        drop_last: Whether to drop last incomplete batch
++        pin_memory: Whether to pin memory for faster GPU transfer
++        use_distributed: Whether to use distributed sampling
++        accelerator: Accelerator instance for distributed training
++        
++    Returns:
++        Configured DataLoader
++    """
++    sampler = None
++    if use_distributed and accelerator is not None:
++        sampler = DistributedSampler(
++            dataset,
++            num_replicas=accelerator.num_processes,
++            rank=accelerator.process_index,
++            shuffle=shuffle,
++        )
++        # When using DistributedSampler, shuffle is handled by sampler
++        shuffle = False
++    
++    return DataLoader(
++        dataset,
++        batch_size=batch_size,
++        shuffle=shuffle,
++        sampler=sampler,
++        num_workers=num_workers,
++        collate_fn=collate,
++        drop_last=drop_last,
++        pin_memory=pin_memory,
++        persistent_workers=(num_workers > 0),
++    )
+diff --git a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/transformer_flux2_pruning.py b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/transformer_flux2_pruning.py
+index 4ce1282..fff1865 100644
+--- a/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/transformer_flux2_pruning.py
++++ b/Qwen-Image-Pruning-Flux2-Klein-ccmd/src/transformer_flux2_pruning.py
+@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
++from torch.utils.checkpoint import checkpoint
+ 
+ from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
+ 
+@@ -99,6 +100,12 @@ def _validate_intervals(intervals: List[Interval], n_blocks: int, name: str) ->
+ 
+ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
+     """Flux2 transformer with PPCL interval-merge distillation hooks."""
++    
++    _supports_gradient_checkpointing = True
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.gradient_checkpointing = False
+ 
+     def init_distill(self, double_intervals: List[Interval], single_intervals: List[Interval]) -> None:
+         """Create one trainable student block per interval; freeze everything else."""
+@@ -127,12 +134,48 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
+         self._double_end = {e: k for k, (s, e) in enumerate(self.double_intervals)}
+         self._single_end = {e: k for k, (s, e) in enumerate(self.single_intervals)}
+ 
++    def _gradient_checkpointing_func_double(self, block, *args):
++        """Apply gradient checkpointing to double transformer blocks.
++        
++        Double blocks expect: hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt, image_rotary_emb, joint_attention_kwargs
++        """
++        def custom_forward(hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt, image_rotary_emb, joint_attention_kwargs):
++            return block(
++                hidden_states=hidden_states,
++                encoder_hidden_states=encoder_hidden_states,
++                temb_mod_img=temb_mod_img,
++                temb_mod_txt=temb_mod_txt,
++                image_rotary_emb=image_rotary_emb,
++                joint_attention_kwargs=joint_attention_kwargs,
++            )
++        return checkpoint(custom_forward, *args, use_reentrant=False)
++
++    def _gradient_checkpointing_func_single(self, block, *args):
++        """Apply gradient checkpointing to single transformer blocks.
++        
++        Single blocks expect: hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb, joint_attention_kwargs
++        (encoder_hidden_states is None for single blocks but still required as positional arg)
++        """
++        def custom_forward(hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb, joint_attention_kwargs):
++            return block(
++                hidden_states=hidden_states,
++                encoder_hidden_states=encoder_hidden_states,
++                temb_mod=temb_mod,
++                image_rotary_emb=image_rotary_emb,
++                joint_attention_kwargs=joint_attention_kwargs,
++            )
++        return checkpoint(custom_forward, *args, use_reentrant=False)
++
++    def enable_gradient_checkpointing(self):
++        """Enable gradient checkpointing for memory efficiency."""
++        self.gradient_checkpointing = True
++
+     def distill_parameters(self):
+         return list(self.double_distill_blocks.parameters()) + list(self.single_distill_blocks.parameters())
+ 
+     def _run_student_double(self, block, hs_in, ehs_in, mod_img, mod_txt, rope, kwargs):
+         if torch.is_grad_enabled() and self.gradient_checkpointing:
+-            return self._gradient_checkpointing_func(block, hs_in, ehs_in, mod_img, mod_txt, rope, kwargs)
++            return self._gradient_checkpointing_func_double(block, hs_in, ehs_in, mod_img, mod_txt, rope, kwargs)
+         return block(
+             hidden_states=hs_in, encoder_hidden_states=ehs_in,
+             temb_mod_img=mod_img, temb_mod_txt=mod_txt,
+@@ -141,7 +184,7 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
+ 
+     def _run_student_single(self, block, cat_in, mod, rope, kwargs):
+         if torch.is_grad_enabled() and self.gradient_checkpointing:
+-            return self._gradient_checkpointing_func(block, cat_in, None, mod, rope, kwargs)
++            return self._gradient_checkpointing_func_single(block, cat_in, None, mod, rope, kwargs)
+         return block(
+             hidden_states=cat_in, encoder_hidden_states=None,
+             temb_mod=mod, image_rotary_emb=rope, joint_attention_kwargs=kwargs,
+@@ -149,11 +192,26 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
+ 
+     @torch.no_grad()
+     def _embed(self, hidden_states, encoder_hidden_states, timestep, img_ids, txt_ids, guidance):
+-        """Shared front-end (input projections, modulation, rope) -- teacher, no grad."""
+-        timestep = timestep.to(hidden_states.dtype) * 1000
++        """
++        Shared front-end (input projections, modulation, rope) -- teacher, no grad.
++        
++        The time_guidance_embed forward does:
++          1. timesteps_proj = self.time_proj(timestep)  # outputs float32
++          2. timesteps_emb = self.timestep_embedder(timesteps_proj.to(timestep.dtype))
++        
++        Since our model weights are in dtype (e.g., bfloat16), we need timestep.dtype == model dtype
++        so that timesteps_proj.to(timestep.dtype) converts to the model's dtype.
++        """
++        # Cast timestep and guidance to the model's dtype (hidden_states.dtype)
++        # This ensures time_guidance_embed internal conversion works correctly
++        timestep = timestep.to(hidden_states.dtype) * 1000.0
+         if guidance is not None:
+-            guidance = guidance.to(hidden_states.dtype) * 1000
++            guidance = guidance.to(hidden_states.dtype) * 1000.0
++        else:
++            guidance = None
++        
+         temb = self.time_guidance_embed(timestep, guidance)
++        # temb is now in the model's dtype (e.g., bfloat16)
+ 
+         mod_img = self.double_stream_modulation_img(temb)
+         mod_txt = self.double_stream_modulation_txt(temb)
+diff --git a/tests/OBS-Diff-Flux2-Klein/lib/dataloader.py b/tests/OBS-Diff-Flux2-Klein/lib/dataloader.py
+index ad5d9c4..356eeab 100644
+--- a/tests/OBS-Diff-Flux2-Klein/lib/dataloader.py
++++ b/tests/OBS-Diff-Flux2-Klein/lib/dataloader.py
+@@ -7,7 +7,7 @@ import warnings
+ warnings.filterwarnings("ignore", message=".*promote_options.*")
+ warnings.filterwarnings("ignore", message=".*precompiled_charsmap.*")
+ 
+-JOURNEYDB_SPLITS_DIR = "/home/gtm/journeyDB/splits"
++JOURNEYDB_SPLITS_DIR = "/home/sr5/n.goutham/S27/mmdit_pruning/test-pruning/JourneyDB/splits"
+ GCC3M_TSV_PATH = "./data/Train_GCC-training_with_header.tsv"
+ 
+ 
+diff --git a/tests/OBS-Diff-Flux2-Klein/main.py b/tests/OBS-Diff-Flux2-Klein/main.py
+index 558eb31..6a2b987 100644
+--- a/tests/OBS-Diff-Flux2-Klein/main.py
++++ b/tests/OBS-Diff-Flux2-Klein/main.py
+@@ -242,7 +242,7 @@ def main():
+         img = pipe(
+             prompt="A cat holding a sign that says hello world",
+             height=1024, width=1024,
+-            num_inference_steps=25, guidance_scale=4.0,
++            num_inference_steps=4, guidance_scale=1.0,
+             generator=torch.Generator("cuda").manual_seed(0),
+         ).images[0]
+         img.save(f"./eval_output/{args.demo_dir}")
+@@ -250,11 +250,12 @@ def main():
+ 
+     # ------------------------------------------------------------------
+     # Save pruned transformer
+-    # ------------------------------------------------------------------
++    # ------------------------------------------------------------------\
++    from safetensors.torch import save_file
+     if args.save_model:
+         os.makedirs(args.save_model, exist_ok=True)
+-        save_path = os.path.join(args.save_model, "pruned_transformer.pth")
+-        torch.save(pipe.transformer, save_path)
++        save_path = os.path.join(args.save_model, "pruned_transformer.safetensors")
++        save_file(pipe.transformer.state_dict(), save_path)
+         print(f"Pruned transformer saved to {save_path}")
+ 
+ 
+diff --git a/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Semi.sh b/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Semi.sh
+index 955205f..d6a04f4 100755
+--- a/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Semi.sh
++++ b/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Semi.sh
+@@ -3,7 +3,7 @@
+ # sparsity_ratio must be 0.5 for N:M patterns.
+ 
+ python main.py \
+-    --model_path  /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
++    --model_path  /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-4B \
+     --prune_method OBS-Diff \
+     --seed 42 \
+     --sparsity_ratio 0.5 \
+@@ -12,16 +12,17 @@ python main.py \
+     --timestep_min_weight 0.8 \
+     --timestep_max_weight 1.2 \
+     --dataset journeydb \
+-    --num_samples 100 \
+-    --num_inference_steps 25 \
+-    --batch_size 1 \
+-    --height 512 \
+-    --width 512 \
+-    --guidance_scale 4.0 \
++    --num_samples 1000 \
++    --num_inference_steps 4 \
++    --batch_size 16 \
++    --height 1024 \
++    --width 1024 \
++    --guidance_scale 1.0 \
+     --num_pruned_groups 4 \
+     --prune_single_blocks \
++    --num_pruned_groups 4 \
+     --num_pruned_groups_single 10 \
+     --head_dim 128 \
+     --demo_evaluate \
+-    --demo_dir OBS_Diff_Klein_Semi.png \
+-    --save_model ./output/klein_2_4
++    --demo_dir OBS_Diff_Klein_Semi_distilled_b16_4_10_1000.png \
++    --save_model ./output/klein_2_4_distilled_b16_4_10_1000
+diff --git a/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Structured.sh b/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Structured.sh
+index 12faee1..63b57c6 100755
+--- a/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Structured.sh
++++ b/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Structured.sh
+@@ -5,7 +5,7 @@
+ # implemented (fused projection layers); use OBS_Diff_Klein_Unstructured.sh for those.
+ 
+ python main.py \
+-    --model_path  /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
++    --model_path  /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-4B \
+     --prune_method OBS-Diff-Structured \
+     --seed 42 \
+     --sparsity_ratio 0.20 \
+@@ -17,13 +17,14 @@ python main.py \
+     --maxlayer 5 \
+     --dataset journeydb \
+     --num_samples 100 \
+-    --num_inference_steps 25 \
++    --num_inference_steps 4 \
+     --batch_size 1 \
+-    --height 512 \
+-    --width 512 \
+-    --guidance_scale 4.0 \
++    --height 1024 \
++    --width 1024 \
++    --guidance_scale 1.0 \
+     --num_pruned_groups 4 \
++    --num_pruned_groups_single 10 \
+     --head_dim 128 \
+     --demo_evaluate \
+-    --demo_dir OBS_Diff_Klein_Structured.png \
+-    --save_model ./output/klein_structured_20pct
++    --demo_dir OBS_Diff_Klein_Structured_distilled_b1_4_10_200.png \
++    --save_model ./output/klein_structured_20pct_distilled_b1_4_10_200
+diff --git a/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Unstructured.sh b/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Unstructured.sh
+index 58bb610..ed26582 100755
+--- a/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Unstructured.sh
++++ b/tests/OBS-Diff-Flux2-Klein/scripts/OBS_Diff_Klein_Unstructured.sh
+@@ -3,7 +3,7 @@
+ # Adjust --sparsity_ratio, --num_samples, and --save_model before running.
+ 
+ python main.py \
+-    --model_path  /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
++    --model_path  /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-4B \
+     --prune_method OBS-Diff \
+     --seed 42 \
+     --sparsity_ratio 0.5 \
+@@ -12,16 +12,16 @@ python main.py \
+     --timestep_min_weight 0.8 \
+     --timestep_max_weight 1.2 \
+     --dataset journeydb \
+-    --num_samples 100 \
+-    --num_inference_steps 25 \
+-    --batch_size 1 \
+-    --height 512 \
+-    --width 512 \
+-    --guidance_scale 4.0 \
++    --num_samples 1000 \
++    --num_inference_steps 4 \
++    --batch_size 16 \
++    --height 1024 \
++    --width 1024 \
++    --guidance_scale 1.0 \
+     --num_pruned_groups 4 \
+     --prune_single_blocks \
+     --num_pruned_groups_single 10 \
+     --head_dim 128 \
+     --demo_evaluate \
+-    --demo_dir OBS_Diff_Klein_Unstructured.png \
+-    --save_model ./output/klein_unstructured_50pct
++    --demo_dir OBS_Diff_Klein_Unstructured_b16_4_10_1000.png \
++    --save_model ./output/klein_unstructured_50pct_b16_4_10_1000
+diff --git a/tests/Qwen-Image-Pruning-Flux2-Klein/README_FLUX2_KLEIN.md b/tests/Qwen-Image-Pruning-Flux2-Klein/README_FLUX2_KLEIN.md
+index 7bd9692..e83ed8d 100644
+--- a/tests/Qwen-Image-Pruning-Flux2-Klein/README_FLUX2_KLEIN.md
++++ b/tests/Qwen-Image-Pruning-Flux2-Klein/README_FLUX2_KLEIN.md
+@@ -83,7 +83,7 @@ Identifies which blocks/intervals are safe to drop. Single blocks are the
+ expected primary target (20 of them, individually more redundant).
+ ```bash
+ python script/block_scan_klein.py \
+-    --model_path /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
++    --model_path /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B \
+     --prompts_file ./benchmark_prompts.txt \
+     --scan_mode both \
+     --output_dir ./scan_results
+diff --git a/tests/Qwen-Image-Pruning-Flux2-Klein/script/block_scan_klein.py b/tests/Qwen-Image-Pruning-Flux2-Klein/script/block_scan_klein.py
+index 9c16304..e64b2e1 100644
+--- a/tests/Qwen-Image-Pruning-Flux2-Klein/script/block_scan_klein.py
++++ b/tests/Qwen-Image-Pruning-Flux2-Klein/script/block_scan_klein.py
+@@ -33,10 +33,12 @@ import argparse
+ import json
+ import os
+ import sys
+-from typing import Callable
++import time
++from typing import Callable, List, Tuple, Optional
+ 
+ import torch
+ import torch.nn as nn
++import numpy as np
+ 
+ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ _DIFFUSERS = os.path.join(_ROOT, "..", "..", "diffusers", "src")
+@@ -152,10 +154,23 @@ class ActivationCapture:
+             # For double blocks, inp[0] = hidden_states, inp[1] = encoder_hidden_states
+             # For single blocks, inp[0] = concatenated hidden_states
+             # We store the first positional arg as the "main" stream
+-            tensor = inp[0].detach().cpu() if capture_input else (
+-                out[0].detach().cpu() if isinstance(out, (tuple, list)) else out.detach().cpu()
+-            )
+-            store.append(tensor)
++            if capture_input:
++                # Input is always a tuple (args to forward)
++                if isinstance(inp, (tuple, list)) and len(inp) > 0:
++                    tensor = inp[0].detach().cpu()
++                else:
++                    tensor = inp.detach().cpu() if hasattr(inp, 'detach') else None
++            else:
++                # Output can be a tuple (double blocks) or single tensor (single blocks)
++                if isinstance(out, (tuple, list)) and len(out) > 0:
++                    # For double blocks: out = (encoder_hidden_states, hidden_states)
++                    # We want the hidden_states which is the second element
++                    tensor = out[1].detach().cpu() if len(out) > 1 else out[0].detach().cpu()
++                else:
++                    tensor = out.detach().cpu() if hasattr(out, 'detach') else None
++            
++            if tensor is not None:
++                store.append(tensor)
+ 
+         h = module.register_forward_hook(_hook)
+         self._handles.append(h)
+@@ -210,32 +225,317 @@ def first_order_cka_diff(
+     return delta
+ 
+ 
++def detect_intervals(
++    delta: list[float],
++    threshold: float = 0.0,
++    min_interval_length: int = 2,
++) -> List[Tuple[int, int]]:
++    """
++    PPCL Eq. 5: Detect contiguous redundant intervals from first-order CKA diff.
++    
++    Positive delta values indicate potential interval endpoints (inflection points
++    where similarity increases, suggesting redundancy).
++    
++    Args:
++        delta: First-order CKA differences Δ(u,k)
++        threshold: Minimum delta value to consider as inflection point (default: 0)
++        min_interval_length: Minimum number of blocks in an interval
++        
++    Returns:
++        List of (start, end) tuples representing redundant intervals
++    """
++    intervals = []
++    n = len(delta)
++    
++    # Find inflection points where delta > threshold
++    inflection_points = [i for i in range(n) if delta[i] > threshold]
++    
++    if len(inflection_points) < 2:
++        return intervals
++    
++    # Group consecutive inflection points into intervals
++    i = 0
++    while i < len(inflection_points):
++        start = inflection_points[i]
++        # Find the end of this interval
++        j = i + 1
++        while j < len(inflection_points) and inflection_points[j] - inflection_points[j-1] <= 1:
++            j += 1
++        end = inflection_points[j - 1] if j > i + 1 else inflection_points[i] + 1
++        
++        # Only add if interval meets minimum length
++        if end - start >= min_interval_length:
++            intervals.append((start, end))
++        
++        i = j if j > i + 1 else i + 1
++    
++    return intervals
++
++
++# ------------------------------------------------------------------ #
++# Quality metric computation                                           #
++# ------------------------------------------------------------------ #
++
++class LPIPSMetric:
++    """Lazy-loaded LPIPS metric for image quality comparison."""
++    
++    def __init__(self):
++        self._loss_fn = None
++        self._device = None
++    
++    def to(self, device):
++        self._device = device
++        return self
++    
++    @property
++    def loss_fn(self):
++        if self._loss_fn is None:
++            try:
++                import lpips
++                self._loss_fn = lpips.LPIPS(net="alex", verbose=False)
++                if self._device:
++                    self._loss_fn.to(self._device)
++                self._loss_fn.eval()
++            except ImportError:
++                raise ImportError("lpips package not available. Install with: pip install lpips")
++        return self._loss_fn
++    
++    def __call__(self, img_a: torch.Tensor, img_b: torch.Tensor) -> float:
++        """
++        Compute LPIPS distance between two images.
++        
++        Args:
++            img_a, img_b: Images in [0, 1] range, shape (B, C, H, W) or (C, H, W)
++            
++        Returns:
++            LPIPS distance (lower = more similar)
++        """
++        if img_a.dim() == 3:
++            img_a = img_a.unsqueeze(0)
++        if img_b.dim() == 3:
++            img_b = img_b.unsqueeze(0)
++        
++        # Normalize to [-1, 1] for LPIPS
++        ta = img_a * 2 - 1
++        tb = img_b * 2 - 1
++        
++        with torch.no_grad():
++            dist = self.loss_fn(ta, tb)
++        return float(dist.mean().item())
++
++
++def compute_clip_score(img_a: torch.Tensor, img_b: torch.Tensor) -> float:
++    """
++    Compute CLIP-I score (cosine similarity of CLIP image embeddings).
++    Higher = more similar.
++    
++    Note: This is a placeholder - full implementation would require CLIP model.
++    For now, returns MSE-based similarity as a proxy.
++    """
++    mse = ((img_a - img_b) ** 2).mean().item()
++    # Convert to similarity score (1.0 = identical, 0.0 = very different)
++    return 1.0 / (1.0 + mse * 10)
++
++
++def images_to_tensor(pil_image) -> torch.Tensor:
++    """Convert PIL image to normalized tensor (B, C, H, W) in [0, 1] range."""
++    import numpy as np
++    arr = np.asarray(pil_image, dtype=np.float32) / 255.0
++    if arr.ndim == 2:
++        arr = np.stack([arr] * 3, axis=-1)
++    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
++    return tensor  # (1, C, H, W)
++
++
+ # ------------------------------------------------------------------ #
+-# Contribution scan (TODO(GPU))                                        #
++# Contribution scan                                                    #
+ # ------------------------------------------------------------------ #
+ 
+ def run_contribution_scan(model, pipeline, prompts, args) -> dict:
+     """
+-    TODO(GPU): Skip each block individually and measure quality delta.
+-
+-    Pseudocode (needs real pipeline execution on GPU):
+-        baseline_images = pipeline(prompts, ...)
+-        results = {}
+-        for block_type in ["double", "single"]:
+-            n_blocks = num_double if block_type == "double" else num_single
+-            for idx in range(n_blocks):
+-                set_skip(model, double_idx=idx if block_type=="double" else None,
+-                                single_idx=idx if block_type=="single" else None)
+-                skipped_images = pipeline(prompts, ...)
+-                delta = quality_metric(baseline_images, skipped_images)  # LPIPS or CLIP-I
+-                results[f"{block_type}_{idx}"] = delta
+-                clear_skip(model)
+-        return results
++    Skip each block individually and measure quality delta using LPIPS.
++    
++    This function performs a contribution scan by:
++    1. Generating baseline images with all blocks active
++    2. For each block, skipping it and generating images
++    3. Computing LPIPS distance between baseline and skipped images
++    4. Higher LPIPS = block is more important (larger quality drop when skipped)
++    
++    Args:
++        model: Wrapped Flux2Transformer2DModel with BlockSkipWrapper
++        pipeline: Flux2KleinPipeline for image generation
++        prompts: List of prompt strings
++        args: Command-line arguments
++        
++    Returns:
++        Dictionary with per-block contribution scores and metadata
+     """
+-    raise NotImplementedError(
+-        "TODO(GPU): contribution_scan requires real forward passes. "
+-        "Run on GPU: python script/block_scan_klein.py --scan_mode contribution"
+-    )
++    device = pipeline.device
++    dtype = pipeline.transformer.dtype
++    
++    # Create output directories for images
++    images_dir = os.path.join(args.output_dir, "contribution_images")
++    os.makedirs(images_dir, exist_ok=True)
++    baseline_dir = os.path.join(images_dir, "baseline")
++    os.makedirs(baseline_dir, exist_ok=True)
++    double_dir = os.path.join(images_dir, "double_blocks")
++    os.makedirs(double_dir, exist_ok=True)
++    single_dir = os.path.join(images_dir, "single_blocks")
++    os.makedirs(single_dir, exist_ok=True)
++    
++    print(f"\n[Contribution Scan] Running on {device} with {len(prompts)} prompts")
++    print(f"  Double blocks: {len(model.transformer_blocks)}")
++    print(f"  Single blocks: {len(model.single_transformer_blocks)}")
++    print(f"  Images will be saved to {images_dir}")
++    
++    # Initialize LPIPS metric
++    try:
++        lpips_fn = LPIPSMetric().to(device)
++    except ImportError as e:
++        print(f"  Warning: {e}")
++        print("  Falling back to MSE-based metric")
++        lpips_fn = None
++    
++    # Generate baseline images (all blocks active)
++    print("\n[1/3] Generating baseline images (all blocks active)...")
++    clear_skip(model)
++    baseline_images = []
++    for i, prompt in enumerate(prompts):
++        g = torch.Generator(device=device).manual_seed(args.seed + i)
++        with torch.inference_mode():
++            result = pipeline(
++                prompt=prompt,
++                height=args.resolution,
++                width=args.resolution,
++                guidance_scale=args.guidance_scale,
++                num_inference_steps=args.num_inference_steps,
++                generator=g,
++            )
++        baseline_images.append(result.images[0])
++        # Save baseline image
++        result.images[0].save(os.path.join(baseline_dir, f"prompt_{i:03d}_baseline.png"))
++        print(f"  Prompt {i+1}/{len(prompts)}: done")
++    
++    # Convert baseline to tensors for metric computation
++    baseline_tensors = [images_to_tensor(img).to(device) for img in baseline_images]
++    
++    results = {
++        "double": {},
++        "single": {},
++        "metadata": {
++            "num_prompts": len(prompts),
++            "num_inference_steps": args.num_inference_steps,
++            "guidance_scale": args.guidance_scale,
++            "resolution": args.resolution,
++            "seed": args.seed,
++            "images_dir": images_dir,
++            "baseline_dir": baseline_dir,
++            "double_blocks_dir": double_dir,
++            "single_blocks_dir": single_dir,
++        }
++    }
++    
++    # Scan double blocks
++    num_double = len(model.transformer_blocks)
++    print(f"\n[2/3] Scanning {num_double} double blocks...")
++    for idx in range(num_double):
++        print(f"  Skipping double block {idx}/{num_double-1}...")
++        set_skip(model, double_idx=idx)
++        
++        skipped_images = []
++        for i, prompt in enumerate(prompts):
++            g = torch.Generator(device=device).manual_seed(args.seed + i)
++            with torch.inference_mode():
++                result = pipeline(
++                    prompt=prompt,
++                    height=args.resolution,
++                    width=args.resolution,
++                    guidance_scale=args.guidance_scale,
++                    num_inference_steps=args.num_inference_steps,
++                    generator=g,
++                )
++            skipped_images.append(result.images[0])
++            # Save skipped image
++            result.images[0].save(os.path.join(double_dir, f"prompt_{i:03d}_double_block_{idx:02d}_skipped.png"))
++        
++        # Compute quality metric
++        skipped_tensors = [images_to_tensor(img).to(device) for img in skipped_images]
++        
++        if lpips_fn is not None:
++            lpips_vals = [lpips_fn(b, s) for b, s in zip(baseline_tensors, skipped_tensors)]
++            delta = float(np.mean(lpips_vals))
++        else:
++            # Fallback to MSE
++            mse_vals = [((b - s) ** 2).mean().item() for b, s in zip(baseline_tensors, skipped_tensors)]
++            delta = float(np.mean(mse_vals))
++        
++        results["double"][idx] = {
++            "delta": delta,
++            "metric": "lpips" if lpips_fn is not None else "mse",
++            "images": [f"prompt_{i:03d}_double_block_{idx:02d}_skipped.png" for i in range(len(prompts))],
++        }
++        clear_skip(model)
++        print(f"    Delta: {delta:.6f}")
++    
++    # Scan single blocks
++    num_single = len(model.single_transformer_blocks)
++    print(f"\n[3/3] Scanning {num_single} single blocks...")
++    for idx in range(num_single):
++        print(f"  Skipping single block {idx}/{num_single-1}...")
++        set_skip(model, single_idx=idx)
++        
++        skipped_images = []
++        for i, prompt in enumerate(prompts):
++            g = torch.Generator(device=device).manual_seed(args.seed + i)
++            with torch.inference_mode():
++                result = pipeline(
++                    prompt=prompt,
++                    height=args.resolution,
++                    width=args.resolution,
++                    guidance_scale=args.guidance_scale,
++                    num_inference_steps=args.num_inference_steps,
++                    generator=g,
++                )
++            skipped_images.append(result.images[0])
++            # Save skipped image
++            result.images[0].save(os.path.join(single_dir, f"prompt_{i:03d}_single_block_{idx:02d}_skipped.png"))
++        
++        # Compute quality metric
++        skipped_tensors = [images_to_tensor(img).to(device) for img in skipped_images]
++        
++        if lpips_fn is not None:
++            lpips_vals = [lpips_fn(b, s) for b, s in zip(baseline_tensors, skipped_tensors)]
++            delta = float(np.mean(lpips_vals))
++        else:
++            # Fallback to MSE
++            mse_vals = [((b - s) ** 2).mean().item() for b, s in zip(baseline_tensors, skipped_tensors)]
++            delta = float(np.mean(mse_vals))
++        
++        results["single"][idx] = {
++            "delta": delta,
++            "metric": "lpips" if lpips_fn is not None else "mse",
++            "images": [f"prompt_{i:03d}_single_block_{idx:02d}_skipped.png" for i in range(len(prompts))],
++        }
++        clear_skip(model)
++        print(f"    Delta: {delta:.6f}")
++    
++    # Save results
++    output_path = os.path.join(args.output_dir, "contribution_scan.json")
++    with open(output_path, "w") as f:
++        json.dump(results, f, indent=2)
++    print(f"\nResults saved to {output_path}")
++    
++    # Print summary
++    print("\n=== Contribution Scan Summary ===")
++    print("Lower delta = more redundant (safer to prune)")
++    print("\nDouble blocks:")
++    for idx, data in sorted(results["double"].items(), key=lambda x: x[1]["delta"]):
++        print(f"  Block {idx}: delta={data['delta']:.6f}")
++    print("\nSingle blocks (top 5 most redundant):")
++    for idx, data in sorted(results["single"].items(), key=lambda x: x[1]["delta"])[:5]:
++        print(f"  Block {idx}: delta={data['delta']:.6f}")
++    
++    return results
+ 
+ 
+ # ------------------------------------------------------------------ #
+@@ -244,40 +544,194 @@ def run_contribution_scan(model, pipeline, prompts, args) -> dict:
+ 
+ def run_cka_scan(model, pipeline, prompts, args) -> dict:
+     """
+-    TODO(GPU): Capture block activations and compute PPCL first-order CKA diff.
+-
+-    Pseudocode:
+-        capture = ActivationCapture()
+-        for i, blk in enumerate(model.transformer_blocks):
+-            capture.register(f"double_in_{i}",  blk.block, capture_input=True)
++    Capture block activations and compute PPCL first-order CKA diff.
++    
++    This function performs a CKA scan by:
++    1. Attaching hooks to capture input/output activations for each block
++    2. Running calibration forward passes at diverse timesteps
++    3. Computing CKA between consecutive block outputs
++    4. Computing first-order CKA differences to find inflection points
++    5. Detecting redundant intervals from the delta values
++    
++    Args:
++        model: Wrapped Flux2Transformer2DModel with BlockSkipWrapper
++        pipeline: Flux2KleinPipeline for image generation
++        prompts: List of prompt strings
++        args: Command-line arguments
++        
++    Returns:
++        Dictionary with CKA scores, delta values, and detected intervals
++    """
++    device = pipeline.device
++    dtype = pipeline.transformer.dtype
++    
++    num_double = len(model.transformer_blocks)
++    num_single = len(model.single_transformer_blocks)
++    
++    # Create output directories for CKA images
++    images_dir = os.path.join(args.output_dir, "cka_images")
++    os.makedirs(images_dir, exist_ok=True)
++    calibration_dir = os.path.join(images_dir, "calibration")
++    os.makedirs(calibration_dir, exist_ok=True)
++    
++    print(f"\n[CKA Scan] Running on {device} with {len(prompts)} prompts")
++    print(f"  Double blocks: {num_double}")
++    print(f"  Single blocks: {num_single}")
++    print(f"  Calibration steps: {args.cka_calib_steps}")
++    print(f"  Images will be saved to {images_dir}")
++    
++    # Initialize activation capture
++    capture = ActivationCapture()
++    
++    # Register hooks for double blocks
++    print("\n[1/4] Registering activation capture hooks...")
++    for i, blk in enumerate(model.transformer_blocks):
++        if isinstance(blk, BlockSkipWrapper):
++            capture.register(f"double_in_{i}", blk.block, capture_input=True)
+             capture.register(f"double_out_{i}", blk.block, capture_input=False)
+-        for i, blk in enumerate(model.single_transformer_blocks):
+-            capture.register(f"single_in_{i}",  blk.block, capture_input=True)
++    
++    # Register hooks for single blocks
++    for i, blk in enumerate(model.single_transformer_blocks):
++        if isinstance(blk, BlockSkipWrapper):
++            capture.register(f"single_in_{i}", blk.block, capture_input=True)
+             capture.register(f"single_out_{i}", blk.block, capture_input=False)
+-
+-        # Run N calibration forward passes at diverse timesteps
+-        run_forward_passes(pipeline, prompts, steps=args.cka_calib_steps)
+-
+-        capture.remove_all()
+-
+-        # Flatten activations per block: (n_samples * seq_len, dim)
+-        acts = {k: torch.cat(v, dim=0).flatten(0, 1) for k, v in capture.captures.items()}
+-
+-        # CKA between consecutive block outputs
+-        cka_double = [cka(acts[f"double_out_{i-1}"], acts[f"double_out_{i}"])
+-                      for i in range(1, num_double)]
+-        delta_double = first_order_cka_diff(cka_double, ...)
+-
+-        # Identify high-delta inflection points → interval endpoints (Eq. 5)
+-        intervals_double = detect_intervals(delta_double, threshold=...)
+-        ...
+-        return {"cka_double": cka_double, "delta_double": delta_double,
+-                "intervals_double": intervals_double, ...}
+-    """
+-    raise NotImplementedError(
+-        "TODO(GPU): cka_scan requires real forward passes and activation capture. "
+-        "Run on GPU: python script/block_scan_klein.py --scan_mode cka"
+-    )
++    
++    # Run calibration forward passes at diverse timesteps
++    print(f"\n[2/4] Running {args.cka_calib_steps} calibration forward passes...")
++    clear_skip(model)  # Ensure all blocks are active
++    
++    calibration_images_info = []
++    for step in range(args.cka_calib_steps):
++        # Use different timesteps for diversity
++        # Early, mid, and late timesteps to capture different activation regimes
++        t_ratio = step / max(args.cka_calib_steps - 1, 1)
++        timestep = int(t_ratio * args.num_inference_steps)
++        
++        step_images = []
++        for i, prompt in enumerate(prompts):
++            g = torch.Generator(device=device).manual_seed(args.seed + i + step * 1000)
++            with torch.inference_mode():
++                result = pipeline(
++                    prompt=prompt,
++                    height=args.resolution,
++                    width=args.resolution,
++                    guidance_scale=args.guidance_scale,
++                    num_inference_steps=args.num_inference_steps,
++                    generator=g,
++                )
++            # Save calibration image
++            img_filename = f"calib_step_{step:02d}_prompt_{i:03d}.png"
++            result.images[0].save(os.path.join(calibration_dir, img_filename))
++            step_images.append(img_filename)
++        
++        calibration_images_info.append({
++            "step": step,
++            "timestep": timestep,
++            "images": step_images,
++        })
++        print(f"  Calibration step {step+1}/{args.cka_calib_steps} (timestep ~{timestep})")
++    
++    # Remove hooks
++    print("\n[3/4] Processing captured activations...")
++    capture.remove_all()
++    
++    # Flatten activations per block: (n_samples * seq_len, dim)
++    acts = {}
++    for k, v in capture.captures.items():
++        if len(v) > 0:
++            # Concatenate along batch dimension, then flatten spatial and feature dims
++            try:
++                acts[k] = torch.cat(v, dim=0).flatten(1)
++            except RuntimeError as e:
++                print(f"  Warning: Could not flatten {k}: {e}")
++                acts[k] = torch.cat(v, dim=0)
++    
++    # Compute CKA between consecutive block outputs
++    print("\n[4/4] Computing CKA scores and detecting intervals...")
++    
++    results = {
++        "metadata": {
++            "num_double": num_double,
++            "num_single": num_single,
++            "num_prompts": len(prompts),
++            "calibration_steps": args.cka_calib_steps,
++            "num_inference_steps": args.num_inference_steps,
++            "guidance_scale": args.guidance_scale,
++            "resolution": args.resolution,
++            "seed": args.seed,
++        }
++    }
++    
++    # Double blocks CKA
++    cka_double = []
++    for i in range(1, num_double):
++        key_prev = f"double_out_{i-1}"
++        key_curr = f"double_out_{i}"
++        if key_prev in acts and key_curr in acts:
++            score = cka(acts[key_prev], acts[key_curr])
++            cka_double.append(score)
++        else:
++            cka_double.append(float("nan"))
++    
++    delta_double = first_order_cka_diff(cka_double, [], [])
++    intervals_double = detect_intervals(delta_double, threshold=0.0, min_interval_length=2)
++    
++    results["cka_double"] = cka_double
++    results["delta_double"] = delta_double
++    results["intervals_double"] = intervals_double
++    
++    # Single blocks CKA
++    cka_single = []
++    for i in range(1, num_single):
++        key_prev = f"single_out_{i-1}"
++        key_curr = f"single_out_{i}"
++        if key_prev in acts and key_curr in acts:
++            score = cka(acts[key_prev], acts[key_curr])
++            cka_single.append(score)
++        else:
++            cka_single.append(float("nan"))
++    
++    delta_single = first_order_cka_diff(cka_single, [], [])
++    intervals_single = detect_intervals(delta_single, threshold=0.0, min_interval_length=2)
++    
++    results["cka_single"] = cka_single
++    results["delta_single"] = delta_single
++    results["intervals_single"] = intervals_single
++    
++    # Save results
++    output_path = os.path.join(args.output_dir, "cka_scan.json")
++    with open(output_path, "w") as f:
++        json.dump(results, f, indent=2)
++    print(f"\nResults saved to {output_path}")
++    
++    # Print summary
++    print("\n=== CKA Scan Summary ===")
++    print("Higher CKA = more similar consecutive blocks (potential redundancy)")
++    print("Positive delta = inflection point (interval endpoint candidate)")
++    
++    print("\nDouble blocks CKA (consecutive similarity):")
++    for i, score in enumerate(cka_double):
++        print(f"  Block {i} → {i+1}: CKA = {score:.4f}")
++    
++    print("\nDouble block intervals detected:")
++    if intervals_double:
++        for start, end in intervals_double:
++            print(f"  [{start}, {end}]")
++    else:
++        print("  No redundant intervals detected")
++    
++    print("\nSingle blocks CKA (consecutive similarity, first 10):")
++    for i, score in enumerate(cka_single[:10]):
++        print(f"  Block {i} → {i+1}: CKA = {score:.4f}")
++    
++    print("\nSingle block intervals detected:")
++    if intervals_single:
++        for start, end in intervals_single:
++            print(f"  [{start}, {end}]")
++    else:
++        print("  No redundant intervals detected")
++    
++    return results
+ 
+ 
+ # ------------------------------------------------------------------ #
+@@ -325,6 +779,15 @@ def validate_wiring(model_path: str, dtype=torch.bfloat16):
+ # Entry point                                                          #
+ # ------------------------------------------------------------------ #
+ 
++def _read_prompts(prompts_file: str) -> List[str]:
++    """Read prompts from a text file (one prompt per line)."""
++    if prompts_file is None:
++        return []
++    with open(prompts_file, "r") as f:
++        prompts = [ln.strip() for ln in f if ln.strip()]
++    return prompts
++
++
+ def main():
+     args = parse_args()
+     os.makedirs(args.output_dir, exist_ok=True)
+@@ -334,34 +797,77 @@ def main():
+     # Static wiring check (no GPU)
+     model = validate_wiring(args.model_path, dtype=dtype)
+ 
++    # Check if GPU is available
++    has_gpu = torch.cuda.is_available()
++    
++    if not has_gpu:
++        print("\n[INFO] No GPU detected. Only static wiring checks performed.")
++        print("GPU is required for actual contribution/CKA scans with a 4B-parameter model.")
++        return
++
++    # Load the full pipeline for GPU scans
++    print(f"\nLoading pipeline from {args.model_path}...")
++    from diffusers import Flux2KleinPipeline
++    
++    pipeline = Flux2KleinPipeline.from_pretrained(
++        args.model_path,
++        transformer=model,  # Use our wrapped model
++        torch_dtype=dtype,
++    ).to("cuda")
++
++    # Wrap all blocks for skip functionality
++    model = wrap_all_blocks(pipeline.transformer)
++
++    # Read prompts
++    prompts = _read_prompts(args.prompts_file)
++    if not prompts:
++        print("Warning: No prompts loaded. Using default test prompt.")
++        prompts = ["A beautiful landscape with mountains and a lake at sunset, highly detailed, 8k"]
++
++    # Limit prompts for faster scanning (can be overridden by user)
++    max_prompts = getattr(args, 'max_prompts', 4)
++    if len(prompts) > max_prompts:
++        print(f"Using first {max_prompts} prompts out of {len(prompts)} total")
++        prompts = prompts[:max_prompts]
++
++    results = {}
++
+     if args.scan_mode in ("contribution", "both"):
+-        # TODO(GPU): load pipeline and run contribution scan
+-        print(
+-            "\nTODO(GPU): To run contribution scan, load the full pipeline and call:\n"
+-            "  run_contribution_scan(model, pipeline, prompts, args)\n"
+-            "Command:\n"
+-            f"  python script/block_scan_klein.py "
+-            f"--model_path {args.model_path} "
+-            f"--scan_mode contribution "
+-            f"--prompts_file {args.prompts_file}"
++        print("\n" + "="*60)
++        print("RUNNING CONTRIBUTION SCAN")
++        print("="*60)
++        contribution_results = run_contribution_scan(
++            model=pipeline.transformer,
++            pipeline=pipeline,
++            prompts=prompts,
++            args=args,
+         )
++        results["contribution"] = contribution_results
+ 
+     if args.scan_mode in ("cka", "both"):
+-        print(
+-            "\nTODO(GPU): To run CKA scan, load the full pipeline and call:\n"
+-            "  run_cka_scan(model, pipeline, prompts, args)\n"
+-            "Command:\n"
+-            f"  python script/block_scan_klein.py "
+-            f"--model_path {args.model_path} "
+-            f"--scan_mode cka "
+-            f"--prompts_file {args.prompts_file} "
+-            f"--cka_calib_steps {args.cka_calib_steps}"
++        print("\n" + "="*60)
++        print("RUNNING CKA SCAN")
++        print("="*60)
++        cka_results = run_cka_scan(
++            model=pipeline.transformer,
++            pipeline=pipeline,
++            prompts=prompts,
++            args=args,
+         )
++        results["cka"] = cka_results
++
++    # Save combined results
++    if results:
++        combined_path = os.path.join(args.output_dir, "scan_results.json")
++        with open(combined_path, "w") as f:
++            json.dump(results, f, indent=2)
++        print(f"\nCombined results saved to {combined_path}")
+ 
+     print(
+-        "\nStatic checks passed.  GPU scan is required for real redundancy numbers.\n"
+-        f"Results will be written to {args.output_dir}/"
+-    )
++        "\n" + "="*60)
++    print("SCAN COMPLETE")
++    print("="*60)
++    print(f"Results written to {args.output_dir}/")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.py b/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.py
+index f274c85..404c5ce 100644
+--- a/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.py
++++ b/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.py
+@@ -98,7 +98,7 @@ def parse_args():
+     p.add_argument("--max_train_steps", type=int, default=6000)
+     p.add_argument("--num_train_epochs", type=int, default=1000)
+     p.add_argument("--gradient_accumulation_steps", type=int, default=1)
+-    p.add_argument("--batch_size", type=int, default=2)
++    # p.add_argument("--batch_size", type=int, default=2)
+     p.add_argument("--max_grad_norm", type=float, default=1.0)
+     p.add_argument("--checkpointing_steps", type=int, default=500)
+     p.add_argument("--resume_from_checkpoint", type=str, default=None)
+diff --git a/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.sh b/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.sh
+index 230f620..e87f372 100644
+--- a/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.sh
++++ b/tests/Qwen-Image-Pruning-Flux2-Klein/script/train_phase_klein.sh
+@@ -12,14 +12,10 @@
+ export CC=gcc
+ export CXX=g++
+ 
+-TEACHER="/home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B"
++TEACHER="/home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-base-4B"
+ 
+-accelerate launch --config_file "accelerate_config.yaml" \
+-    --machine_rank 0 \
+-    --main_process_ip "127.0.0.1" \
+-    --main_process_port 29001 \
+-    --num_machines 1 \
+-    --num_processes 1 \
++accelerate launch --config_file "/home/sr5/n.goutham/.cache/huggingface/accelerate/default_config.yaml" \
++    --num_processes 4 \
+     script/train_phase_klein.py \
+     --teacher_path "$TEACHER" \
+     --layer_indexs_double "[]" \

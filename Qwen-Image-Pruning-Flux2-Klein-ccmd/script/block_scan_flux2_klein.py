@@ -35,6 +35,8 @@ import argparse
 import json
 import os
 import sys
+import torch
+from PIL import Image
 
 # make `import src...` work when launched from repo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -133,63 +135,224 @@ def _read_prompts(args):
     return prompts[: args.num_prompts]
 
 
-def run_contribution(pipe, prompts, args):
-    """TODO(GPU): skip each block, regenerate, measure latent-MSE delta vs full model."""
+def _get_output_dir(args):
+    """Get the base output directory from args.output path."""
+    return os.path.dirname(args.output) or "output/block_scan"
+
+
+def _save_intermediate(data, output_dir, filename, description=""):
+    """Save intermediate results to the output directory."""
+    os.makedirs(output_dir, exist_ok=True)
+    filepath = os.path.join(output_dir, filename)
+    if isinstance(data, dict):
+        with open(filepath, "w") as f:
+            json.dump(data, f, indent=2)
+    elif isinstance(data, torch.Tensor):
+        torch.save(data, filepath)
+    print(f"[SAVE] {description} -> {filepath}")
+
+
+def _save_image_from_latent(latent, output_path, prompt_text=""):
+    """Convert latent tensor to image and save as PNG."""
+    # Latent is in format [1, C, H, W], needs to be converted to PIL Image
+    # First convert from latent space to image space
+    img = latent.squeeze(0).permute(1, 2, 0).cpu().float().numpy()
+    
+    # Normalize to [0, 1] range if needed
+    img = (img - img.min()) / (img.max() - img.min() + 1e-8)
+    img = (img * 255).clip(0, 255).astype("uint8")
+    
+    # Handle grayscale vs RGB
+    if img.shape[-1] == 1:
+        img = img[:, :, 0]
+        pil_img = Image.fromarray(img, mode="L")
+    else:
+        pil_img = Image.fromarray(img[:, :, :3], mode="RGB")
+    
+    pil_img.save(output_path)
+    if prompt_text:
+        print(f"[SAVE] Image saved: {output_path}")
+    return pil_img
+
+
+def run_contribution(pipe, prompts, args, output_dir=None):
+    """TODO(GPU): skip each block, regenerate, measure latent-MSE delta vs full model.
+    
+    Saves output images at each inference step to the output directory.
+    """
     import torch
 
     transformer = pipe.transformer
     n_double = len(transformer.transformer_blocks)
     n_single = len(transformer.single_transformer_blocks)
 
-    def gen_latents(double_skip=None, single_skip=None):
+    def gen_latents_and_save(double_skip=None, single_skip=None, save_images=False, image_dir=None):
+        """Generate latents and optionally save images."""
         outs = []
         for i, prompt in enumerate(prompts):
             g = torch.Generator(device=args.device).manual_seed(args.seed + i)
             with skip_blocks(transformer, double_idx=double_skip, single_idx=single_skip):
-                lat = pipe(
+                result = pipe(
                     prompt=prompt, height=args.height, width=args.width,
                     guidance_scale=args.guidance_scale, num_inference_steps=args.num_inference_steps,
                     generator=g, output_type="latent",
-                ).images
-            outs.append(lat.float())
+                )
+                lat = result.images.float()
+                outs.append(lat)
+                
+                # Save image if requested
+                if save_images and image_dir:
+                    _save_image_from_latent(
+                        lat,
+                        os.path.join(image_dir, f"prompt{i:03d}.png"),
+                        prompt_text=prompt[:50]
+                    )
         return outs
 
-    base = gen_latents()
+    # Generate base latents (full model, no skips) and save images
+    print("\n[Contribution Pass] Generating base latents (full model)...")
+    if output_dir:
+        base_image_dir = os.path.join(output_dir, "images", "contribution", "base")
+        os.makedirs(base_image_dir, exist_ok=True)
+        print(f"[SAVE] Base images directory: {base_image_dir}")
+    else:
+        base_image_dir = None
+    
+    base = gen_latents_and_save(double_skip=None, single_skip=None, save_images=(output_dir is not None), image_dir=base_image_dir)
+    
+    # Save base latents as tensors too
+    if output_dir:
+        base_latent_dir = os.path.join(output_dir, "contribution", "base_latents")
+        os.makedirs(base_latent_dir, exist_ok=True)
+        for i, lat in enumerate(base):
+            torch.save(lat.cpu(), os.path.join(base_latent_dir, f"prompt_{i}_base.pt"))
+        print(f"[SAVE] Base latents saved to {base_latent_dir}")
 
     def delta_for(double_skip=None, single_skip=None):
-        pert = gen_latents(double_skip=double_skip, single_skip=single_skip)
+        """Calculate MSE delta between base and perturbed latents."""
+        pert = gen_latents_and_save(double_skip=double_skip, single_skip=single_skip)
         return float(sum(((a - b) ** 2).mean() for a, b in zip(base, pert)) / len(base))
 
+    # Measure delta for each double block and save images
+    print(f"\n[Contribution Pass] Scanning {n_double} double blocks...")
     contrib = {"double": [], "single": []}
     for i in range(n_double):
-        contrib["double"].append({"index": i, "latent_mse_delta": delta_for(double_skip=[i])})
+        if output_dir:
+            double_image_dir = os.path.join(output_dir, "images", "contribution", f"double_block_{i}_skipped")
+            os.makedirs(double_image_dir, exist_ok=True)
+            print(f"  Double block {i}: scanning...", end=" ")
+            delta = delta_for(double_skip=[i])
+            # Save images for this skipped block
+            gen_latents_and_save(double_skip=[i], save_images=True, image_dir=double_image_dir)
+        else:
+            delta = delta_for(double_skip=[i])
+        contrib["double"].append({"index": i, "latent_mse_delta": delta})
+        print(f"delta={delta:.6f}")
+    
+    # Save intermediate double block results
+    if output_dir:
+        _save_intermediate(
+            {"double": contrib["double"]},
+            os.path.join(output_dir, "contribution"),
+            "double_blocks.json",
+            "Double block contribution"
+        )
+
+    # Measure delta for each single block and save images
+    print(f"\n[Contribution Pass] Scanning {n_single} single blocks...")
     for i in range(n_single):
-        contrib["single"].append({"index": i, "latent_mse_delta": delta_for(single_skip=[i])})
+        if output_dir:
+            single_image_dir = os.path.join(output_dir, "images", "contribution", f"single_block_{i}_skipped")
+            os.makedirs(single_image_dir, exist_ok=True)
+            print(f"  Single block {i}: scanning...", end=" ")
+            delta = delta_for(single_skip=[i])
+            # Save images for this skipped block
+            gen_latents_and_save(single_skip=[i], save_images=True, image_dir=single_image_dir)
+        else:
+            delta = delta_for(single_skip=[i])
+        contrib["single"].append({"index": i, "latent_mse_delta": delta})
+        print(f"delta={delta:.6f}")
+    
+    # Save intermediate single block results
+    if output_dir:
+        _save_intermediate(
+            {"single": contrib["single"]},
+            os.path.join(output_dir, "contribution"),
+            "single_blocks.json",
+            "Single block contribution"
+        )
+    
+    # Save full contribution results
+    if output_dir:
+        _save_intermediate(
+            contrib,
+            os.path.join(output_dir, "contribution"),
+            "full_contribution.json",
+            "Full contribution analysis"
+        )
+
     return contrib
 
 
-def run_cka(pipe, prompts, args):
+def run_cka(pipe, prompts, args, output_dir=None):
     """TODO(GPU): capture per-block in/out activations across the whole denoising
     trajectory (all steps + CFG passes) and return averaged CKA/first-order stats.
 
     One recorder spans every prompt/step/CFG-pass; it accumulates running means in
     the hooks, so there is no single-timestep bias and no large tensors are kept.
+    
+    Saves output images at each inference step to the output directory.
     """
     import torch
 
     transformer = pipe.transformer
     text_seq_len = getattr(args, "max_sequence_length", 512)
 
+    print("\n[CKA Pass] Capturing per-block activations...")
+    
+    # Setup image output directory for CKA pass
+    cka_image_dir = None
+    if output_dir:
+        cka_image_dir = os.path.join(output_dir, "images", "cka")
+        os.makedirs(cka_image_dir, exist_ok=True)
+        print(f"[SAVE] CKA images directory: {cka_image_dir}")
+    
     with BlockActivationRecorder(transformer, text_seq_len=text_seq_len) as rec:
         for i, prompt in enumerate(prompts):
             g = torch.Generator(device=args.device).manual_seed(args.seed + i)
-            pipe(
+            result = pipe(
                 prompt=prompt, height=args.height, width=args.width,
                 guidance_scale=args.guidance_scale, num_inference_steps=args.num_inference_steps,
                 generator=g, output_type="latent",
             )
+            
+            # Save output image for this prompt
+            if cka_image_dir:
+                lat = result.images.float()
+                _save_image_from_latent(
+                    lat,
+                    os.path.join(cka_image_dir, f"prompt{i:03d}_cka.png"),
+                    prompt_text=prompt[:50]
+                )
+        
         per_block = rec.per_block_stats()
         adjacent = rec.adjacent_cka()
+    
+    # Save intermediate CKA results
+    if output_dir:
+        _save_intermediate(
+            per_block,
+            os.path.join(output_dir, "cka"),
+            "per_block_cka.json",
+            "Per-block CKA stats"
+        )
+        _save_intermediate(
+            adjacent,
+            os.path.join(output_dir, "cka"),
+            "adjacent_cka.json",
+            "Adjacent block CKA"
+        )
+    
     return per_block, adjacent
 
 
@@ -201,9 +364,39 @@ def main():
     # ---- TODO(GPU): everything below requires the GPU box ----
     pipe = _load_pipeline(args)
     prompts = _read_prompts(args)
+    
+    # Get output directory for saving intermediate results
+    output_dir = _get_output_dir(args)
+    print(f"\n[Block Scan] Output directory: {output_dir}")
 
-    contribution = run_contribution(pipe, prompts, args)
-    per_block, adjacent = run_cka(pipe, prompts, args)
+    contribution = run_contribution(pipe, prompts, args, output_dir=output_dir)
+    per_block, adjacent = run_cka(pipe, prompts, args, output_dir=output_dir)
+
+    # Compute final analysis
+    print("\n[Analysis] Computing ranked droppable blocks and redundant intervals...")
+    ranked_droppable_double = rank_droppable(per_block["double"])
+    ranked_droppable_single = rank_droppable(per_block["single"])
+    redundant_intervals_double = find_redundant_intervals(
+        per_block["double"], args.fo_threshold_double, args.min_interval_len, stream_len=len(contribution["double"])
+    )
+    redundant_intervals_single = find_redundant_intervals(
+        per_block["single"], args.fo_threshold_single, args.min_interval_len, stream_len=len(contribution["single"])
+    )
+    
+    # Save final analysis results
+    if output_dir:
+        _save_intermediate(
+            {"double": ranked_droppable_double, "single": ranked_droppable_single},
+            os.path.join(output_dir, "analysis"),
+            "ranked_droppable.json",
+            "Ranked droppable blocks"
+        )
+        _save_intermediate(
+            {"double": redundant_intervals_double, "single": redundant_intervals_single},
+            os.path.join(output_dir, "analysis"),
+            "redundant_intervals.json",
+            "Redundant intervals"
+        )
 
     report = {
         "model_path": args.model_path,
@@ -213,23 +406,19 @@ def main():
         "per_block_cka": per_block,
         "adjacent_cka": adjacent,
         "ranked_droppable": {
-            "double": rank_droppable(per_block["double"]),
-            "single": rank_droppable(per_block["single"]),
+            "double": ranked_droppable_double,
+            "single": ranked_droppable_single,
         },
         "redundant_intervals": {
-            "double": find_redundant_intervals(
-                per_block["double"], args.fo_threshold_double, args.min_interval_len, stream_len=len(contribution["double"])
-            ),
-            "single": find_redundant_intervals(
-                per_block["single"], args.fo_threshold_single, args.min_interval_len, stream_len=len(contribution["single"])
-            ),
+            "double": redundant_intervals_double,
+            "single": redundant_intervals_single,
         },
     }
 
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     with open(args.output, "w") as f:
         json.dump(report, f, indent=2)
-    print(f"wrote {args.output}")
+    print(f"\n[COMPLETE] wrote {args.output}")
     return 0
 
 

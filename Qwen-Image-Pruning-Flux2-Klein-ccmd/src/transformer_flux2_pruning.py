@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
 
@@ -99,6 +100,12 @@ def _validate_intervals(intervals: List[Interval], n_blocks: int, name: str) -> 
 
 class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
     """Flux2 transformer with PPCL interval-merge distillation hooks."""
+    
+    _supports_gradient_checkpointing = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gradient_checkpointing = False
 
     def init_distill(self, double_intervals: List[Interval], single_intervals: List[Interval]) -> None:
         """Create one trainable student block per interval; freeze everything else."""
@@ -127,12 +134,48 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
         self._double_end = {e: k for k, (s, e) in enumerate(self.double_intervals)}
         self._single_end = {e: k for k, (s, e) in enumerate(self.single_intervals)}
 
+    def _gradient_checkpointing_func_double(self, block, *args):
+        """Apply gradient checkpointing to double transformer blocks.
+        
+        Double blocks expect: hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt, image_rotary_emb, joint_attention_kwargs
+        """
+        def custom_forward(hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt, image_rotary_emb, joint_attention_kwargs):
+            return block(
+                hidden_states=hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                temb_mod_img=temb_mod_img,
+                temb_mod_txt=temb_mod_txt,
+                image_rotary_emb=image_rotary_emb,
+                joint_attention_kwargs=joint_attention_kwargs,
+            )
+        return checkpoint(custom_forward, *args, use_reentrant=False)
+
+    def _gradient_checkpointing_func_single(self, block, *args):
+        """Apply gradient checkpointing to single transformer blocks.
+        
+        Single blocks expect: hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb, joint_attention_kwargs
+        (encoder_hidden_states is None for single blocks but still required as positional arg)
+        """
+        def custom_forward(hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb, joint_attention_kwargs):
+            return block(
+                hidden_states=hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                temb_mod=temb_mod,
+                image_rotary_emb=image_rotary_emb,
+                joint_attention_kwargs=joint_attention_kwargs,
+            )
+        return checkpoint(custom_forward, *args, use_reentrant=False)
+
+    def enable_gradient_checkpointing(self):
+        """Enable gradient checkpointing for memory efficiency."""
+        self.gradient_checkpointing = True
+
     def distill_parameters(self):
         return list(self.double_distill_blocks.parameters()) + list(self.single_distill_blocks.parameters())
 
     def _run_student_double(self, block, hs_in, ehs_in, mod_img, mod_txt, rope, kwargs):
         if torch.is_grad_enabled() and self.gradient_checkpointing:
-            return self._gradient_checkpointing_func(block, hs_in, ehs_in, mod_img, mod_txt, rope, kwargs)
+            return self._gradient_checkpointing_func_double(block, hs_in, ehs_in, mod_img, mod_txt, rope, kwargs)
         return block(
             hidden_states=hs_in, encoder_hidden_states=ehs_in,
             temb_mod_img=mod_img, temb_mod_txt=mod_txt,
@@ -141,7 +184,7 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
 
     def _run_student_single(self, block, cat_in, mod, rope, kwargs):
         if torch.is_grad_enabled() and self.gradient_checkpointing:
-            return self._gradient_checkpointing_func(block, cat_in, None, mod, rope, kwargs)
+            return self._gradient_checkpointing_func_single(block, cat_in, None, mod, rope, kwargs)
         return block(
             hidden_states=cat_in, encoder_hidden_states=None,
             temb_mod=mod, image_rotary_emb=rope, joint_attention_kwargs=kwargs,
@@ -149,11 +192,26 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
 
     @torch.no_grad()
     def _embed(self, hidden_states, encoder_hidden_states, timestep, img_ids, txt_ids, guidance):
-        """Shared front-end (input projections, modulation, rope) -- teacher, no grad."""
-        timestep = timestep.to(hidden_states.dtype) * 1000
+        """
+        Shared front-end (input projections, modulation, rope) -- teacher, no grad.
+        
+        The time_guidance_embed forward does:
+          1. timesteps_proj = self.time_proj(timestep)  # outputs float32
+          2. timesteps_emb = self.timestep_embedder(timesteps_proj.to(timestep.dtype))
+        
+        Since our model weights are in dtype (e.g., bfloat16), we need timestep.dtype == model dtype
+        so that timesteps_proj.to(timestep.dtype) converts to the model's dtype.
+        """
+        # Cast timestep and guidance to the model's dtype (hidden_states.dtype)
+        # This ensures time_guidance_embed internal conversion works correctly
+        timestep = timestep.to(hidden_states.dtype) * 1000.0
         if guidance is not None:
-            guidance = guidance.to(hidden_states.dtype) * 1000
+            guidance = guidance.to(hidden_states.dtype) * 1000.0
+        else:
+            guidance = None
+        
         temb = self.time_guidance_embed(timestep, guidance)
+        # temb is now in the model's dtype (e.g., bfloat16)
 
         mod_img = self.double_stream_modulation_img(temb)
         mod_txt = self.double_stream_modulation_txt(temb)
@@ -279,11 +337,20 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
         new_config["num_single_layers"] = len(single_plan)
         return new_sd, new_config
 
-    def build_pruned_model(self) -> Tuple[Flux2Transformer2DModel, Dict[str, Any]]:
+    def build_pruned_model(self, dtype: Optional[torch.dtype] = None) -> Tuple[Flux2Transformer2DModel, Dict[str, Any]]:
         """Return a fresh base-class Flux2Transformer2DModel loaded with the pruned
-        weights (strict=True => proves no missing/unexpected keys)."""
+        weights (strict=True => proves no missing/unexpected keys).
+
+        ``from_config`` instantiates in the default float32, and ``load_state_dict``
+        copies the (e.g. bf16) source tensors INTO those float32 params -- the
+        destination dtype wins, so without this the pruned model would be float32
+        (~2x the size on disk). Pass ``dtype`` (e.g. torch.bfloat16) to cast the
+        empty model BEFORE loading so the weights stay in the intended dtype.
+        """
         new_sd, new_config = self.assemble_pruned_state_dict()
         model = Flux2Transformer2DModel.from_config(new_config)
+        if dtype is not None:
+            model = model.to(dtype=dtype)
         missing, unexpected = model.load_state_dict(new_sd, strict=False)
         if missing or unexpected:
             raise RuntimeError(f"pruned state-dict mismatch: missing={missing[:5]}... unexpected={unexpected[:5]}...")

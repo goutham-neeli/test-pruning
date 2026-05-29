@@ -33,10 +33,12 @@ import argparse
 import json
 import os
 import sys
-from typing import Callable
+import time
+from typing import Callable, List, Tuple, Optional
 
 import torch
 import torch.nn as nn
+import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DIFFUSERS = os.path.join(_ROOT, "..", "..", "diffusers", "src")
@@ -152,10 +154,23 @@ class ActivationCapture:
             # For double blocks, inp[0] = hidden_states, inp[1] = encoder_hidden_states
             # For single blocks, inp[0] = concatenated hidden_states
             # We store the first positional arg as the "main" stream
-            tensor = inp[0].detach().cpu() if capture_input else (
-                out[0].detach().cpu() if isinstance(out, (tuple, list)) else out.detach().cpu()
-            )
-            store.append(tensor)
+            if capture_input:
+                # Input is always a tuple (args to forward)
+                if isinstance(inp, (tuple, list)) and len(inp) > 0:
+                    tensor = inp[0].detach().cpu()
+                else:
+                    tensor = inp.detach().cpu() if hasattr(inp, 'detach') else None
+            else:
+                # Output can be a tuple (double blocks) or single tensor (single blocks)
+                if isinstance(out, (tuple, list)) and len(out) > 0:
+                    # For double blocks: out = (encoder_hidden_states, hidden_states)
+                    # We want the hidden_states which is the second element
+                    tensor = out[1].detach().cpu() if len(out) > 1 else out[0].detach().cpu()
+                else:
+                    tensor = out.detach().cpu() if hasattr(out, 'detach') else None
+            
+            if tensor is not None:
+                store.append(tensor)
 
         h = module.register_forward_hook(_hook)
         self._handles.append(h)
@@ -210,32 +225,317 @@ def first_order_cka_diff(
     return delta
 
 
+def detect_intervals(
+    delta: list[float],
+    threshold: float = 0.0,
+    min_interval_length: int = 2,
+) -> List[Tuple[int, int]]:
+    """
+    PPCL Eq. 5: Detect contiguous redundant intervals from first-order CKA diff.
+    
+    Positive delta values indicate potential interval endpoints (inflection points
+    where similarity increases, suggesting redundancy).
+    
+    Args:
+        delta: First-order CKA differences Δ(u,k)
+        threshold: Minimum delta value to consider as inflection point (default: 0)
+        min_interval_length: Minimum number of blocks in an interval
+        
+    Returns:
+        List of (start, end) tuples representing redundant intervals
+    """
+    intervals = []
+    n = len(delta)
+    
+    # Find inflection points where delta > threshold
+    inflection_points = [i for i in range(n) if delta[i] > threshold]
+    
+    if len(inflection_points) < 2:
+        return intervals
+    
+    # Group consecutive inflection points into intervals
+    i = 0
+    while i < len(inflection_points):
+        start = inflection_points[i]
+        # Find the end of this interval
+        j = i + 1
+        while j < len(inflection_points) and inflection_points[j] - inflection_points[j-1] <= 1:
+            j += 1
+        end = inflection_points[j - 1] if j > i + 1 else inflection_points[i] + 1
+        
+        # Only add if interval meets minimum length
+        if end - start >= min_interval_length:
+            intervals.append((start, end))
+        
+        i = j if j > i + 1 else i + 1
+    
+    return intervals
+
+
 # ------------------------------------------------------------------ #
-# Contribution scan (TODO(GPU))                                        #
+# Quality metric computation                                           #
+# ------------------------------------------------------------------ #
+
+class LPIPSMetric:
+    """Lazy-loaded LPIPS metric for image quality comparison."""
+    
+    def __init__(self):
+        self._loss_fn = None
+        self._device = None
+    
+    def to(self, device):
+        self._device = device
+        return self
+    
+    @property
+    def loss_fn(self):
+        if self._loss_fn is None:
+            try:
+                import lpips
+                self._loss_fn = lpips.LPIPS(net="alex", verbose=False)
+                if self._device:
+                    self._loss_fn.to(self._device)
+                self._loss_fn.eval()
+            except ImportError:
+                raise ImportError("lpips package not available. Install with: pip install lpips")
+        return self._loss_fn
+    
+    def __call__(self, img_a: torch.Tensor, img_b: torch.Tensor) -> float:
+        """
+        Compute LPIPS distance between two images.
+        
+        Args:
+            img_a, img_b: Images in [0, 1] range, shape (B, C, H, W) or (C, H, W)
+            
+        Returns:
+            LPIPS distance (lower = more similar)
+        """
+        if img_a.dim() == 3:
+            img_a = img_a.unsqueeze(0)
+        if img_b.dim() == 3:
+            img_b = img_b.unsqueeze(0)
+        
+        # Normalize to [-1, 1] for LPIPS
+        ta = img_a * 2 - 1
+        tb = img_b * 2 - 1
+        
+        with torch.no_grad():
+            dist = self.loss_fn(ta, tb)
+        return float(dist.mean().item())
+
+
+def compute_clip_score(img_a: torch.Tensor, img_b: torch.Tensor) -> float:
+    """
+    Compute CLIP-I score (cosine similarity of CLIP image embeddings).
+    Higher = more similar.
+    
+    Note: This is a placeholder - full implementation would require CLIP model.
+    For now, returns MSE-based similarity as a proxy.
+    """
+    mse = ((img_a - img_b) ** 2).mean().item()
+    # Convert to similarity score (1.0 = identical, 0.0 = very different)
+    return 1.0 / (1.0 + mse * 10)
+
+
+def images_to_tensor(pil_image) -> torch.Tensor:
+    """Convert PIL image to normalized tensor (B, C, H, W) in [0, 1] range."""
+    import numpy as np
+    arr = np.asarray(pil_image, dtype=np.float32) / 255.0
+    if arr.ndim == 2:
+        arr = np.stack([arr] * 3, axis=-1)
+    tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+    return tensor  # (1, C, H, W)
+
+
+# ------------------------------------------------------------------ #
+# Contribution scan                                                    #
 # ------------------------------------------------------------------ #
 
 def run_contribution_scan(model, pipeline, prompts, args) -> dict:
     """
-    TODO(GPU): Skip each block individually and measure quality delta.
-
-    Pseudocode (needs real pipeline execution on GPU):
-        baseline_images = pipeline(prompts, ...)
-        results = {}
-        for block_type in ["double", "single"]:
-            n_blocks = num_double if block_type == "double" else num_single
-            for idx in range(n_blocks):
-                set_skip(model, double_idx=idx if block_type=="double" else None,
-                                single_idx=idx if block_type=="single" else None)
-                skipped_images = pipeline(prompts, ...)
-                delta = quality_metric(baseline_images, skipped_images)  # LPIPS or CLIP-I
-                results[f"{block_type}_{idx}"] = delta
-                clear_skip(model)
-        return results
+    Skip each block individually and measure quality delta using LPIPS.
+    
+    This function performs a contribution scan by:
+    1. Generating baseline images with all blocks active
+    2. For each block, skipping it and generating images
+    3. Computing LPIPS distance between baseline and skipped images
+    4. Higher LPIPS = block is more important (larger quality drop when skipped)
+    
+    Args:
+        model: Wrapped Flux2Transformer2DModel with BlockSkipWrapper
+        pipeline: Flux2KleinPipeline for image generation
+        prompts: List of prompt strings
+        args: Command-line arguments
+        
+    Returns:
+        Dictionary with per-block contribution scores and metadata
     """
-    raise NotImplementedError(
-        "TODO(GPU): contribution_scan requires real forward passes. "
-        "Run on GPU: python script/block_scan_klein.py --scan_mode contribution"
-    )
+    device = pipeline.device
+    dtype = pipeline.transformer.dtype
+    
+    # Create output directories for images
+    images_dir = os.path.join(args.output_dir, "contribution_images")
+    os.makedirs(images_dir, exist_ok=True)
+    baseline_dir = os.path.join(images_dir, "baseline")
+    os.makedirs(baseline_dir, exist_ok=True)
+    double_dir = os.path.join(images_dir, "double_blocks")
+    os.makedirs(double_dir, exist_ok=True)
+    single_dir = os.path.join(images_dir, "single_blocks")
+    os.makedirs(single_dir, exist_ok=True)
+    
+    print(f"\n[Contribution Scan] Running on {device} with {len(prompts)} prompts")
+    print(f"  Double blocks: {len(model.transformer_blocks)}")
+    print(f"  Single blocks: {len(model.single_transformer_blocks)}")
+    print(f"  Images will be saved to {images_dir}")
+    
+    # Initialize LPIPS metric
+    try:
+        lpips_fn = LPIPSMetric().to(device)
+    except ImportError as e:
+        print(f"  Warning: {e}")
+        print("  Falling back to MSE-based metric")
+        lpips_fn = None
+    
+    # Generate baseline images (all blocks active)
+    print("\n[1/3] Generating baseline images (all blocks active)...")
+    clear_skip(model)
+    baseline_images = []
+    for i, prompt in enumerate(prompts):
+        g = torch.Generator(device=device).manual_seed(args.seed + i)
+        with torch.inference_mode():
+            result = pipeline(
+                prompt=prompt,
+                height=args.resolution,
+                width=args.resolution,
+                guidance_scale=args.guidance_scale,
+                num_inference_steps=args.num_inference_steps,
+                generator=g,
+            )
+        baseline_images.append(result.images[0])
+        # Save baseline image
+        result.images[0].save(os.path.join(baseline_dir, f"prompt_{i:03d}_baseline.png"))
+        print(f"  Prompt {i+1}/{len(prompts)}: done")
+    
+    # Convert baseline to tensors for metric computation
+    baseline_tensors = [images_to_tensor(img).to(device) for img in baseline_images]
+    
+    results = {
+        "double": {},
+        "single": {},
+        "metadata": {
+            "num_prompts": len(prompts),
+            "num_inference_steps": args.num_inference_steps,
+            "guidance_scale": args.guidance_scale,
+            "resolution": args.resolution,
+            "seed": args.seed,
+            "images_dir": images_dir,
+            "baseline_dir": baseline_dir,
+            "double_blocks_dir": double_dir,
+            "single_blocks_dir": single_dir,
+        }
+    }
+    
+    # Scan double blocks
+    num_double = len(model.transformer_blocks)
+    print(f"\n[2/3] Scanning {num_double} double blocks...")
+    for idx in range(num_double):
+        print(f"  Skipping double block {idx}/{num_double-1}...")
+        set_skip(model, double_idx=idx)
+        
+        skipped_images = []
+        for i, prompt in enumerate(prompts):
+            g = torch.Generator(device=device).manual_seed(args.seed + i)
+            with torch.inference_mode():
+                result = pipeline(
+                    prompt=prompt,
+                    height=args.resolution,
+                    width=args.resolution,
+                    guidance_scale=args.guidance_scale,
+                    num_inference_steps=args.num_inference_steps,
+                    generator=g,
+                )
+            skipped_images.append(result.images[0])
+            # Save skipped image
+            result.images[0].save(os.path.join(double_dir, f"prompt_{i:03d}_double_block_{idx:02d}_skipped.png"))
+        
+        # Compute quality metric
+        skipped_tensors = [images_to_tensor(img).to(device) for img in skipped_images]
+        
+        if lpips_fn is not None:
+            lpips_vals = [lpips_fn(b, s) for b, s in zip(baseline_tensors, skipped_tensors)]
+            delta = float(np.mean(lpips_vals))
+        else:
+            # Fallback to MSE
+            mse_vals = [((b - s) ** 2).mean().item() for b, s in zip(baseline_tensors, skipped_tensors)]
+            delta = float(np.mean(mse_vals))
+        
+        results["double"][idx] = {
+            "delta": delta,
+            "metric": "lpips" if lpips_fn is not None else "mse",
+            "images": [f"prompt_{i:03d}_double_block_{idx:02d}_skipped.png" for i in range(len(prompts))],
+        }
+        clear_skip(model)
+        print(f"    Delta: {delta:.6f}")
+    
+    # Scan single blocks
+    num_single = len(model.single_transformer_blocks)
+    print(f"\n[3/3] Scanning {num_single} single blocks...")
+    for idx in range(num_single):
+        print(f"  Skipping single block {idx}/{num_single-1}...")
+        set_skip(model, single_idx=idx)
+        
+        skipped_images = []
+        for i, prompt in enumerate(prompts):
+            g = torch.Generator(device=device).manual_seed(args.seed + i)
+            with torch.inference_mode():
+                result = pipeline(
+                    prompt=prompt,
+                    height=args.resolution,
+                    width=args.resolution,
+                    guidance_scale=args.guidance_scale,
+                    num_inference_steps=args.num_inference_steps,
+                    generator=g,
+                )
+            skipped_images.append(result.images[0])
+            # Save skipped image
+            result.images[0].save(os.path.join(single_dir, f"prompt_{i:03d}_single_block_{idx:02d}_skipped.png"))
+        
+        # Compute quality metric
+        skipped_tensors = [images_to_tensor(img).to(device) for img in skipped_images]
+        
+        if lpips_fn is not None:
+            lpips_vals = [lpips_fn(b, s) for b, s in zip(baseline_tensors, skipped_tensors)]
+            delta = float(np.mean(lpips_vals))
+        else:
+            # Fallback to MSE
+            mse_vals = [((b - s) ** 2).mean().item() for b, s in zip(baseline_tensors, skipped_tensors)]
+            delta = float(np.mean(mse_vals))
+        
+        results["single"][idx] = {
+            "delta": delta,
+            "metric": "lpips" if lpips_fn is not None else "mse",
+            "images": [f"prompt_{i:03d}_single_block_{idx:02d}_skipped.png" for i in range(len(prompts))],
+        }
+        clear_skip(model)
+        print(f"    Delta: {delta:.6f}")
+    
+    # Save results
+    output_path = os.path.join(args.output_dir, "contribution_scan.json")
+    with open(output_path, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"\nResults saved to {output_path}")
+    
+    # Print summary
+    print("\n=== Contribution Scan Summary ===")
+    print("Lower delta = more redundant (safer to prune)")
+    print("\nDouble blocks:")
+    for idx, data in sorted(results["double"].items(), key=lambda x: x[1]["delta"]):
+        print(f"  Block {idx}: delta={data['delta']:.6f}")
+    print("\nSingle blocks (top 5 most redundant):")
+    for idx, data in sorted(results["single"].items(), key=lambda x: x[1]["delta"])[:5]:
+        print(f"  Block {idx}: delta={data['delta']:.6f}")
+    
+    return results
 
 
 # ------------------------------------------------------------------ #
@@ -244,40 +544,194 @@ def run_contribution_scan(model, pipeline, prompts, args) -> dict:
 
 def run_cka_scan(model, pipeline, prompts, args) -> dict:
     """
-    TODO(GPU): Capture block activations and compute PPCL first-order CKA diff.
-
-    Pseudocode:
-        capture = ActivationCapture()
-        for i, blk in enumerate(model.transformer_blocks):
-            capture.register(f"double_in_{i}",  blk.block, capture_input=True)
-            capture.register(f"double_out_{i}", blk.block, capture_input=False)
-        for i, blk in enumerate(model.single_transformer_blocks):
-            capture.register(f"single_in_{i}",  blk.block, capture_input=True)
-            capture.register(f"single_out_{i}", blk.block, capture_input=False)
-
-        # Run N calibration forward passes at diverse timesteps
-        run_forward_passes(pipeline, prompts, steps=args.cka_calib_steps)
-
-        capture.remove_all()
-
-        # Flatten activations per block: (n_samples * seq_len, dim)
-        acts = {k: torch.cat(v, dim=0).flatten(0, 1) for k, v in capture.captures.items()}
-
-        # CKA between consecutive block outputs
-        cka_double = [cka(acts[f"double_out_{i-1}"], acts[f"double_out_{i}"])
-                      for i in range(1, num_double)]
-        delta_double = first_order_cka_diff(cka_double, ...)
-
-        # Identify high-delta inflection points → interval endpoints (Eq. 5)
-        intervals_double = detect_intervals(delta_double, threshold=...)
-        ...
-        return {"cka_double": cka_double, "delta_double": delta_double,
-                "intervals_double": intervals_double, ...}
+    Capture block activations and compute PPCL first-order CKA diff.
+    
+    This function performs a CKA scan by:
+    1. Attaching hooks to capture input/output activations for each block
+    2. Running calibration forward passes at diverse timesteps
+    3. Computing CKA between consecutive block outputs
+    4. Computing first-order CKA differences to find inflection points
+    5. Detecting redundant intervals from the delta values
+    
+    Args:
+        model: Wrapped Flux2Transformer2DModel with BlockSkipWrapper
+        pipeline: Flux2KleinPipeline for image generation
+        prompts: List of prompt strings
+        args: Command-line arguments
+        
+    Returns:
+        Dictionary with CKA scores, delta values, and detected intervals
     """
-    raise NotImplementedError(
-        "TODO(GPU): cka_scan requires real forward passes and activation capture. "
-        "Run on GPU: python script/block_scan_klein.py --scan_mode cka"
-    )
+    device = pipeline.device
+    dtype = pipeline.transformer.dtype
+    
+    num_double = len(model.transformer_blocks)
+    num_single = len(model.single_transformer_blocks)
+    
+    # Create output directories for CKA images
+    images_dir = os.path.join(args.output_dir, "cka_images")
+    os.makedirs(images_dir, exist_ok=True)
+    calibration_dir = os.path.join(images_dir, "calibration")
+    os.makedirs(calibration_dir, exist_ok=True)
+    
+    print(f"\n[CKA Scan] Running on {device} with {len(prompts)} prompts")
+    print(f"  Double blocks: {num_double}")
+    print(f"  Single blocks: {num_single}")
+    print(f"  Calibration steps: {args.cka_calib_steps}")
+    print(f"  Images will be saved to {images_dir}")
+    
+    # Initialize activation capture
+    capture = ActivationCapture()
+    
+    # Register hooks for double blocks
+    print("\n[1/4] Registering activation capture hooks...")
+    for i, blk in enumerate(model.transformer_blocks):
+        if isinstance(blk, BlockSkipWrapper):
+            capture.register(f"double_in_{i}", blk.block, capture_input=True)
+            capture.register(f"double_out_{i}", blk.block, capture_input=False)
+    
+    # Register hooks for single blocks
+    for i, blk in enumerate(model.single_transformer_blocks):
+        if isinstance(blk, BlockSkipWrapper):
+            capture.register(f"single_in_{i}", blk.block, capture_input=True)
+            capture.register(f"single_out_{i}", blk.block, capture_input=False)
+    
+    # Run calibration forward passes at diverse timesteps
+    print(f"\n[2/4] Running {args.cka_calib_steps} calibration forward passes...")
+    clear_skip(model)  # Ensure all blocks are active
+    
+    calibration_images_info = []
+    for step in range(args.cka_calib_steps):
+        # Use different timesteps for diversity
+        # Early, mid, and late timesteps to capture different activation regimes
+        t_ratio = step / max(args.cka_calib_steps - 1, 1)
+        timestep = int(t_ratio * args.num_inference_steps)
+        
+        step_images = []
+        for i, prompt in enumerate(prompts):
+            g = torch.Generator(device=device).manual_seed(args.seed + i + step * 1000)
+            with torch.inference_mode():
+                result = pipeline(
+                    prompt=prompt,
+                    height=args.resolution,
+                    width=args.resolution,
+                    guidance_scale=args.guidance_scale,
+                    num_inference_steps=args.num_inference_steps,
+                    generator=g,
+                )
+            # Save calibration image
+            img_filename = f"calib_step_{step:02d}_prompt_{i:03d}.png"
+            result.images[0].save(os.path.join(calibration_dir, img_filename))
+            step_images.append(img_filename)
+        
+        calibration_images_info.append({
+            "step": step,
+            "timestep": timestep,
+            "images": step_images,
+        })
+        print(f"  Calibration step {step+1}/{args.cka_calib_steps} (timestep ~{timestep})")
+    
+    # Remove hooks
+    print("\n[3/4] Processing captured activations...")
+    capture.remove_all()
+    
+    # Flatten activations per block: (n_samples * seq_len, dim)
+    acts = {}
+    for k, v in capture.captures.items():
+        if len(v) > 0:
+            # Concatenate along batch dimension, then flatten spatial and feature dims
+            try:
+                acts[k] = torch.cat(v, dim=0).flatten(1)
+            except RuntimeError as e:
+                print(f"  Warning: Could not flatten {k}: {e}")
+                acts[k] = torch.cat(v, dim=0)
+    
+    # Compute CKA between consecutive block outputs
+    print("\n[4/4] Computing CKA scores and detecting intervals...")
+    
+    results = {
+        "metadata": {
+            "num_double": num_double,
+            "num_single": num_single,
+            "num_prompts": len(prompts),
+            "calibration_steps": args.cka_calib_steps,
+            "num_inference_steps": args.num_inference_steps,
+            "guidance_scale": args.guidance_scale,
+            "resolution": args.resolution,
+            "seed": args.seed,
+        }
+    }
+    
+    # Double blocks CKA
+    cka_double = []
+    for i in range(1, num_double):
+        key_prev = f"double_out_{i-1}"
+        key_curr = f"double_out_{i}"
+        if key_prev in acts and key_curr in acts:
+            score = cka(acts[key_prev], acts[key_curr])
+            cka_double.append(score)
+        else:
+            cka_double.append(float("nan"))
+    
+    delta_double = first_order_cka_diff(cka_double, [], [])
+    intervals_double = detect_intervals(delta_double, threshold=0.0, min_interval_length=2)
+    
+    results["cka_double"] = cka_double
+    results["delta_double"] = delta_double
+    results["intervals_double"] = intervals_double
+    
+    # Single blocks CKA
+    cka_single = []
+    for i in range(1, num_single):
+        key_prev = f"single_out_{i-1}"
+        key_curr = f"single_out_{i}"
+        if key_prev in acts and key_curr in acts:
+            score = cka(acts[key_prev], acts[key_curr])
+            cka_single.append(score)
+        else:
+            cka_single.append(float("nan"))
+    
+    delta_single = first_order_cka_diff(cka_single, [], [])
+    intervals_single = detect_intervals(delta_single, threshold=0.0, min_interval_length=2)
+    
+    results["cka_single"] = cka_single
+    results["delta_single"] = delta_single
+    results["intervals_single"] = intervals_single
+    
+    # Save results
+    output_path = os.path.join(args.output_dir, "cka_scan.json")
+    with open(output_path, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"\nResults saved to {output_path}")
+    
+    # Print summary
+    print("\n=== CKA Scan Summary ===")
+    print("Higher CKA = more similar consecutive blocks (potential redundancy)")
+    print("Positive delta = inflection point (interval endpoint candidate)")
+    
+    print("\nDouble blocks CKA (consecutive similarity):")
+    for i, score in enumerate(cka_double):
+        print(f"  Block {i} → {i+1}: CKA = {score:.4f}")
+    
+    print("\nDouble block intervals detected:")
+    if intervals_double:
+        for start, end in intervals_double:
+            print(f"  [{start}, {end}]")
+    else:
+        print("  No redundant intervals detected")
+    
+    print("\nSingle blocks CKA (consecutive similarity, first 10):")
+    for i, score in enumerate(cka_single[:10]):
+        print(f"  Block {i} → {i+1}: CKA = {score:.4f}")
+    
+    print("\nSingle block intervals detected:")
+    if intervals_single:
+        for start, end in intervals_single:
+            print(f"  [{start}, {end}]")
+    else:
+        print("  No redundant intervals detected")
+    
+    return results
 
 
 # ------------------------------------------------------------------ #
@@ -325,6 +779,15 @@ def validate_wiring(model_path: str, dtype=torch.bfloat16):
 # Entry point                                                          #
 # ------------------------------------------------------------------ #
 
+def _read_prompts(prompts_file: str) -> List[str]:
+    """Read prompts from a text file (one prompt per line)."""
+    if prompts_file is None:
+        return []
+    with open(prompts_file, "r") as f:
+        prompts = [ln.strip() for ln in f if ln.strip()]
+    return prompts
+
+
 def main():
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
@@ -334,34 +797,77 @@ def main():
     # Static wiring check (no GPU)
     model = validate_wiring(args.model_path, dtype=dtype)
 
+    # Check if GPU is available
+    has_gpu = torch.cuda.is_available()
+    
+    if not has_gpu:
+        print("\n[INFO] No GPU detected. Only static wiring checks performed.")
+        print("GPU is required for actual contribution/CKA scans with a 4B-parameter model.")
+        return
+
+    # Load the full pipeline for GPU scans
+    print(f"\nLoading pipeline from {args.model_path}...")
+    from diffusers import Flux2KleinPipeline
+    
+    pipeline = Flux2KleinPipeline.from_pretrained(
+        args.model_path,
+        transformer=model,  # Use our wrapped model
+        torch_dtype=dtype,
+    ).to("cuda")
+
+    # Wrap all blocks for skip functionality
+    model = wrap_all_blocks(pipeline.transformer)
+
+    # Read prompts
+    prompts = _read_prompts(args.prompts_file)
+    if not prompts:
+        print("Warning: No prompts loaded. Using default test prompt.")
+        prompts = ["A beautiful landscape with mountains and a lake at sunset, highly detailed, 8k"]
+
+    # Limit prompts for faster scanning (can be overridden by user)
+    max_prompts = getattr(args, 'max_prompts', 4)
+    if len(prompts) > max_prompts:
+        print(f"Using first {max_prompts} prompts out of {len(prompts)} total")
+        prompts = prompts[:max_prompts]
+
+    results = {}
+
     if args.scan_mode in ("contribution", "both"):
-        # TODO(GPU): load pipeline and run contribution scan
-        print(
-            "\nTODO(GPU): To run contribution scan, load the full pipeline and call:\n"
-            "  run_contribution_scan(model, pipeline, prompts, args)\n"
-            "Command:\n"
-            f"  python script/block_scan_klein.py "
-            f"--model_path {args.model_path} "
-            f"--scan_mode contribution "
-            f"--prompts_file {args.prompts_file}"
+        print("\n" + "="*60)
+        print("RUNNING CONTRIBUTION SCAN")
+        print("="*60)
+        contribution_results = run_contribution_scan(
+            model=pipeline.transformer,
+            pipeline=pipeline,
+            prompts=prompts,
+            args=args,
         )
+        results["contribution"] = contribution_results
 
     if args.scan_mode in ("cka", "both"):
-        print(
-            "\nTODO(GPU): To run CKA scan, load the full pipeline and call:\n"
-            "  run_cka_scan(model, pipeline, prompts, args)\n"
-            "Command:\n"
-            f"  python script/block_scan_klein.py "
-            f"--model_path {args.model_path} "
-            f"--scan_mode cka "
-            f"--prompts_file {args.prompts_file} "
-            f"--cka_calib_steps {args.cka_calib_steps}"
+        print("\n" + "="*60)
+        print("RUNNING CKA SCAN")
+        print("="*60)
+        cka_results = run_cka_scan(
+            model=pipeline.transformer,
+            pipeline=pipeline,
+            prompts=prompts,
+            args=args,
         )
+        results["cka"] = cka_results
+
+    # Save combined results
+    if results:
+        combined_path = os.path.join(args.output_dir, "scan_results.json")
+        with open(combined_path, "w") as f:
+            json.dump(results, f, indent=2)
+        print(f"\nCombined results saved to {combined_path}")
 
     print(
-        "\nStatic checks passed.  GPU scan is required for real redundancy numbers.\n"
-        f"Results will be written to {args.output_dir}/"
-    )
+        "\n" + "="*60)
+    print("SCAN COMPLETE")
+    print("="*60)
+    print(f"Results written to {args.output_dir}/")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 # implemented (fused projection layers); use OBS_Diff_Klein_Unstructured.sh for those.
 
 python main.py \
-    --model_path  /home/gtm/2026/hf_hub_models/FLUX.2-klein-base-4B \
+    --model_path  /home/sr5/n.goutham/hf_hub_models/FLUX.2-klein-4B \
     --prune_method OBS-Diff-Structured \
     --seed 42 \
     --sparsity_ratio 0.20 \
@@ -17,13 +17,14 @@ python main.py \
     --maxlayer 5 \
     --dataset journeydb \
     --num_samples 100 \
-    --num_inference_steps 25 \
+    --num_inference_steps 4 \
     --batch_size 1 \
-    --height 512 \
-    --width 512 \
-    --guidance_scale 4.0 \
+    --height 1024 \
+    --width 1024 \
+    --guidance_scale 1.0 \
     --num_pruned_groups 4 \
+    --num_pruned_groups_single 10 \
     --head_dim 128 \
     --demo_evaluate \
-    --demo_dir OBS_Diff_Klein_Structured.png \
-    --save_model ./output/klein_structured_20pct
+    --demo_dir OBS_Diff_Klein_Structured_distilled_b1_4_10_200.png \
+    --save_model ./output/klein_structured_20pct_distilled_b1_4_10_200

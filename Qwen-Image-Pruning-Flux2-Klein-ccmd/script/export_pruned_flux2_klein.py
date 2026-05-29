@@ -81,7 +81,9 @@ def main():
     else:
         print("WARNING: no --distill_ckpt; exporting UNTRAINED (deepcopy-init) students.")
 
-    pruned, new_cfg = transformer.build_pruned_model()
+    # Pass dtype so the pruned model is built/saved in (e.g.) bf16 -- otherwise
+    # from_config instantiates float32 params and the saved model is ~2x the size.
+    pruned, new_cfg = transformer.build_pruned_model(dtype=dtype)
     os.makedirs(args.output_dir, exist_ok=True)
     pruned.save_pretrained(args.output_dir)
 
