@@ -106,6 +106,25 @@ class Flux2KleinPruningTransformer(Flux2Transformer2DModel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.gradient_checkpointing = False
+        # When True, calling the module (i.e. self(...) / DDP forward) dispatches to
+        # distill_forward and returns (loss, loss_list). This is what lets the trainer
+        # call the *DDP-wrapped* model so gradients are synchronised across ranks and
+        # accelerate's autocast wrapper is applied (see distill_forward bf16 note).
+        self._distill_mode = False
+
+    def forward(self, *args, **kwargs):
+        """Dispatch to distill_forward during distillation training, else the base forward.
+
+        The trainer must call the prepared (DDP-wrapped) model so that (a) DDP runs its
+        forward pre/post hooks and all-reduces the student gradients, and (b) accelerate's
+        mixed-precision autocast (patched onto forward) is active. Calling
+        ``model.module.distill_forward`` directly bypasses BOTH, which on multi-GPU breaks
+        gradient sync and runs the student in raw bf16 (no autocast) -- see bf16 note below.
+        """
+        if self._distill_mode and self.training:
+            kwargs.pop("return_dict", None)
+            return self.distill_forward(*args, **kwargs)
+        return super().forward(*args, **kwargs)
 
     def init_distill(self, double_intervals: List[Interval], single_intervals: List[Interval]) -> None:
         """Create one trainable student block per interval; freeze everything else."""

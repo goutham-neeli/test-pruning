@@ -138,8 +138,8 @@ def parse_args():
     p.add_argument(
         "--learning_rate",
         type=float,
-        default=1e-5,
-        help="Initial learning rate",
+        default=1e-4,
+        help="Initial learning rate (PPCL recovery distillation; original Qwen run used 1e-4)",
     )
     p.add_argument(
         "--max_train_steps",
@@ -202,8 +202,10 @@ def parse_args():
     p.add_argument(
         "--ema_decay",
         type=float,
-        default=0.9999,
-        help="EMA decay rate",
+        default=0.999,
+        help="EMA decay rate. 0.999 ~= 1k-step window (progress visible in validation soon "
+             "after it appears); 0.9999 ~= 10k-step window lags far behind and makes early "
+             "validation look frozen even when the student is training.",
     )
     p.add_argument(
         "--ema_update_after_step",
@@ -337,6 +339,26 @@ def parse_args():
     return p.parse_args()
 
 
+def compute_empirical_mu(image_seq_len: int, num_steps: int = 50) -> float:
+    """Flow-matching time-shift `mu` for FLUX.2-Klein.
+
+    Copied verbatim from diffusers' ``pipeline_flux2_klein.compute_empirical_mu`` so the
+    noise levels seen in TRAINING match the ones the pipeline samples at INFERENCE. The
+    previous hand-rolled ``1 + 0.78*log(megapixels)`` formula warped the timestep->sigma
+    curve differently from inference, so the student was feature-matched on slightly
+    out-of-distribution noise levels.
+    """
+    a1, b1 = 8.73809524e-05, 1.89833333
+    a2, b2 = 0.00016927, 0.45666666
+    if image_seq_len > 4300:
+        return float(a2 * image_seq_len + b2)
+    m_200 = a2 * image_seq_len + b2
+    m_10 = a1 * image_seq_len + b1
+    a = (m_200 - m_10) / 190.0
+    b = m_200 - 200.0 * a
+    return float(a * num_steps + b)
+
+
 def get_sigmas(scheduler, timesteps, n_dim, device, dtype):
     """Get sigmas for given timesteps."""
     sigmas = scheduler.sigmas.to(device=device, dtype=dtype)
@@ -444,14 +466,21 @@ def build_pruning_transformer(args, device=None, dtype=None):
         else:
             raise FileNotFoundError(f"No model weights found in {transformer_path}")
     
-    # Initialize distill blocks AFTER dtype cast so they inherit the correct dtype
+    # Initialize distill blocks AFTER the dtype cast (they deepcopy the bf16 teacher).
     transformer.init_distill(double_intervals, single_intervals)
-    
-    # Double-check that distill blocks are also in the correct dtype
-    transformer.double_distill_blocks.to(dtype=dtype)
-    transformer.single_distill_blocks.to(dtype=dtype)
-    
-    logger.info(f"Distill blocks initialized and cast to {dtype}")
+
+    # CRITICAL (fixes "loss not going down"): keep the TRAINABLE student blocks in
+    # float32 master weights. The frozen teacher stays bf16. With bf16 student weights
+    # the AdamW update `p -= lr * step` (lr~1e-5..1e-4) is far smaller than the bf16
+    # representable gap around a typical weight, so every update rounds straight back to
+    # the same bf16 value -- the student never moves and the loss/validation stay flat.
+    # Mixed-precision autocast (enabled in the training step) downcasts these fp32 params
+    # to bf16 for the matmuls while accumulating updates in fp32. This is the standard
+    # diffusers recipe; the original Qwen run got fp32 masters implicitly via DeepSpeed.
+    transformer.double_distill_blocks.float()
+    transformer.single_distill_blocks.float()
+
+    logger.info("Teacher kept in %s; student distill blocks kept in float32 (master weights)", dtype)
     return transformer
 
 
@@ -682,47 +711,55 @@ def validate_and_log(
     pipe.text_encoder.to(dtype=dtype)
 
     validation_dir = os.path.join(output_dir, "validation", f"step-{step}")
-    os.makedirs(validation_dir, exist_ok=True)
-
-    # Build the pruned model from current (or EMA) student weights.
-    ema_params = None
-    if ema_model is not None:
-        ema_params = model_for_eval.distill_parameters()
-        ema_model.store(ema_params)
-        ema_model.copy_to(ema_params)
     orig_transformer = pipe.transformer
-    pruned_model = None
+
+    def _render(tag: str):
+        """Assemble the pruned model from the CURRENT live student params and render."""
+        out_dir = os.path.join(validation_dir, tag)
+        os.makedirs(out_dir, exist_ok=True)
+        pruned_model = None
+        try:
+            pruned_model, _ = model_for_eval.build_pruned_model(dtype=dtype)
+            pruned_model = pruned_model.to(device).eval()
+            pipe.transformer = pruned_model
+            for prompt in validation_prompts:
+                for i in range(num_validation_images):
+                    image = pipe(
+                        prompt=prompt,
+                        height=validation_resolution,
+                        width=validation_resolution,
+                        guidance_scale=4.0,
+                        num_inference_steps=50,
+                        generator=torch.Generator(device=device).manual_seed(i),
+                    ).images[0]
+                    safe_prompt = prompt.replace(" ", "_").replace("/", "_")[:50]
+                    image.save(os.path.join(out_dir, f"{safe_prompt}_{i}.png"))
+        finally:
+            pipe.transformer = orig_transformer
+            if pruned_model is not None:
+                del pruned_model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
     try:
-        pruned_model, _ = model_for_eval.build_pruned_model(dtype=dtype)
-        pruned_model = pruned_model.to(device).eval()
-        pipe.transformer = pruned_model
+        # 1) Raw = live training weights. Shows progress immediately (no EMA lag).
+        _render("raw")
 
-        for prompt in validation_prompts:
-            for i in range(num_validation_images):
-                image = pipe(
-                    prompt=prompt,
-                    height=validation_resolution,
-                    width=validation_resolution,
-                    guidance_scale=4.0,
-                    num_inference_steps=50,
-                    generator=torch.Generator(device=device).manual_seed(i),
-                ).images[0]
-
-                safe_prompt = prompt.replace(" ", "_").replace("/", "_")[:50]
-                image_path = os.path.join(validation_dir, f"{safe_prompt}_{i}.png")
-                image.save(image_path)
+        # 2) EMA = smoothed weights (what the exported checkpoint uses). Round-trip the
+        #    EMA weights onto the live params, render, then restore so training continues
+        #    from the exact raw weights.
+        if ema_model is not None:
+            ema_params = model_for_eval.distill_parameters()
+            ema_model.store(ema_params)
+            ema_model.copy_to(ema_params)
+            try:
+                _render("ema")
+            finally:
+                ema_model.restore(ema_params)
     finally:
-        # Always restore the training transformer + EMA, and free the pruned model
-        pipe.transformer = orig_transformer
-        if ema_params is not None:
-            ema_model.restore(ema_params)
-        if pruned_model is not None:
-            del pruned_model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
         model_for_eval.train()
 
-    logger.info(f"Validation images saved to {validation_dir}")
+    logger.info(f"Validation images saved to {validation_dir} (raw/ + ema/)")
 
 
 def main():
@@ -797,16 +834,21 @@ def main():
     if args.gradient_checkpointing:
         transformer.gradient_checkpointing = True
         transformer.enable_gradient_checkpointing()
+
+    # Route forward(...) -> distill_forward so the trainer calls the DDP-wrapped model.
+    transformer._distill_mode = True
     
     # Create scheduler
     scheduler = copy.deepcopy(pipe.scheduler)
     
-    # Compute mu for time shifting based on resolution
-    # mu is used for dynamic timestep shifting during training
-    # Based on FLUX.2-Klein pipeline, mu depends on image resolution
-    megapixels = (args.resolution * args.resolution) / 1e6
-    mu = 1.0 + 0.78 * math.log(megapixels)  # Standard formula for flow matching
-    
+    # Compute mu for time shifting to MATCH the inference pipeline. The packed latent
+    # sequence length is (H // (vae_scale_factor*2)) * (W // (vae_scale_factor*2)),
+    # exactly as Flux2KleinPipeline.prepare_latents produces it.
+    patch = pipe.vae_scale_factor * 2
+    image_seq_len = (args.resolution // patch) * (args.resolution // patch)
+    mu = compute_empirical_mu(image_seq_len=image_seq_len, num_steps=50)
+    logger.info(f"Flow-matching mu={mu:.4f} (image_seq_len={image_seq_len}, patch={patch})")
+
     scheduler.set_timesteps(args.num_train_timesteps, device=device, mu=mu)
     
     # Create optimizer
@@ -1000,19 +1042,23 @@ def main():
                     sigmas = get_sigmas(scheduler, timesteps, x0.ndim, device, x0.dtype)
                     noisy = (1.0 - sigmas) * x0 + sigmas * noise
                 
-                # Forward pass
-                # Note: After accelerator.prepare(), transformer is wrapped in DistributedDataParallel
-                # Access the underlying module using .module for custom methods
-                model = transformer.module if hasattr(transformer, 'module') else transformer
-                loss, loss_list = model.distill_forward(
-                    hidden_states=noisy,
-                    encoder_hidden_states=prompt_embeds,
-                    timestep=timesteps / 1000,
-                    img_ids=latent_ids,
-                    txt_ids=text_ids,
-                    guidance=None,
-                )
-                
+                # Forward pass.
+                # Call the PREPARED (DDP-wrapped) transformer, NOT transformer.module, so
+                # DDP synchronises the student gradients across the 4 ranks. forward() is
+                # routed to distill_forward via _distill_mode. The autocast keeps the fp32
+                # student master weights while computing the matmuls in bf16 -- without it
+                # the fp32 student would receive bf16 teacher activations and error out, and
+                # raw-bf16 weights would have their tiny updates rounded away.
+                with torch.autocast(device_type=device.type, dtype=dtype, enabled=(args.mixed_precision != "no")):
+                    loss, loss_list = transformer(
+                        hidden_states=noisy,
+                        encoder_hidden_states=prompt_embeds,
+                        timestep=timesteps / 1000,
+                        img_ids=latent_ids,
+                        txt_ids=text_ids,
+                        guidance=None,
+                    )
+
                 # Scale loss for gradient accumulation
                 loss = loss / args.gradient_accumulation_steps
                 
