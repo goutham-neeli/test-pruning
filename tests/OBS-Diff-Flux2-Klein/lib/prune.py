@@ -426,7 +426,7 @@ def prune_OBS_Diff_Structured(args, pipe, target_modules, dev, timestep_weight=N
                 idx_1 = pruner_dict[(block_idx, module_name)].struct_prune(
                     sparsity=sparsity,
                     percdamp=args.percdamp,
-                    headsize=64
+                    headsize=args.head_dim,   # Klein head_dim=128 (NOT 64 like SD3)
                 )
             else:
                 idx = pruner_dict[(block_idx, module_name)].struct_prune(

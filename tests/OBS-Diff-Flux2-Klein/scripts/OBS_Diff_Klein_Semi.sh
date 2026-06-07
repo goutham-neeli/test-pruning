@@ -20,7 +20,6 @@ python main.py \
     --guidance_scale 1.0 \
     --num_pruned_groups 4 \
     --prune_single_blocks \
-    --num_pruned_groups 4 \
     --num_pruned_groups_single 10 \
     --head_dim 128 \
     --demo_evaluate \

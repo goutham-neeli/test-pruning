@@ -152,9 +152,14 @@ def main():
     # ------------------------------------------------------------------
     min_d = max(args.minlayer, 0) if args.minlayer is not None else 0
     max_d = min(args.maxlayer, num_double) if args.maxlayer is not None else num_double
-    # Structured: exclude last block by convention (paper Tables 4, 9)
-    if args.sparsity_type == "structured" and max_d == num_double:
-        max_d = num_double - 1
+    # Structured: exclude FIRST and LAST block by convention (paper Tables 4, 9).
+    # First block is the most sensitive; only override the default if the user
+    # explicitly passed --minlayer.
+    if args.sparsity_type == "structured":
+        if args.minlayer is None:
+            min_d = max(min_d, 1)            # exclude first block
+        if max_d == num_double:
+            max_d = num_double - 1           # exclude last block
     args.minlayer, args.maxlayer = min_d, max_d
     print(f"Double-stream: pruning blocks [{min_d}, {max_d})  "
           f"(model has {num_double} double + {num_single} single)")
@@ -249,14 +254,71 @@ def main():
         print(f"Demo image saved to ./eval_output/{args.demo_dir}")
 
     # ------------------------------------------------------------------
-    # Save pruned transformer
-    # ------------------------------------------------------------------\
-    from safetensors.torch import save_file
+    # Save pruned transformer (original diffusers transformer-folder format)
+    # ------------------------------------------------------------------
     if args.save_model:
-        os.makedirs(args.save_model, exist_ok=True)
-        save_path = os.path.join(args.save_model, "pruned_transformer.safetensors")
-        save_file(pipe.transformer.state_dict(), save_path)
-        print(f"Pruned transformer saved to {save_path}")
+        export_pruned_transformer(pipe, args)
+
+
+def export_pruned_transformer(pipe, args):
+    """Write the pruned transformer in the SAME layout as the original
+    `<model>/transformer/` folder so it is a drop-in:
+
+        <save_model>/diffusion_pytorch_model.safetensors   (bf16, metadata {"format":"pt"})
+        <save_model>/config.json                            (copied from the source transformer)
+        <save_model>/prune_dims.json                        (ONLY for structured; per-block dims)
+
+    Unstructured / N:M  -> shapes unchanged -> true drop-in (config.json identical).
+    Structured          -> shapes change    -> reload with lib/load_pruned.py
+                           (it reads prune_dims.json to rebuild the model first).
+    """
+    import json
+    import shutil
+    from safetensors.torch import save_file
+
+    os.makedirs(args.save_model, exist_ok=True)
+
+    # 1. weights -> contiguous bf16 state dict (same keys as the original 169-tensor file)
+    sd = {k: v.detach().contiguous().to(torch.bfloat16)
+          for k, v in pipe.transformer.state_dict().items()}
+    weights_path = os.path.join(args.save_model, "diffusion_pytorch_model.safetensors")
+    save_file(sd, weights_path, metadata={"format": "pt"})
+
+    # 2. config.json — copy the source transformer config verbatim
+    src_cfg = os.path.join(args.model_path, "transformer", "config.json")
+    if os.path.exists(src_cfg):
+        shutil.copy(src_cfg, os.path.join(args.save_model, "config.json"))
+    else:
+        print(f"WARNING: source config not found at {src_cfg}; "
+              f"copy a transformer/config.json into {args.save_model} manually.")
+
+    # 3. structured -> record per-block pruned dimensions for the loader
+    if args.sparsity_type == "structured":
+        prune_dims = {
+            "double": [
+                {"attn_heads": int(b.attn.heads),
+                 "ff_inner": int(b.ff.linear_out.in_features),
+                 "ff_ctx_inner": int(b.ff_context.linear_out.in_features)}
+                for b in pipe.transformer.transformer_blocks
+            ],
+            "single": [
+                {"attn_heads": int(b.attn.heads),
+                 "attn_inner": int(b.attn.inner_dim),
+                 "mlp_hidden": int(b.attn.mlp_hidden_dim)}
+                for b in pipe.transformer.single_transformer_blocks
+            ],
+        }
+        with open(os.path.join(args.save_model, "prune_dims.json"), "w") as f:
+            json.dump(prune_dims, f, indent=2)
+        print(f"Wrote per-block dims to {args.save_model}/prune_dims.json")
+
+    print(f"Pruned transformer exported (original format) to {args.save_model}/")
+    print(f"  -> {weights_path}")
+    if args.sparsity_type != "structured":
+        print("  Unstructured/N:M: drop-in. Copy these files over the original "
+              "model's transformer/ folder, or load with lib/load_pruned.py.")
+    else:
+        print("  Structured: reload via lib/load_pruned.load_pruned_transformer().")
 
 
 if __name__ == "__main__":

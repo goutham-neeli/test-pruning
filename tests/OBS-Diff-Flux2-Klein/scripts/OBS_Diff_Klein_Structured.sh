@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Structured (head / FFN-neuron) pruning of Flux2-Klein double-stream blocks.
-# Klein has 5 double-stream blocks; structured pruning excludes the last one by convention,
-# so maxlayer defaults to 4 (num_layers - 1). Single-stream structured pruning is not
+# Klein has 5 double-stream blocks; by convention structured pruning excludes the FIRST
+# (block 0) and LAST (block 4) blocks. With --minlayer 1 --maxlayer 5 it prunes blocks
+# 1,2,3 (maxlayer is auto-reduced to 4). Single-stream structured pruning is not
 # implemented (fused projection layers); use OBS_Diff_Klein_Unstructured.sh for those.
 
 python main.py \
@@ -13,7 +14,7 @@ python main.py \
     --timestep_weight_strategy log_decrease \
     --timestep_min_weight 0.8 \
     --timestep_max_weight 1.2 \
-    --minlayer 0 \
+    --minlayer 1 \
     --maxlayer 5 \
     --dataset journeydb \
     --num_samples 100 \
