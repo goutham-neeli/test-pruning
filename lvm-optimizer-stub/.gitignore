@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Virtual envs
+.venv/
+
+# AOTI artifacts
+*.pt2
+
+# setuptools-scm generated version file (if enabled)
+src/lvm_optimizer/_version.py

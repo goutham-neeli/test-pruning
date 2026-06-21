@@ -1,0 +1,43 @@
+Here's the complete capability inventory of lvm-optimizer as it stands.
+
+Two ways to optimize a pipeline
+lvmo.optimize(pipe, profile="balanced") — one-shot, preset-driven (the 90% path).
+lvmo.Optimizer(config).apply(pipe) — explicit, reusable, inspectable. Both run the same engine.
+Accepts any pipeline with a pipe.transformer and a callable pipe(...) (built for Flux2KleinPipeline).
+Optimization levers
+compile (implemented) — torch.compile of the transformer with: regional compilation (compile one repeated block, reuse kernels) with full-module fallback, mode/fullgraph/dynamic control, best-effort QKV fusion, optional VAE-decoder compile, auto-warmup.
+aoti (implemented) — AOTInductor: torch.export → .pt2 package → AOTIRunner swap-in. Includes a Flux2-specific build_flux2_example_inputs (correct shapes, guidance=None, return_dict=False, the .contiguous() export stride fix), static export (max_autotune), a .pt2.meta.json version sidecar, and runtime shape validation.
+olss (registered no-op stub) — sampler/step-reduction; maintainer fills the body.
+fora (registered no-op stub) — feature caching; maintainer fills the body.
+Orchestration engine
+Fixed correctness ordering — sampler → cacher → compiler (compiler always terminal); users can't misorder it.
+Compatibility enforcement (always on) — fora + aoti → hard error; fora + compile → warning; one-compiler-only check.
+Quality gates — PSNR, SSIM (via scikit-image), and max-latency, compared against a pre-optimization reference output.
+Rollback — whole-pipeline, with on_gate_fail="stop" (return last-good) or "skip" (drop that lever, continue).
+Structured report() — per-lever: applied/rolled-back, latency before/after/delta, gate result, captured exception, plus device/ordering.
+Per-lever preflight — torch presence (MissingBackendError with install hint), torch-version warning, device/CUDA check, experimental/deprecated status warnings.
+Two error tiers — config incompatibilities raise immediately; runtime lever failures are caught, recorded, and rolled back (never crash optimize()).
+Configuration & serialization
+Typed per-lever configs in category slots (Olss, Fora, Compile, AOTI) with autocomplete + per-lever validation; each has an enabled flag.
+OptimizationConfig — active_levers() (ordered, enabled-only), reserved calibration_data field for future fit-levers.
+Versioned JSON save/load — stamps schema_version, lib version, torch version, device capability; warns loudly on drift; migration hook keyed on schema version.
+Recipe persistence — Optimizer.save_recipe()/load_recipe(); refuses to save if any active lever is non-serializable/unregistered.
+No pickle — config-only JSON persistence; the only binary artifact is the torch-written .pt2.
+Profiles (presets)
+"quality" (compile only), "balanced" (olss+fora+compile, default), "max" (olss+fora+aoti — currently errors on apply by design until FORA is export-safe). Listable via available_profiles().
+Profiling & warmup
+Profiler/ProfileResult — median latency over N timed runs, configurable warmup, CUDA-synced, captures output for quality comparison.
+lvmo.warmup(pipe, ...) — standalone warmup to absorb JIT/autotune/cudagraph cost; also auto-invoked by compile/aoti.
+Hardware autodetect
+lvmo.detect() → HardwareInfo — device (cuda/mps/cpu), compute capability + sm_XY string, recommended dtype (bf16 on sm_80+, else fp16), device name, torch_dtype() resolver. Fills defaults only, never overrides explicit settings; graceful CPU/no-torch fallback.
+Extensibility
+@register_lever(category, name, config_cls, status, supported_torch, serializable) — register your own levers; third-party config classes auto-register for deserialization. Documented paths to add a new lever, a new category (slot), a profile, an ordering change, a compatibility rule, or a config field.
+Engineering / packaging properties
+Cheap, torch-free import lvm_optimizer — heavy backends imported only inside apply().
+Fully local/offline — no token, account, telemetry, or network calls.
+Optional-dependency extras — [compile], [quality], [dev], [all]; clear MissingBackendError instead of bare ImportError.
+Typed package (py.typed), src/ layout, setuptools-scm git-tag versioning with fallback.
+Release tooling — Makefile (build/check/testpypi/pypi) + RELEASING.md.
+Tests — tests/test_smoke.py (§11) runs GPU-free via a fake pipe; covers registry, ordering, incompatibility, serialization, recipe round-trip, report.
+Docs — docs/ with usage, codebase, commands, and to-do guides.
+Two honesty caveats: olss/fora are no-op stubs (so real speedup today comes from compile/aoti), and the compile/aoti runtime paths are written but not yet GPU-validated (no torch/GPU on the build box).

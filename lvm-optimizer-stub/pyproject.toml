@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lvm-optimizer-stub"
+dynamic = ["version"]
+description = "API skeleton / stub of lvm-optimizer (levers and engine are no-ops)."
+readme = "README.md"
+requires-python = ">=3.10"
+# Stub has no runtime deps (it no-ops). Add torch>=2.8, diffusers, transformers, numpy
+# when you implement the lever bodies.
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lvm_optimizer = ["py.typed"]
+
+[tool.setuptools_scm]
+fallback_version = "0.0.0"
