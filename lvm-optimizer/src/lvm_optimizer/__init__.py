@@ -1,0 +1,77 @@
+"""lvm_optimizer (`lvmo`) — optimization library for latent video & image diffusion models.
+
+Public API (plan §4): one-shot ``optimize(pipe, profile=...)`` or the explicit
+``Optimizer(cfg).apply(pipe)``, typed per-lever configs in category slots, a quality
+gate, and a standalone ``warmup`` utility.
+
+``import lvm_optimizer`` stays cheap and never imports a heavy/optional backend at
+module load (plan §13.1): the levers self-register on import (a cheap side effect),
+but each imports torch/diffusers only inside its ``apply()``.
+"""
+
+from __future__ import annotations
+
+# --- config layer (plan §4) ---
+from .config import (
+    AOTI,
+    Compile,
+    Fora,
+    LeverConfig,
+    Olss,
+    OptimizationConfig,
+    QualityGate,
+)
+
+# --- lever registry (plan §2.3) ---
+from .registry import Lever, MissingBackendError, available_levers, get_lever, register_lever
+
+# --- hardware autodetect (plan §5.2) ---
+from .hardware import HardwareInfo, detect
+
+# --- warmup utility (plan §7) ---
+from .warmup import warmup
+
+# --- orchestration entry points (plan §2.2) ---
+from .optimizer import Optimizer, optimize
+from .orchestrator import IncompatibleLeversError
+from .profiles import available_profiles
+
+# --- register the v1 levers (import side effect; cheap, no torch) ---
+from . import caching, compiler, sampler  # noqa: F401,E402
+
+# Version is derived from git tags via setuptools-scm; falls back when run from a
+# source tree without an installed dist (plan §9.1).
+from .config import _pkg_version as _pkg_version
+
+__version__ = _pkg_version()
+
+__all__ = [
+    # entry points
+    "optimize",
+    "Optimizer",
+    # config
+    "OptimizationConfig",
+    "LeverConfig",
+    "Olss",
+    "Fora",
+    "Compile",
+    "AOTI",
+    "QualityGate",
+    # registry
+    "register_lever",
+    "available_levers",
+    "get_lever",
+    "Lever",
+    # profiles
+    "available_profiles",
+    # hardware
+    "detect",
+    "HardwareInfo",
+    # utilities
+    "warmup",
+    # errors
+    "MissingBackendError",
+    "IncompatibleLeversError",
+    # meta
+    "__version__",
+]

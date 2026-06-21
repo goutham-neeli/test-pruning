@@ -1,0 +1,352 @@
+"""Orchestrator (plan §5).
+
+Owns lever **ordering** (§5.1), **hardware autodetect** wiring (§5.2),
+**compatibility enforcement** (§8), **quality gates + rollback** (§5.3), and a
+structured **report()** (§13.7). Levers are looked up from the registry by
+category/name; the orchestrator never imports lever modules directly.
+
+This is the internal engine; the public ``Optimizer`` / ``optimize()`` wrappers
+(Phase 3) sit on top of it. torch/numpy/skimage are imported lazily (only when
+profiling or evaluating a quality gate), so importing this module stays cheap.
+
+Rollback note (v1): granularity is **whole-pipeline** (plan §5.3). Levers may
+mutate the pipe in place, so a fully reversible undo is out of scope for v1; the
+orchestrator tracks the last gate-passing pipe reference and restores *that* on
+failure. Per-lever reversible rollback is a documented future improvement.
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass, field
+from typing import Any, List, Optional
+
+from . import hardware, registry
+from .config import OptimizationConfig, QualityGate
+from .profiler import Profiler, ProfileResult
+from .registry import MissingBackendError  # re-exported for callers/levers
+
+__all__ = [
+    "Orchestrator",
+    "LeverContext",
+    "IncompatibleLeversError",
+    "MissingBackendError",
+]
+
+
+class IncompatibleLeversError(ValueError):
+    """Raised when the active levers cannot be combined (plan §8)."""
+
+
+@dataclass
+class LeverContext:
+    """Read-only context handed to each lever's ``apply(pipe, cfg, ctx)``."""
+
+    device: str
+    dtype: Any                       # torch.dtype if torch is importable, else a string
+    hardware: hardware.HardwareInfo
+    original_pipe: Any
+    config: OptimizationConfig
+    height: int = 1024
+    width: int = 1024
+    steps: Optional[int] = None
+
+
+@dataclass
+class LeverRecord:
+    """Per-lever outcome captured for :meth:`Orchestrator.report`."""
+
+    category: str
+    name: str
+    status: str
+    applied: bool = False
+    rolled_back: bool = False
+    latency_before_ms: Optional[float] = None
+    latency_after_ms: Optional[float] = None
+    gate: Optional[dict] = None
+    error: Optional[str] = None
+
+    @property
+    def latency_delta_ms(self) -> Optional[float]:
+        if self.latency_before_ms is None or self.latency_after_ms is None:
+            return None
+        return self.latency_after_ms - self.latency_before_ms
+
+
+class Orchestrator:
+    """Applies a config's levers in canonical order with gates + rollback."""
+
+    def __init__(
+        self,
+        config: OptimizationConfig,
+        *,
+        on_gate_fail: str = "stop",
+        profile: bool = False,
+    ) -> None:
+        if on_gate_fail not in ("stop", "skip"):
+            raise ValueError(
+                f"on_gate_fail must be 'stop' or 'skip', got {on_gate_fail!r}"
+            )
+        self.config = config
+        self.on_gate_fail = on_gate_fail
+        self.profile = profile
+
+        self._records: List[LeverRecord] = []
+        self._ctx: Optional[LeverContext] = None
+        self._reference: Optional[ProfileResult] = None
+        self._ordering: List[str] = []
+        self._final_pipe: Any = None
+
+    # -- main entry --------------------------------------------------------- #
+    def apply(self, pipe):
+        self._check_compatibility()
+        ctx = self._build_context(pipe)
+        self._ctx = ctx
+
+        levers = self.config.active_levers()
+        self._ordering = [f"{l.category}/{l.lever_name}" for l in levers]
+
+        gate = self.config.quality_gate
+        measure = self.profile or gate is not None
+        profiler = (
+            Profiler(
+                prompt=gate.reference_prompt if gate else "a photo of a cat, high detail",
+                height=ctx.height,
+                width=ctx.width,
+                steps=ctx.steps,
+            )
+            if measure
+            else None
+        )
+
+        # Reference output captured on the pristine pipe, before any lever (§5.3).
+        if gate is not None:
+            self._reference = profiler.profile(pipe)
+
+        working = pipe
+        last_good = pipe
+        for lever_cfg in levers:
+            lever = registry.get_lever(lever_cfg.category, lever_cfg.lever_name)
+            rec = LeverRecord(category=lever.category, name=lever.name, status=lever.status)
+            self._records.append(rec)
+            self._preflight_lever(lever)
+
+            if measure:
+                rec.latency_before_ms = profiler.profile(
+                    working, capture_output=False
+                ).latency_ms
+
+            try:
+                working = lever.apply(working, lever_cfg, ctx)
+                rec.applied = True
+            except Exception as e:  # lever blew up while applying
+                rec.error = f"{type(e).__name__}: {e}"
+                rec.rolled_back = True
+                working = last_good
+                if self.on_gate_fail == "stop":
+                    self._final_pipe = working
+                    return working
+                continue
+
+            post: Optional[ProfileResult] = None
+            if measure:
+                post = profiler.profile(working, capture_output=gate is not None)
+                rec.latency_after_ms = post.latency_ms
+
+            if gate is not None:
+                result = self._evaluate_gate(gate, self._reference, post)
+                rec.gate = result
+                if not result["passed"]:
+                    rec.rolled_back = True
+                    working = last_good
+                    if self.on_gate_fail == "stop":
+                        self._final_pipe = working
+                        return working
+                    continue
+
+            last_good = working
+
+        self._final_pipe = working
+        return working
+
+    def report(self) -> dict:
+        """Structured record of what ran: ordering, per-lever timings/gates/errors."""
+        return {
+            "device": self._ctx.device if self._ctx else None,
+            "dtype": str(self._ctx.dtype) if self._ctx else None,
+            "ordering": self._ordering,
+            "on_gate_fail": self.on_gate_fail,
+            "reference_latency_ms": self._reference.latency_ms if self._reference else None,
+            "levers": [
+                {
+                    "category": r.category,
+                    "name": r.name,
+                    "status": r.status,
+                    "applied": r.applied,
+                    "rolled_back": r.rolled_back,
+                    "latency_before_ms": r.latency_before_ms,
+                    "latency_after_ms": r.latency_after_ms,
+                    "latency_delta_ms": r.latency_delta_ms,
+                    "gate": r.gate,
+                    "error": r.error,
+                }
+                for r in self._records
+            ],
+        }
+
+    # -- internals ---------------------------------------------------------- #
+    def _check_compatibility(self) -> None:
+        """Enforce the §8 compatibility matrix. Always on (no escape hatch, §13.6)."""
+        cfg = self.config
+        caching = cfg.caching if cfg.caching and getattr(cfg.caching, "enabled", True) else None
+        compiler = cfg.compile if cfg.compile and getattr(cfg.compile, "enabled", True) else None
+
+        # The single `compile` slot structurally enforces "one compiler max"; verify
+        # it actually holds a compiler-category lever.
+        if compiler is not None and compiler.category != "compiler":
+            raise IncompatibleLeversError(
+                f"The 'compile' slot must hold a compiler lever, got "
+                f"category={compiler.category!r} (lever {compiler.lever_name!r})."
+            )
+
+        if caching is not None and compiler is not None:
+            if caching.lever_name == "fora" and compiler.lever_name == "aoti":
+                raise IncompatibleLeversError(
+                    "Levers 'fora' (cacher) and 'aoti' (compiler) are incompatible: "
+                    "torch.export (required by AOTI) rejects the forward hooks and "
+                    "data-dependent control flow FORA installs. Use the 'compile' "
+                    "lever instead of 'aoti' when caching is enabled (plan §8)."
+                )
+            if caching.lever_name == "fora" and compiler.lever_name == "compile":
+                warnings.warn(
+                    "Combining 'fora' with 'compile' works but may cause graph "
+                    "breaks / recompiles from the caching hooks (plan §8).",
+                    stacklevel=2,
+                )
+
+    def _build_context(self, pipe) -> LeverContext:
+        # detect() respects an explicit device and only fills defaults (§5.2).
+        hw = hardware.detect(self.config.device)
+        dtype: Any = hw.dtype
+        try:
+            dtype = hw.torch_dtype()
+        except Exception:
+            pass  # torch unavailable: leave dtype as a string; levers validate later
+
+        height, width, steps = 1024, 1024, None
+        comp = self.config.compile
+        if comp is not None and getattr(comp, "lever_name", None) == "aoti":
+            height = getattr(comp, "example_height", height)
+            width = getattr(comp, "example_width", width)
+        samp = self.config.sampler
+        if samp is not None and getattr(samp, "lever_name", None) == "olss":
+            steps = getattr(samp, "num_inference_steps", None)
+
+        return LeverContext(
+            device=hw.device,
+            dtype=dtype,
+            hardware=hw,
+            original_pipe=pipe,
+            config=self.config,
+            height=height,
+            width=width,
+            steps=steps,
+        )
+
+    def _preflight_lever(self, lever: registry.Lever) -> None:
+        """Per-lever preflight: surface experimental/deprecated status (plan §13.5)."""
+        if lever.status == "experimental":
+            warnings.warn(
+                f"Lever {lever.category}/{lever.name} is experimental; behavior may "
+                "change or break under version drift.",
+                stacklevel=2,
+            )
+        elif lever.status == "deprecated":
+            warnings.warn(
+                f"Lever {lever.category}/{lever.name} is deprecated and scheduled for "
+                "removal.",
+                stacklevel=2,
+            )
+        # Detailed supported_torch range checks are left to each lever's own
+        # preflight (it knows its backend); the range string is informational here.
+
+    def _evaluate_gate(
+        self, gate: QualityGate, reference: Optional[ProfileResult], current: Optional[ProfileResult]
+    ) -> dict:
+        result: dict = {
+            "passed": True,
+            "psnr": None,
+            "ssim": None,
+            "latency_ms": current.latency_ms if current else None,
+            "failures": [],
+        }
+
+        if gate.max_latency_ms is not None and current is not None:
+            if current.latency_ms > gate.max_latency_ms:
+                result["passed"] = False
+                result["failures"].append(
+                    f"latency {current.latency_ms:.1f}ms > max {gate.max_latency_ms:.1f}ms"
+                )
+
+        if gate.min_psnr is not None or gate.min_ssim is not None:
+            ref_img = reference.output if reference else None
+            cur_img = current.output if current else None
+            if ref_img is None or cur_img is None:
+                result["passed"] = False
+                result["failures"].append(
+                    "quality gate set but no comparable output was captured"
+                )
+            else:
+                psnr, ssim = _quality_metrics(
+                    ref_img,
+                    cur_img,
+                    want_psnr=gate.min_psnr is not None,
+                    want_ssim=gate.min_ssim is not None,
+                )
+                result["psnr"], result["ssim"] = psnr, ssim
+                if gate.min_psnr is not None and (psnr is None or psnr < gate.min_psnr):
+                    result["passed"] = False
+                    result["failures"].append(f"psnr {psnr} < min {gate.min_psnr}")
+                if gate.min_ssim is not None and (ssim is None or ssim < gate.min_ssim):
+                    result["passed"] = False
+                    result["failures"].append(f"ssim {ssim} < min {gate.min_ssim}")
+
+        return result
+
+
+# --------------------------------------------------------------------------- #
+# Quality metric helpers (lazy backends, plan §13.1)
+# --------------------------------------------------------------------------- #
+def _quality_metrics(ref, cur, *, want_psnr: bool, want_ssim: bool):
+    try:
+        import numpy as np
+    except Exception as e:  # numpy is a core dep, but fail with a clear hint anyway
+        raise MissingBackendError(
+            "numpy is required for quality gates: pip install lvm-optimizer"
+        ) from e
+    try:
+        from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+    except Exception as e:
+        raise MissingBackendError(
+            "PSNR/SSIM quality gates need scikit-image: pip install lvm-optimizer[quality]"
+        ) from e
+
+    a = np.asarray(ref)
+    b = np.asarray(cur)
+    if a.shape != b.shape:
+        return None, None
+
+    data_range = 255 if np.issubdtype(a.dtype, np.integer) else 1.0
+    psnr = (
+        float(peak_signal_noise_ratio(a, b, data_range=data_range)) if want_psnr else None
+    )
+    ssim = (
+        float(
+            structural_similarity(
+                a, b, channel_axis=-1 if a.ndim == 3 else None, data_range=data_range
+            )
+        )
+        if want_ssim
+        else None
+    )
+    return psnr, ssim

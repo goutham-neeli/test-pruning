@@ -1,0 +1,311 @@
+# Codebase guide
+
+Every file in `lvm-optimizer`: what it does, what it contains, and how to modify it.
+Layout is `src/` (import name `lvm_optimizer`, distribution `lvm-optimizer`).
+
+```
+src/lvm_optimizer/
+├── __init__.py        public API surface; imports lever subpackages so they register
+├── py.typed           PEP 561 marker (ships type info)
+├── registry.py        @register_lever, Lever dataclass, lookups, MissingBackendError
+├── config.py          LeverConfig + Olss/Fora/Compile/AOTI, QualityGate, OptimizationConfig
+├── hardware.py        detect() -> HardwareInfo; torch/capability stamp helpers
+├── profiler.py        Profiler + ProfileResult (latency timing + output capture)
+├── warmup.py          warmup() utility
+├── orchestrator.py    Orchestrator engine: ordering, gates, rollback, report, compat
+├── optimizer.py       Optimizer class + optimize(); recipe save/load
+├── profiles.py        "quality"/"balanced"/"max" -> OptimizationConfig
+├── sampler/olss.py    OLSS lever (STUB)
+├── caching/fora.py    FORA lever (STUB)
+└── compiler/
+    ├── compile.py     torch.compile lever (implemented)
+    └── aoti.py        AOTInductor lever (implemented) + build_flux2_example_inputs + AOTIRunner
+```
+
+Dependency direction (who imports whom): `registry` and `hardware` are the leaves;
+`config` uses `hardware`; `orchestrator` uses `config`/`registry`/`hardware`/`profiler`;
+`optimizer` uses `orchestrator`/`config`/`registry`/`profiles`; levers use
+`config`/`registry`/`warmup`; `__init__` ties it together and imports the lever
+subpackages for their registration side effect. No import cycles.
+
+---
+
+## `__init__.py` — public surface
+
+**Does:** re-exports the public API and triggers lever registration.
+
+**Contains:** imports from `config`, `registry`, `hardware`, `warmup`, `optimizer`,
+`orchestrator`, `profiles`; the line `from . import caching, compiler, sampler` that
+runs each lever's `@register_lever`; `__version__ = _pkg_version()`; `__all__`.
+
+**Modify when:** you add something users should import directly. Add the import and the
+name to `__all__`. If you add a **new lever subpackage**, add it to the
+`from . import ...` registration line so it self-registers on import.
+
+---
+
+## `registry.py` — lever registry
+
+**Does:** maps `(category, name)` to a `Lever` and lets levers register themselves.
+Dependency-free (no torch) so importing it is cheap.
+
+**Contains:**
+- `Lever` (frozen dataclass): `category, name, apply, config_cls, status="stable",
+  supported_torch=None, serializable=True`.
+- `register_lever(category, name, config_cls, *, status, supported_torch, serializable)`
+  — decorator; returns the function unchanged.
+- `get_lever(category, name) -> Lever` (clear `KeyError` if absent).
+- `available_levers() -> {category: [names]}`, `iter_levers() -> [Lever]`.
+- `MissingBackendError(ImportError)` — shared so levers and the orchestrator can raise it.
+- Module-global `_REGISTRY: {category: {name: Lever}}`.
+
+**Modify when:**
+- New lever metadata field (e.g. `min_capability`) → add to `Lever` and the
+  `register_lever` kwargs.
+- Change duplicate-registration behavior (currently last-writer-wins via `setdefault`
+  + assignment) → edit `register_lever`.
+
+---
+
+## `config.py` — typed configuration + serialization
+
+**Does:** defines the typed per-lever configs, the top-level `OptimizationConfig`, and
+versioned JSON save/load.
+
+**Contains:**
+- `LeverConfig` (base): `enabled=True`; `category`/`lever_name` ClassVars; `to_dict()`
+  → `{"category","lever","params"}`; `from_dict()` (dispatches to the right subclass on
+  the base, constructs directly on a subclass; ignores unknown params for
+  forward/back-compat). `__init_subclass__` auto-registers each subclass in
+  `_CONFIG_REGISTRY` keyed by `(category, lever_name)` — this is how `from_dict`
+  rebuilds the right type without importing lever modules.
+- `Olss`, `Fora`, `Compile`, `AOTI` — the four configs (fields in USAGE §4).
+- `QualityGate` — `min_psnr/min_ssim/max_latency_ms/reference_prompt` + `to_dict/from_dict`.
+- `OptimizationConfig` — slots `sampler/caching/compile/quality_gate/device/
+  calibration_data`; `active_levers()` (enabled levers sorted by `_CATEGORY_ORDER`);
+  `to_dict/from_dict/save/load`.
+- `SCHEMA_VERSION = 1`; `_CATEGORY_ORDER` (the canonical lever order, §5.1);
+  `_CONFIG_REGISTRY`; `_pkg_version()`; `_migrate()` (validates `schema_version`, warns
+  on lib/torch/capability drift).
+
+**Modify when:**
+- **Add a field to an existing lever config** → add a dataclass field with a default.
+  Serialization is automatic (`to_dict` walks `dataclasses.fields`). Old files still
+  load (unknown/missing params are tolerated).
+- **Add a new lever category** (e.g. `attention`) → (1) ensure `_CATEGORY_ORDER` has it
+  (`attention` and `quantizer` are already reserved); (2) add a **slot** to
+  `OptimizationConfig` (e.g. `attention: LeverConfig | None = None`); (3) add that slot
+  to the `slots` list in `active_levers()`; (4) add it to `to_dict()`/`from_dict()`'s
+  `levers` mapping. Then write the lever + config class as usual.
+- **Change the serialized format** → bump `SCHEMA_VERSION` and add a migration branch in
+  `_migrate()` keyed on the old version (never silently reinterpret old files, §13.2).
+- **Change ordering** → edit `_CATEGORY_ORDER` (lower number runs first; compiler must
+  stay highest/last).
+
+---
+
+## `hardware.py` — device autodetect
+
+**Does:** detects device/capability/dtype; provides the env stamp helpers used by
+serialization. torch imported lazily.
+
+**Contains:**
+- `HardwareInfo` (frozen): `device, cc, dtype, name`; `.sm` (`"sm_90"`); `.torch_dtype()`
+  (resolves the dtype string to a real `torch.dtype`).
+- `detect(device=None) -> HardwareInfo` — respects an explicit `device`, degrades to CPU
+  when CUDA/torch absent, recommends bf16 on sm_80+ else fp16.
+- `torch_version()`, `capability_string()` — used to stamp configs (§13.2).
+
+**Modify when:**
+- Dtype policy (e.g. fp8 on newer GPUs) → edit `detect()`.
+- Add a backend (ROCm/XPU) → extend the device branches in `detect()`.
+
+---
+
+## `profiler.py` — latency profiler
+
+**Does:** times `pipe(prompt, ...)` calls (median of N runs, CUDA-synced) and captures
+an output for quality comparison. Used by the orchestrator for gates and latency deltas.
+
+**Contains:**
+- `ProfileResult`: `latency_ms, output, latencies_ms, num_runs, device`.
+- `Profiler(warmup_runs=1, timed_runs=3, prompt, height, width, steps)` with
+  `profile(pipe, *, prompt, height, width, steps, warmup_runs, timed_runs,
+  capture_output)`.
+- Helpers `_try_torch`, `_sync`, `_extract_output` (pulls `.images[0]` if present).
+
+**Modify when:**
+- Want VRAM/throughput metrics → extend `ProfileResult` and `Profiler.profile`.
+- Different call signature for a non-diffusers pipe → adjust `Profiler._run`
+  (it already falls back to `pipe(prompt)` on `TypeError`).
+
+---
+
+## `warmup.py` — warmup utility
+
+**Does:** runs throwaway inferences at the deployment shape to absorb compile/autotune/
+cudagraph cost. Public (`lvmo.warmup`) and called by compile/aoti via `cfg.warmup`.
+
+**Contains:** `warmup(pipe, *, num_runs=2, prompt="warmup", height=1024, width=1024,
+steps=4, ctx=None)`. No-op if `pipe` isn't callable; CUDA-synced between runs.
+
+**Modify when:** you need warmup to pull the shape from `ctx` automatically — currently
+callers pass explicit `height/width/steps` (the levers pass `ctx.height/width/steps`).
+
+---
+
+## `orchestrator.py` — the engine
+
+**Does:** applies a config's levers in canonical order with hardware context, §8
+compatibility checks, quality gates, rollback, and a structured report. The public
+`Optimizer` wraps this.
+
+**Contains:**
+- `IncompatibleLeversError(ValueError)`; re-exports `MissingBackendError`.
+- `LeverContext`: `device, dtype, hardware, original_pipe, config, height, width, steps`
+  — handed to every lever's `apply(pipe, cfg, ctx)`.
+- `LeverRecord`: per-lever outcome (`applied, rolled_back, latency_before/after_ms,
+  latency_delta_ms, gate, error`).
+- `Orchestrator(config, *, on_gate_fail="stop", profile=False)`:
+  - `apply(pipe)` — the main loop (compat check → build ctx → reference profile if gated
+    → per lever: preflight, profile-before, `lever.apply`, profile-after, gate eval,
+    rollback).
+  - `report()` — the dict described in USAGE §6.
+  - `_check_compatibility()` — §8 rules (fora+aoti error; fora+compile warn; compile slot
+    must be category "compiler").
+  - `_build_context()` — `hardware.detect(config.device)` → `LeverContext`; resolves a
+    real `torch.dtype` when torch is present; derives target `height/width/steps` from
+    the AOTI/Olss configs.
+  - `_preflight_lever()` — warns on `experimental`/`deprecated` status.
+  - `_evaluate_gate()` — latency + PSNR/SSIM comparison.
+- `_quality_metrics(...)` — module-level; imports numpy + skimage lazily, raises
+  `MissingBackendError` if absent.
+
+**Modify when:**
+- **Add a compatibility rule** → `_check_compatibility()`.
+- **Change rollback semantics / add per-lever undo** → the loop in `apply()` (it tracks
+  `last_good`; in-place mutations aren't reversed in v1).
+- **Add `force=`/per-lever override** → do it here, and make sure it still logs the
+  exact check bypassed (§13.6 — no silent escape hatch).
+- **Richer gate metrics (LPIPS, etc.)** → `_evaluate_gate` + `_quality_metrics`.
+- **Pass more to levers** → add fields to `LeverContext` and set them in `_build_context`.
+
+---
+
+## `optimizer.py` — public Optimizer + optimize()
+
+**Does:** the public façade. `optimize()` resolves a profile/config and applies it;
+`Optimizer` is the reusable object with `report()` and recipe persistence.
+
+**Contains:**
+- `Optimizer(config, *, on_gate_fail="stop", profile=False)`: `apply(pipe)`, `report()`,
+  `save_recipe(path)` (refuses if an active lever is non-serializable/unregistered, §13.4),
+  `load_recipe(path, **kwargs)` (classmethod → rebuilt `Optimizer`).
+- `optimize(pipe, *, profile="balanced", config=None, on_gate_fail="stop", **overrides)`.
+
+**Modify when:**
+- Expose latency profiling through `optimize()` → forward a `profile_latency=` kwarg into
+  `Optimizer(..., profile=...)` (kept off `optimize()` today to avoid the `profile`
+  name clash with the preset name).
+- Different recipe format / metadata → `save_recipe`/`load_recipe`.
+
+---
+
+## `profiles.py` — presets
+
+**Does:** named functions returning an `OptimizationConfig`.
+
+**Contains:** `_quality`, `_balanced`, `_max`; the `_PROFILES` dict; `get_profile(name)`
+and `available_profiles()`.
+
+**Modify when:** **add a profile** → write a `_myprofile() -> OptimizationConfig` and add
+`"myprofile": _myprofile` to `_PROFILES`. (Note the current `_max` is `olss+fora+aoti`,
+which the orchestrator rejects until FORA is export-safe — see USAGE §3.)
+
+---
+
+## `sampler/olss.py`, `caching/fora.py` — STUB levers
+
+**Does:** registered no-ops (`status="experimental"`) that return the pipe unchanged.
+
+**Contains:** a single `@register_lever(...)`-decorated function with a
+`# TODO(maintainer)` docstring describing the intended algorithm.
+
+**Modify when (this is the maintainer's main job):** implement the body.
+- `olss(pipe, cfg, ctx)` — fit the subspace, install the reduced schedule on
+  `pipe.scheduler` / patch the denoise loop. Must run *before* caching. Use
+  `cfg.num_inference_steps`, `cfg.num_basis`.
+- `fora(pipe, cfg, ctx)` — register forward hooks on `pipe.transformer` blocks to reuse
+  cached outputs every `cfg.cache_interval` steps. Remember it's `aoti`-incompatible.
+  If you make it `torch.export`-safe, also relax the §8 rule in
+  `orchestrator._check_compatibility`.
+Each subpackage `__init__.py` imports its module so registration happens; keep that.
+
+---
+
+## `compiler/compile.py` — torch.compile lever (implemented)
+
+**Does:** compiles `pipe.transformer` (and optionally the VAE decoder).
+
+**Contains:** `compile_lever(pipe, cfg, ctx)` (preflight: `_require_torch`,
+`_warn_if_old_torch`, `_warn_if_not_cuda`; best-effort QKV fusion; regional
+compilation via `transformer.compile_repeated_blocks(mode=, fullgraph=, dynamic=)` with
+full-module fallback; optional VAE compile; warmup). Helpers `_require_torch`,
+`_warn_if_old_torch`, `_warn_if_not_cuda`.
+
+**Modify when:**
+- New `Compile` knob (e.g. `compile_text_encoder`) → add the field in `config.py` and
+  handle it here.
+- Different regional-compilation API in your diffusers version → the regional branch.
+
+---
+
+## `compiler/aoti.py` — AOTInductor lever (implemented)
+
+**Does:** exports the transformer with `torch.export`, AOT-compiles to a `.pt2`, writes a
+version sidecar, and swaps in an `AOTIRunner`.
+
+**Contains:**
+- `aoti_lever(pipe, cfg, ctx)` — preflight → `build_flux2_example_inputs` → `torch.export.
+  export(...)` → `torch._inductor.aoti_compile_and_package(...)` → sidecar write+verify →
+  `aoti_load_package` → wrap in `AOTIRunner` → warmup.
+- `build_flux2_example_inputs(transformer, *, height, width, steps, device, dtype,
+  batch_size=1, max_sequence_length=512, vae_scale_factor=8)` — builds the exact forward
+  kwargs for `Flux2Transformer2DModel`: `hidden_states (B, img_seq, in_channels)`,
+  `encoder_hidden_states (B, 512, joint_attention_dim)`, `timestep (B,)`, `img_ids/
+  txt_ids (B, S, 4)` made `.contiguous()` (the export stride fix, §6.4), `guidance=None`,
+  `return_dict=False`. Shapes are read from `transformer.config`; only kwargs the real
+  `forward` accepts are kept.
+- `_latent_ids`, `_text_ids` — id builders mirroring the Klein pipeline.
+- `AOTIRunner` — plain class (not `nn.Module`); `__getattr__` delegates to the original
+  transformer (so `config`/`dtype`/`cache_context`/`.to()` keep working), `__call__`/
+  `forward` route the tensor inputs through the loaded package (`_invoke` tries kwargs
+  then positional), map output back to `Transformer2DModelOutput`, and `_validate_shapes`
+  warns on runtime/export shape mismatch.
+- `_write_sidecar`/`_verify_sidecar` (torch+capability stamp; warn on mismatch).
+- `SIDECAR_SCHEMA_VERSION`; helpers `_require_torch`/`_warn_if_old_torch`/`_warn_if_not_cuda`.
+
+**Modify when (most likely spots on first GPU run):**
+- **Inputs don't match your model** → `build_flux2_example_inputs` (re-read the live
+  `Flux2Transformer2DModel.forward`; check `vae_scale_factor` and `max_sequence_length`).
+- **Loaded-package call convention differs** → `AOTIRunner._invoke` (the kwargs-vs-
+  positional fallback).
+- **Dynamic shapes** → currently warns + exports static; implement `dynamic_shapes`
+  derivation in `aoti_lever` and pass it to `torch.export.export`.
+
+---
+
+## Common "how do I…" recipes
+
+| Goal | Where |
+| --- | --- |
+| Add a profile | `profiles.py`: new function + `_PROFILES` entry |
+| Add a lever in an existing category | new module under that subpackage, `@register_lever`, add a config class in `config.py`; import it from the subpackage `__init__` |
+| Add a brand-new category | `config.py`: `_CATEGORY_ORDER` (reserved entries exist), new `OptimizationConfig` slot, update `active_levers()` + `to_dict/from_dict`; then add the lever |
+| Change lever order | `config.py`: `_CATEGORY_ORDER` |
+| Add a compatibility rule | `orchestrator.py`: `_check_compatibility()` |
+| Add a config field | `config.py`: add a dataclass field (serialization is automatic) |
+| Bump the save format | `config.py`: `SCHEMA_VERSION` + a branch in `_migrate()` |
+| Mark a lever experimental / non-serializable | the `@register_lever(..., status=..., serializable=...)` call |
+| New quality metric | `orchestrator.py`: `_evaluate_gate` + `_quality_metrics` |
+| Implement OLSS / FORA | `sampler/olss.py` / `caching/fora.py` bodies |

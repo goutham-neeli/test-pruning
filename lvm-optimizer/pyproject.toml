@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lvm-optimizer"
+dynamic = ["version"]
+description = "Pruna-style optimization library for latent video & image diffusion models (first target: FLUX.2-klein-4B)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "lvm_optimizer maintainers" }]
+keywords = ["diffusion", "torch.compile", "aoti", "flux", "optimization", "inference"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Core stays light (see detailed_plan.md §13.1): only torch, the pipeline lib we
+# integrate with, and numpy. Everything else lives behind an extra below.
+dependencies = [
+    "torch>=2.8",
+    "diffusers",
+    "transformers",
+    "numpy",
+]
+
+[project.optional-dependencies]
+compile = []                            # torch already required; placeholder for backend pins
+quality = ["scikit-image"]              # PSNR/SSIM for the quality gate
+dev = ["pytest", "build", "twine"]
+all = ["lvm-optimizer[compile,quality]"]
+
+[project.urls]
+Homepage = "https://github.com/black-forest-labs/lvm-optimizer"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lvm_optimizer = ["py.typed"]
+
+# Version is derived from git tags (setuptools-scm). This package is its own repo,
+# so plain `v*` tags are used. If it is ever vendored into another repo as a
+# subfolder, switch to prefixed tags per detailed_plan.md §9.1:
+#   root = ".."
+#   git_describe_command = "git describe --dirty --tags --long --match 'lvm-optimizer-v*'"
+# `fallback_version` lets `pip install -e .` and `python -m build` succeed before
+# the first tag exists (or outside a git checkout).
+[tool.setuptools_scm]
+fallback_version = "0.0.0"

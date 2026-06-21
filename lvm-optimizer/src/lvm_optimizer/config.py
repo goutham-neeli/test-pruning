@@ -1,0 +1,269 @@
+"""Typed configuration layer (plan §4).
+
+Each lever owns a small typed config object (a :class:`LeverConfig` subclass). The
+top-level :class:`OptimizationConfig` holds them in **category slots** rather than
+flat kwargs, which keeps autocomplete + per-lever validation, avoids cross-lever
+name collisions, lets third-party levers slot in their own dataclass, and
+serializes cleanly (plan §2.1).
+
+Serialization embeds a version/env stamp and validates it on load (plan §13.2):
+configs are never reinterpreted silently across schema/library/torch drift.
+
+This module imports torch only lazily (via :mod:`hardware`) when *serializing*, so
+``import lvm_optimizer`` stays cheap and works without torch (plan §13.1).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import warnings
+from dataclasses import dataclass, fields
+from typing import Any, ClassVar, Dict, List, Optional
+
+from . import hardware
+
+# Bump when the serialized layout changes; gate migrations on it (plan §13.2).
+SCHEMA_VERSION = 1
+
+# Canonical category order (plan §5.1). compiler is always terminal because
+# torch.compile / torch.export trace the *final* module graph.
+_CATEGORY_ORDER: Dict[str, int] = {
+    "sampler": 0,
+    "cacher": 1,
+    "attention": 2,   # reserved for a future lever
+    "quantizer": 3,   # reserved for a future lever
+    "compiler": 4,
+}
+
+# (category, lever_name) -> LeverConfig subclass. Populated by __init_subclass__ so
+# from_dict can rebuild the right concrete config without importing lever modules.
+_CONFIG_REGISTRY: Dict[tuple[str, str], type] = {}
+
+
+# --------------------------------------------------------------------------- #
+# Base lever config
+# --------------------------------------------------------------------------- #
+@dataclass
+class LeverConfig:
+    """Base class for every lever's config. Subclasses add typed fields.
+
+    Subclasses must set the class attributes ``category`` and ``lever_name``; doing
+    so auto-registers the subclass for deserialization.
+    """
+
+    enabled: bool = True
+
+    # Set by each subclass (class-level, not dataclass fields):
+    category: ClassVar[str]
+    lever_name: ClassVar[str]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        category = getattr(cls, "category", None)
+        lever_name = getattr(cls, "lever_name", None)
+        if category is not None and lever_name is not None:
+            _CONFIG_REGISTRY[(category, lever_name)] = cls
+
+    def to_dict(self) -> dict:
+        """Serialize to ``{"category", "lever", "params": {...}}``."""
+        params = {f.name: getattr(self, f.name) for f in fields(self)}
+        return {"category": self.category, "lever": self.lever_name, "params": params}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LeverConfig":
+        """Rebuild a lever config.
+
+        Called on the base class it dispatches to the concrete subclass via
+        ``(category, lever)``; called on a subclass it constructs that subclass.
+        Unknown params are ignored so old/forward configs still load (plan §13.2).
+        """
+        target = cls
+        if cls is LeverConfig:
+            key = (d.get("category"), d.get("lever"))
+            target = _CONFIG_REGISTRY.get(key)
+            if target is None:
+                raise ValueError(
+                    f"Unknown lever config {key!r}; registered: {sorted(_CONFIG_REGISTRY)}"
+                )
+        valid = {f.name for f in fields(target)}
+        params = {k: v for k, v in d.get("params", {}).items() if k in valid}
+        return target(**params)
+
+
+# --------------------------------------------------------------------------- #
+# Per-lever configs (v1)  — plan §4.2
+# --------------------------------------------------------------------------- #
+@dataclass
+class Olss(LeverConfig):
+    category: ClassVar[str] = "sampler"
+    lever_name: ClassVar[str] = "olss"
+    num_inference_steps: int = 8
+    num_basis: int = 4
+
+
+@dataclass
+class Fora(LeverConfig):
+    category: ClassVar[str] = "cacher"
+    lever_name: ClassVar[str] = "fora"
+    threshold: float = 0.08
+    cache_interval: int = 3
+    start_step: int = 0
+    end_step: int | None = None
+
+
+@dataclass
+class Compile(LeverConfig):
+    category: ClassVar[str] = "compiler"
+    lever_name: ClassVar[str] = "compile"
+    mode: str = "max-autotune"          # or "reduce-overhead", "default"
+    fullgraph: bool = True
+    dynamic: bool = False               # static shapes => best perf for fixed H/W
+    regional: bool = True               # compile one transformer block, reuse kernels
+    compile_vae: bool = False           # also compile the VAE decoder
+    warmup: bool = True
+    warmup_runs: int = 2
+
+
+@dataclass
+class AOTI(LeverConfig):
+    category: ClassVar[str] = "compiler"
+    lever_name: ClassVar[str] = "aoti"
+    package_path: str = "transformer.pt2"
+    max_autotune: bool = True
+    dynamic_shapes: bool = False
+    example_height: int = 1024
+    example_width: int = 1024
+    example_steps: int = 4              # shape-driving only; not the runtime step count
+
+
+# --------------------------------------------------------------------------- #
+# Quality gate  — plan §4.3
+# --------------------------------------------------------------------------- #
+@dataclass
+class QualityGate:
+    min_psnr: float | None = None       # vs reference output (pre-optimization)
+    min_ssim: float | None = None
+    max_latency_ms: float | None = None
+    reference_prompt: str = "a photo of a cat, high detail"
+
+    def to_dict(self) -> dict:
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "QualityGate":
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in valid})
+
+
+# --------------------------------------------------------------------------- #
+# Top-level config  — plan §4.4
+# --------------------------------------------------------------------------- #
+@dataclass
+class OptimizationConfig:
+    sampler: LeverConfig | None = None
+    caching: LeverConfig | None = None
+    compile: LeverConfig | None = None        # holds Compile OR AOTI (one compiler)
+    quality_gate: QualityGate | None = None
+    device: str | None = None                 # None => autodetect (hardware.detect)
+    calibration_data: Any | None = None       # reserved for future fit-levers; not serialized
+
+    def active_levers(self) -> List[LeverConfig]:
+        """Enabled lever configs, sorted into canonical category order (§5.1)."""
+        slots = [self.sampler, self.caching, self.compile]
+        active = [s for s in slots if s is not None and getattr(s, "enabled", True)]
+        return sorted(active, key=lambda c: _CATEGORY_ORDER.get(c.category, 99))
+
+    # -- serialization (plan §13.2: stamped + validated) -------------------- #
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "lvm_optimizer_version": _pkg_version(),
+            "torch_version": hardware.torch_version(),
+            "device_capability": hardware.capability_string(),
+            "device": self.device,
+            "levers": {
+                "sampler": self.sampler.to_dict() if self.sampler else None,
+                "caching": self.caching.to_dict() if self.caching else None,
+                "compile": self.compile.to_dict() if self.compile else None,
+            },
+            "quality_gate": self.quality_gate.to_dict() if self.quality_gate else None,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "OptimizationConfig":
+        d = _migrate(d)
+        levers = d.get("levers", {})
+
+        def _slot(name: str) -> LeverConfig | None:
+            sd = levers.get(name)
+            return LeverConfig.from_dict(sd) if sd else None
+
+        qg = d.get("quality_gate")
+        return cls(
+            sampler=_slot("sampler"),
+            caching=_slot("caching"),
+            compile=_slot("compile"),
+            quality_gate=QualityGate.from_dict(qg) if qg else None,
+            device=d.get("device"),
+        )
+
+    def save(self, path: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @classmethod
+    def load(cls, path: str) -> "OptimizationConfig":
+        with open(path, "r", encoding="utf-8") as f:
+            return cls.from_dict(json.load(f))
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def _pkg_version() -> str:
+    """Installed package version (setuptools-scm), or a sentinel if not installed."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            return version("lvm-optimizer")
+        except PackageNotFoundError:
+            return "0.0.0+unknown"
+    except Exception:
+        return "0.0.0+unknown"
+
+
+def _migrate(d: dict) -> dict:
+    """Validate the schema version and warn loudly on env drift (plan §13.2).
+
+    Future schema bumps add real migrations here, keyed on ``schema_version``; a
+    config is never silently reinterpreted.
+    """
+    sv = d.get("schema_version")
+    if sv is None:
+        warnings.warn(
+            "OptimizationConfig has no schema_version; assuming current "
+            f"({SCHEMA_VERSION}).",
+            stacklevel=2,
+        )
+    elif sv != SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported config schema_version={sv} (this build understands "
+            f"{SCHEMA_VERSION}). No migration is registered for it."
+        )
+
+    # Warn — do not fail — when the config was produced by a different
+    # library/torch/capability than the current environment.
+    for label, saved, current in (
+        ("lvm_optimizer", d.get("lvm_optimizer_version"), _pkg_version()),
+        ("torch", d.get("torch_version"), hardware.torch_version()),
+        ("device capability", d.get("device_capability"), hardware.capability_string()),
+    ):
+        if saved is not None and current is not None and saved != current:
+            warnings.warn(
+                f"Config was produced with {label}={saved!r} but the current "
+                f"environment has {label}={current!r}; results may differ.",
+                stacklevel=2,
+            )
+    return d
