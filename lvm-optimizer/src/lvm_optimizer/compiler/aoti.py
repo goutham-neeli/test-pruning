@@ -20,13 +20,26 @@ import inspect
 import json
 import os
 import warnings
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
-from ..config import AOTI
-from ..registry import MissingBackendError, register_lever
+from ..config import CompilerConfig
+from ..registry import register_lever
 from ..warmup import warmup
+from ._common import require_torch, warn_if_not_cuda, warn_if_old_torch
 
 SIDECAR_SCHEMA_VERSION = 1
+
+
+@dataclass
+class AOTI(CompilerConfig):
+    lever_name: ClassVar[str] = "aoti"
+    package_path: str = "transformer.pt2"
+    max_autotune: bool = True
+    dynamic_shapes: bool = False
+    example_height: int = 1024
+    example_width: int = 1024
+    example_steps: int = 4              # shape-driving only; not the runtime step count
 
 
 @register_lever(
@@ -44,9 +57,14 @@ def aoti_lever(pipe, cfg: AOTI, ctx):
     to the libtorch/CUDA it was built with, so a version sidecar is written and
     checked on load.
     """
-    torch = _require_torch()
-    _warn_if_old_torch(torch)
-    _warn_if_not_cuda(ctx)
+    torch = require_torch("aoti")
+    warn_if_old_torch(torch)
+    warn_if_not_cuda(
+        ctx,
+        "aoti",
+        "AOTInductor packaging here targets CUDA; CPU export/packaging is untested "
+        "and a .pt2 is tied to the device it was built on.",
+    )
 
     transformer = pipe.transformer
     device = ctx.device
@@ -107,7 +125,7 @@ def aoti_lever(pipe, cfg: AOTI, ctx):
     if cfg.warmup:
         warmup(
             pipe,
-            num_runs=2,
+            num_runs=cfg.warmup_runs,
             height=cfg.example_height,
             width=cfg.example_width,
             steps=ctx.steps or 4,
@@ -346,39 +364,3 @@ def _verify_sidecar(package_path, torch, ctx) -> None:
                 "to load or produce wrong results. Rebuild it on this environment.",
                 stacklevel=2,
             )
-
-
-def _require_torch():
-    try:
-        import torch
-
-        return torch
-    except Exception as e:
-        raise MissingBackendError(
-            "The 'aoti' lever requires PyTorch (>=2.8): pip install lvm-optimizer"
-        ) from e
-
-
-def _warn_if_old_torch(torch) -> None:
-    try:
-        major, minor = (int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
-        if (major, minor) < (2, 8):
-            warnings.warn(
-                f"torch {torch.__version__} < 2.8; AOTInductor packaging APIs may "
-                "differ. Pin torch>=2.8.",
-                stacklevel=2,
-            )
-    except Exception:
-        pass
-
-
-def _warn_if_not_cuda(ctx) -> None:
-    # Device-capability preflight (plan §13.5): AOTI packaging is validated on CUDA.
-    device = getattr(ctx, "device", None)
-    if device != "cuda":
-        warnings.warn(
-            f"aoti lever: device is {device!r}, not 'cuda'. AOTInductor packaging here "
-            "targets CUDA; CPU export/packaging is untested and a .pt2 is tied to the "
-            "device it was built on.",
-            stacklevel=2,
-        )

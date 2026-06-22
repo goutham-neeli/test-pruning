@@ -1,5 +1,12 @@
-"""Caching-category levers. Importing the modules registers them."""
+"""Caching-category levers.
+
+Importing each lever module registers the lever (decorator side effect) and gives us
+its co-located config to re-export. ``__all__`` is this category's public config
+surface; the top-level package aggregates it.
+"""
 
 from __future__ import annotations
 
-from . import fora  # noqa: F401  (import for @register_lever side effect)
+from .fora import Fora  # noqa: F401  (re-export config + register lever on import)
+
+__all__ = ["Fora"]

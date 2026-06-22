@@ -1,11 +1,15 @@
-"""Compiler-category levers. Importing the modules registers them.
+"""Compiler-category levers.
 
-Note: ``from . import compile`` binds the submodule name ``compile`` in this
-package namespace (shadowing the builtin only here); the lever function is
-``compile_lever`` to avoid that shadowing at the call site.
+Importing each lever module registers the lever (decorator side effect) and gives us
+its co-located config to re-export. ``__all__`` is this category's public config
+surface; the top-level package aggregates it. The lever functions are
+``compile_lever`` / ``aoti_lever`` (the module ``compile`` only shadows the builtin
+inside this package).
 """
 
 from __future__ import annotations
 
-from . import aoti  # noqa: F401  (import for @register_lever side effect)
-from . import compile  # noqa: F401  (import for @register_lever side effect)
+from .aoti import AOTI  # noqa: F401  (re-export config + register lever on import)
+from .compile import Compile  # noqa: F401  (re-export config + register lever on import)
+
+__all__ = ["AOTI", "Compile"]

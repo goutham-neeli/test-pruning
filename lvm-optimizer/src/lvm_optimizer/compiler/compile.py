@@ -10,10 +10,23 @@ torch is imported inside ``apply`` (plan §13.1) so ``import lvm_optimizer`` is 
 from __future__ import annotations
 
 import warnings
+from dataclasses import dataclass
+from typing import ClassVar
 
-from ..config import Compile
-from ..registry import MissingBackendError, register_lever
+from ..config import CompilerConfig
+from ..registry import register_lever
 from ..warmup import warmup
+from ._common import require_torch, warn_if_not_cuda, warn_if_old_torch
+
+
+@dataclass
+class Compile(CompilerConfig):
+    lever_name: ClassVar[str] = "compile"
+    mode: str = "max-autotune"          # or "reduce-overhead", "default"
+    fullgraph: bool = True
+    dynamic: bool = False               # static shapes => best perf for fixed H/W
+    regional: bool = True               # compile one transformer block, reuse kernels
+    compile_vae: bool = False           # also compile the VAE decoder
 
 
 @register_lever(
@@ -32,9 +45,14 @@ def compile_lever(pipe, cfg: Compile, ctx):
     a working compiled transformer rather than crashing. The first compiled call is
     slow (JIT + autotune); ``cfg.warmup`` absorbs it before real traffic.
     """
-    torch = _require_torch()
-    _warn_if_old_torch(torch)
-    _warn_if_not_cuda(ctx)
+    torch = require_torch("compile")
+    warn_if_old_torch(torch)
+    warn_if_not_cuda(
+        ctx,
+        "compile",
+        "torch.compile works on CPU but yields little/no benefit; compile on the "
+        "GPU it will run on.",
+    )
 
     transformer = pipe.transformer
 
@@ -84,38 +102,3 @@ def compile_lever(pipe, cfg: Compile, ctx):
             ctx=ctx,
         )
     return pipe
-
-
-def _require_torch():
-    try:
-        import torch
-
-        return torch
-    except Exception as e:
-        raise MissingBackendError(
-            "The 'compile' lever requires PyTorch: pip install lvm-optimizer"
-        ) from e
-
-
-def _warn_if_old_torch(torch) -> None:
-    try:
-        major, minor = (int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
-        if (major, minor) < (2, 8):
-            warnings.warn(
-                f"torch {torch.__version__} < 2.8; the compile/aoti levers target "
-                ">=2.8 and may behave differently.",
-                stacklevel=2,
-            )
-    except Exception:
-        pass
-
-
-def _warn_if_not_cuda(ctx) -> None:
-    # Device-capability preflight (plan §13.5): torch.compile targets GPU.
-    device = getattr(ctx, "device", None)
-    if device != "cuda":
-        warnings.warn(
-            f"compile lever: device is {device!r}, not 'cuda'. torch.compile works on "
-            "CPU but yields little/no benefit; compile on the GPU it will run on.",
-            stacklevel=2,
-        )

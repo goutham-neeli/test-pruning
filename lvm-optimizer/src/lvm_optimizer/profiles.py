@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List
 
-from .config import AOTI, Compile, Fora, Olss, OptimizationConfig
+from .caching import Fora
+from .compiler import AOTI, Compile
+from .config import OptimizationConfig
+from .sampler import Olss
 
 
 def _quality() -> OptimizationConfig:

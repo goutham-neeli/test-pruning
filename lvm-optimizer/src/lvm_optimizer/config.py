@@ -92,49 +92,50 @@ class LeverConfig:
 
 
 # --------------------------------------------------------------------------- #
-# Per-lever configs (v1)  — plan §4.2
+# Per-category base configs (shared fields live here)
 # --------------------------------------------------------------------------- #
+# Each category gets a base config carrying the fields common to *every* lever in
+# that category. A concrete lever subclasses its category base and adds only its
+# own fields, so adding e.g. another cacher (FOCA, TaylorSeer) doesn't repeat the
+# shared knobs. The bases set ``category`` but no ``lever_name``, so __init_subclass__
+# does NOT register them as concrete configs — only the leaf subclasses register.
 @dataclass
-class Olss(LeverConfig):
+class SamplerConfig(LeverConfig):
+    """Common config for sampler levers (step-count reducers)."""
+
     category: ClassVar[str] = "sampler"
-    lever_name: ClassVar[str] = "olss"
-    num_inference_steps: int = 8
-    num_basis: int = 4
+    num_inference_steps: int = 8        # target step count (subclasses may override default)
 
 
 @dataclass
-class Fora(LeverConfig):
+class CacherConfig(LeverConfig):
+    """Common config for caching levers (feature reuse across denoising steps)."""
+
     category: ClassVar[str] = "cacher"
-    lever_name: ClassVar[str] = "fora"
-    threshold: float = 0.08
-    cache_interval: int = 3
-    start_step: int = 0
-    end_step: int | None = None
+    cache_interval: int = 3             # reuse cached features every N steps
+    start_step: int = 0                 # don't cache before this step
+    end_step: int | None = None         # don't cache after this step (None => to the end)
 
 
 @dataclass
-class Compile(LeverConfig):
+class CompilerConfig(LeverConfig):
+    """Common config for compiler levers (torch.compile / AOTInductor)."""
+
     category: ClassVar[str] = "compiler"
-    lever_name: ClassVar[str] = "compile"
-    mode: str = "max-autotune"          # or "reduce-overhead", "default"
-    fullgraph: bool = True
-    dynamic: bool = False               # static shapes => best perf for fixed H/W
-    regional: bool = True               # compile one transformer block, reuse kernels
-    compile_vae: bool = False           # also compile the VAE decoder
-    warmup: bool = True
+    warmup: bool = True                 # run throwaway inferences to absorb JIT/autotune
     warmup_runs: int = 2
 
 
-@dataclass
-class AOTI(LeverConfig):
-    category: ClassVar[str] = "compiler"
-    lever_name: ClassVar[str] = "aoti"
-    package_path: str = "transformer.pt2"
-    max_autotune: bool = True
-    dynamic_shapes: bool = False
-    example_height: int = 1024
-    example_width: int = 1024
-    example_steps: int = 4              # shape-driving only; not the runtime step count
+# --------------------------------------------------------------------------- #
+# Concrete per-lever configs  — plan §4.2
+# --------------------------------------------------------------------------- #
+# These are *co-located with their levers*, not defined here: each lever module
+# (e.g. ``sampler/olss.py``, ``caching/fora.py``, ``compiler/compile.py``) defines
+# its own config subclassing the category base above, registers itself, and its
+# subpackage ``__init__`` re-exports the config. The top-level package aggregates
+# those. So adding a lever touches one module + its subpackage __init__ — never this
+# file. (They are still registered for ``from_dict`` via __init_subclass__ when the
+# lever module is imported, which happens at package import.)
 
 
 # --------------------------------------------------------------------------- #
@@ -267,3 +268,19 @@ def _migrate(d: dict) -> dict:
                 stacklevel=2,
             )
     return d
+
+
+# Public surface of this module: the config *infrastructure* only. Concrete lever
+# configs (Olss/Fora/Compile/AOTI/...) are co-located with their levers and exported
+# by their subpackages — see each lever module. The top-level package aggregates this
+# list plus each subpackage's ``__all__``.
+__all__ = [
+    "LeverConfig",
+    # per-category bases (subclass these when adding a lever)
+    "SamplerConfig",
+    "CacherConfig",
+    "CompilerConfig",
+    # other public config types
+    "QualityGate",
+    "OptimizationConfig",
+]

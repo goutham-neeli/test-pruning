@@ -8,7 +8,7 @@ src/lvm_optimizer/
 ├── __init__.py        public API surface; imports lever subpackages so they register
 ├── py.typed           PEP 561 marker (ships type info)
 ├── registry.py        @register_lever, Lever dataclass, lookups, MissingBackendError
-├── config.py          LeverConfig + Olss/Fora/Compile/AOTI, QualityGate, OptimizationConfig
+├── config.py          config infra only: LeverConfig + Sampler/Cacher/CompilerConfig bases, QualityGate, OptimizationConfig (concrete configs live with their levers)
 ├── hardware.py        detect() -> HardwareInfo; torch/capability stamp helpers
 ├── profiler.py        Profiler + ProfileResult (latency timing + output capture)
 ├── warmup.py          warmup() utility
@@ -16,8 +16,11 @@ src/lvm_optimizer/
 ├── optimizer.py       Optimizer class + optimize(); recipe save/load
 ├── profiles.py        "quality"/"balanced"/"max" -> OptimizationConfig
 ├── sampler/olss.py    OLSS lever (STUB)
-├── caching/fora.py    FORA lever (STUB)
+├── caching/
+│   ├── fora.py        FORA lever (STUB)
+│   └── _base.py       BlockCache — shared hook plumbing for caching levers (scaffold)
 └── compiler/
+    ├── _common.py     shared preflight helpers (require_torch / warn_if_old_torch / warn_if_not_cuda)
     ├── compile.py     torch.compile lever (implemented)
     └── aoti.py        AOTInductor lever (implemented) + build_flux2_example_inputs + AOTIRunner
 ```
@@ -79,7 +82,17 @@ versioned JSON save/load.
   forward/back-compat). `__init_subclass__` auto-registers each subclass in
   `_CONFIG_REGISTRY` keyed by `(category, lever_name)` — this is how `from_dict`
   rebuilds the right type without importing lever modules.
-- `Olss`, `Fora`, `Compile`, `AOTI` — the four configs (fields in USAGE §4).
+- **Per-category base configs** — `SamplerConfig`, `CacherConfig`, `CompilerConfig`
+  carry the fields shared by every lever in a category (e.g. `CacherConfig`:
+  `cache_interval/start_step/end_step`; `CompilerConfig`: `warmup/warmup_runs`). They
+  set `category` but no `lever_name`, so they are **not** registered as concrete
+  configs.
+- The **concrete configs** (`Olss`, `Fora`, `Compile`, `AOTI`) are **not** defined here
+  — they're co-located with their levers (`sampler/olss.py`, `caching/fora.py`,
+  `compiler/compile.py`, `compiler/aoti.py`), each subclassing its category base and
+  adding only its own fields (fields in USAGE §4), then re-exported by its subpackage's
+  `__init__.__all__`. Add another cacher (FOCA/TaylorSeer) as a new `caching/*.py`
+  subclassing `CacherConfig` — no repeated shared knobs, and `config.py` is untouched.
 - `QualityGate` — `min_psnr/min_ssim/max_latency_ms/reference_prompt` + `to_dict/from_dict`.
 - `OptimizationConfig` — slots `sampler/caching/compile/quality_gate/device/
   calibration_data`; `active_levers()` (enabled levers sorted by `_CATEGORY_ORDER`);
@@ -228,7 +241,8 @@ which the orchestrator rejects until FORA is export-safe — see USAGE §3.)
 
 **Does:** registered no-ops (`status="experimental"`) that return the pipe unchanged.
 
-**Contains:** a single `@register_lever(...)`-decorated function with a
+**Contains:** the lever's co-located config (`Olss` / `Fora`, subclassing its category
+base) plus a single `@register_lever(...)`-decorated function with a
 `# TODO(maintainer)` docstring describing the intended algorithm.
 
 **Modify when (this is the maintainer's main job):** implement the body.
@@ -247,11 +261,12 @@ Each subpackage `__init__.py` imports its module so registration happens; keep t
 
 **Does:** compiles `pipe.transformer` (and optionally the VAE decoder).
 
-**Contains:** `compile_lever(pipe, cfg, ctx)` (preflight: `_require_torch`,
-`_warn_if_old_torch`, `_warn_if_not_cuda`; best-effort QKV fusion; regional
+**Contains:** the `Compile` config (subclassing `CompilerConfig`) and
+`compile_lever(pipe, cfg, ctx)` (preflight via `_common`:
+`require_torch`/`warn_if_old_torch`/`warn_if_not_cuda`; best-effort QKV fusion; regional
 compilation via `transformer.compile_repeated_blocks(mode=, fullgraph=, dynamic=)` with
-full-module fallback; optional VAE compile; warmup). Helpers `_require_torch`,
-`_warn_if_old_torch`, `_warn_if_not_cuda`.
+full-module fallback; optional VAE compile; warmup). The shared preflight helpers live
+in `compiler/_common.py` (used by both compile and aoti).
 
 **Modify when:**
 - New `Compile` knob (e.g. `compile_text_encoder`) → add the field in `config.py` and
@@ -266,6 +281,7 @@ full-module fallback; optional VAE compile; warmup). Helpers `_require_torch`,
 version sidecar, and swaps in an `AOTIRunner`.
 
 **Contains:**
+- the `AOTI` config (subclassing `CompilerConfig`).
 - `aoti_lever(pipe, cfg, ctx)` — preflight → `build_flux2_example_inputs` → `torch.export.
   export(...)` → `torch._inductor.aoti_compile_and_package(...)` → sidecar write+verify →
   `aoti_load_package` → wrap in `AOTIRunner` → warmup.
@@ -283,7 +299,7 @@ version sidecar, and swaps in an `AOTIRunner`.
   then positional), map output back to `Transformer2DModelOutput`, and `_validate_shapes`
   warns on runtime/export shape mismatch.
 - `_write_sidecar`/`_verify_sidecar` (torch+capability stamp; warn on mismatch).
-- `SIDECAR_SCHEMA_VERSION`; helpers `_require_torch`/`_warn_if_old_torch`/`_warn_if_not_cuda`.
+- `SIDECAR_SCHEMA_VERSION`; preflight helpers come from `compiler/_common.py`.
 
 **Modify when (most likely spots on first GPU run):**
 - **Inputs don't match your model** → `build_flux2_example_inputs` (re-read the live
@@ -300,7 +316,7 @@ version sidecar, and swaps in an `AOTIRunner`.
 | Goal | Where |
 | --- | --- |
 | Add a profile | `profiles.py`: new function + `_PROFILES` entry |
-| Add a lever in an existing category | new module under that subpackage, `@register_lever`, add a config class in `config.py`; import it from the subpackage `__init__` |
+| Add a lever in an existing category | new module under that subpackage holding **both** its config (subclass that category's base, e.g. `CacherConfig`, with only its extra fields) and its `@register_lever` function; then re-export the config + add it to that subpackage's `__init__.__all__`. `config.py` and `__init__.py` are untouched. For cachers, subclass `caching/_base.BlockCache` for the hook plumbing. |
 | Add a brand-new category | `config.py`: `_CATEGORY_ORDER` (reserved entries exist), new `OptimizationConfig` slot, update `active_levers()` + `to_dict/from_dict`; then add the lever |
 | Change lever order | `config.py`: `_CATEGORY_ORDER` |
 | Add a compatibility rule | `orchestrator.py`: `_check_compatibility()` |
