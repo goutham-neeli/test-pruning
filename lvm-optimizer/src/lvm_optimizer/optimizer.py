@@ -7,6 +7,7 @@ explicit config) into an :class:`OptimizationConfig`, then calls
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Optional
 
 from . import profiles, registry
@@ -22,10 +23,19 @@ class Optimizer:
         config: OptimizationConfig,
         *,
         on_gate_fail: str = "stop",
-        profile: bool = False,
+        measure: bool = False,
+        profile: Optional[bool] = None,   # deprecated alias for `measure`
     ) -> None:
+        if profile is not None:
+            warnings.warn(
+                "Optimizer(profile=...) is deprecated; use measure=... "
+                "(turns on per-lever latency profiling).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            measure = profile
         self.config = config
-        self._orchestrator = Orchestrator(config, on_gate_fail=on_gate_fail, profile=profile)
+        self._orchestrator = Orchestrator(config, on_gate_fail=on_gate_fail, measure=measure)
 
     def apply(self, pipe) -> Any:
         """Apply the configured levers (ordered, gated, with rollback) to ``pipe``."""
@@ -64,7 +74,7 @@ class Optimizer:
     def load_recipe(cls, path: str, **kwargs) -> "Optimizer":
         """Rebuild an :class:`Optimizer` from a saved recipe.
 
-        ``**kwargs`` (e.g. ``on_gate_fail``, ``profile``) are forwarded to the
+        ``**kwargs`` (e.g. ``on_gate_fail``, ``measure``) are forwarded to the
         constructor so ``load_recipe(path).apply(pipe)`` reproduces the result.
         """
         return cls(OptimizationConfig.load(path), **kwargs)
@@ -76,15 +86,31 @@ def optimize(
     profile: Optional[str] = "balanced",
     config: Optional[OptimizationConfig] = None,
     on_gate_fail: str = "stop",
+    measure: bool = False,
+    return_report: bool = False,
     **overrides,
 ) -> Any:
     """One-shot, preset-driven optimization. The primary path for ~90% of users.
 
     Resolution order: an explicit ``config=`` wins; otherwise the named ``profile``
     is resolved into a config. ``**overrides`` set top-level ``OptimizationConfig``
-    fields (e.g. ``device="cuda"``). Returns the optimized pipe; inspect what
-    happened via a constructed :class:`Optimizer` and its ``report()`` if needed.
+    fields (e.g. ``device="cuda"``).
+
+    ``profile`` is the preset **name** (``"quality"``/``"balanced"``/``"max"``), not a
+    toggle. To profile each lever's before/after latency, pass ``measure=True`` (it
+    runs extra throwaway inferences, so it's off by default). A configured
+    ``quality_gate`` turns measurement on regardless.
+
+    Returns the optimized pipe. Pass ``return_report=True`` to get
+    ``(pipe, report)`` instead — the report is the same dict as ``Optimizer.report()``
+    (ordering, per-lever applied/rolled_back/error, gate results), which is the only
+    way to see a lever that failed and rolled back (those are not printed).
     """
+    if isinstance(profile, bool):
+        raise TypeError(
+            "optimize(profile=...) takes a preset NAME (str), e.g. 'balanced'. To turn "
+            "on per-lever latency profiling, use optimize(..., measure=True)."
+        )
     if config is None:
         if profile is None:
             raise ValueError("optimize() requires either profile= or config=.")
@@ -95,4 +121,8 @@ def optimize(
             raise TypeError(f"Unknown optimize() override: {key!r}")
         setattr(config, key, value)
 
-    return Optimizer(config, on_gate_fail=on_gate_fail).apply(pipe)
+    optimizer = Optimizer(config, on_gate_fail=on_gate_fail, measure=measure)
+    result = optimizer.apply(pipe)
+    if return_report:
+        return result, optimizer.report()
+    return result

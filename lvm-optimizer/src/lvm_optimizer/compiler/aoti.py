@@ -4,11 +4,11 @@ Ahead-of-time compiles ``pipe.transformer`` to a portable ``.pt2`` via
 ``torch.export`` + AOTInductor, writes a version sidecar, then swaps an
 :class:`AOTIRunner` into ``pipe.transformer`` that calls the loaded package.
 
-Built against ``Flux2Transformer2DModel`` (diffusers 0.37 / FLUX.2-klein). The
-example inputs mirror the real ``forward`` signature and the Klein pipeline's call:
-``hidden_states (B, img_seq, 128)``, ``encoder_hidden_states (B, 512, 15360)``,
-``timestep (B,)``, ``img_ids/txt_ids (B, S, 4)``, ``guidance=None`` (Klein does CFG
-via two passes), ``return_dict=False``.
+Export needs example inputs for the transformer: ``config.example_inputs["transformer"]``
+(a ``forward`` kwargs dict), falling back to ``config.default_example_inputs()`` when not
+provided. For ``Flux2Transformer2DModel`` the kwargs are ``hidden_states (B, img_seq,
+128)``, ``encoder_hidden_states (B, 512, 15360)``, ``timestep (B,)``, ``img_ids/txt_ids
+(B, S, 4)``, ``guidance=None``, ``return_dict=False``.
 
 torch is imported inside the functions (plan §13.1); :class:`AOTIRunner` is a plain
 class (not an ``nn.Module`` subclass) so importing this module never needs torch.
@@ -16,17 +16,15 @@ class (not an ``nn.Module`` subclass) so importing this module never needs torch
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import warnings
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 from ..config import CompilerConfig
 from ..registry import register_lever
-from ..warmup import warmup
-from ._common import require_torch, warn_if_not_cuda, warn_if_old_torch
+from ._common import as_args_kwargs, warmup_components
 
 SIDECAR_SCHEMA_VERSION = 1
 
@@ -37,9 +35,6 @@ class AOTI(CompilerConfig):
     package_path: str = "transformer.pt2"
     max_autotune: bool = True
     dynamic_shapes: bool = False
-    example_height: int = 1024
-    example_width: int = 1024
-    example_steps: int = 4              # shape-driving only; not the runtime step count
 
 
 @register_lever(
@@ -57,31 +52,19 @@ def aoti_lever(pipe, cfg: AOTI, ctx):
     to the libtorch/CUDA it was built with, so a version sidecar is written and
     checked on load.
     """
-    torch = require_torch("aoti")
-    warn_if_old_torch(torch)
-    warn_if_not_cuda(
-        ctx,
-        "aoti",
-        "AOTInductor packaging here targets CUDA; CPU export/packaging is untested "
-        "and a .pt2 is tied to the device it was built on.",
-    )
+    import torch  # lazy (plan §13.1)
 
     transformer = pipe.transformer
-    device = ctx.device
-    dtype = ctx.dtype if not isinstance(ctx.dtype, str) else ctx.hardware.torch_dtype()
 
-    # 1. Example inputs matching Flux2Transformer2DModel.forward at target resolution.
-    example_inputs = build_flux2_example_inputs(
-        transformer,
-        height=cfg.example_height,
-        width=cfg.example_width,
-        steps=cfg.example_steps,
-        device=device,
-        dtype=dtype,
-    )
-    example_shapes = {
-        k: tuple(v.shape) for k, v in example_inputs.items() if hasattr(v, "shape")
-    }
+    # 1. Example inputs for the transformer (caller-provided, else hardcoded default).
+    spec = ctx.config.resolve_example_inputs().get("transformer")
+    if spec is None:
+        raise ValueError(
+            "The 'aoti' lever needs example inputs for the transformer to export, but "
+            "config.example_inputs has no 'transformer' entry."
+        )
+    args, kwargs = as_args_kwargs(spec)
+    example_shapes = {k: tuple(v.shape) for k, v in kwargs.items() if hasattr(v, "shape")}
 
     # 2. Export. Static shapes by default; dynamic only if requested.
     dynamic_shapes = None
@@ -94,8 +77,8 @@ def aoti_lever(pipe, cfg: AOTI, ctx):
     with torch.no_grad():
         exported = torch.export.export(
             transformer,
-            args=(),
-            kwargs=example_inputs,
+            args=args,
+            kwargs=kwargs,
             dynamic_shapes=dynamic_shapes,
             strict=False,
         )
@@ -123,107 +106,10 @@ def aoti_lever(pipe, cfg: AOTI, ctx):
     )
 
     if cfg.warmup:
-        warmup(
-            pipe,
-            num_runs=cfg.warmup_runs,
-            height=cfg.example_height,
-            width=cfg.example_width,
-            steps=ctx.steps or 4,
-            ctx=ctx,
-        )
+        # Warm the compiled transformer directly (pipeline-call-agnostic); for AOTI
+        # this also validates the AOTIRunner call path and matches the export shapes.
+        warmup_components(pipe, ["transformer"], ctx.config.resolve_example_inputs(), num_runs=cfg.warmup_runs)
     return pipe
-
-
-# --------------------------------------------------------------------------- #
-# Example inputs for Flux2Transformer2DModel.forward
-# --------------------------------------------------------------------------- #
-def build_flux2_example_inputs(
-    transformer,
-    *,
-    height: int,
-    width: int,
-    steps: int,
-    device,
-    dtype,
-    batch_size: int = 1,
-    max_sequence_length: int = 512,
-    vae_scale_factor: int = 8,
-):
-    """Build the exact kwargs ``Flux2Transformer2DModel.forward`` expects.
-
-    Shapes are derived from the transformer ``config`` and the FLUX.2 latent packing
-    (mirrors the Klein pipeline). ``steps`` is accepted for API symmetry but does not
-    affect the per-call input shapes (it drives the denoise loop, not the graph).
-    """
-    import torch
-
-    cfg = getattr(transformer, "config", None)
-
-    def conf(name, default):
-        return getattr(cfg, name, default) if cfg is not None else default
-
-    in_channels = conf("in_channels", 128)
-    joint_attention_dim = conf("joint_attention_dim", 15360)
-    axes_dims_rope = conf("axes_dims_rope", (32, 32, 32, 32))
-    num_axes = len(axes_dims_rope)  # id columns (4 for FLUX.2)
-
-    # Image sequence length from H/W: VAE compression (vae_scale_factor) + 2x2 patch
-    # packing, mirroring Flux2KleinPipeline.prepare_latents.
-    latent_h = 2 * (int(height) // (vae_scale_factor * 2))
-    latent_w = 2 * (int(width) // (vae_scale_factor * 2))
-    packed_h, packed_w = latent_h // 2, latent_w // 2
-    img_seq_len = packed_h * packed_w
-
-    hidden_states = torch.randn(batch_size, img_seq_len, in_channels, device=device, dtype=dtype)
-    encoder_hidden_states = torch.randn(
-        batch_size, max_sequence_length, joint_attention_dim, device=device, dtype=dtype
-    )
-    # Pipeline passes timestep/1000 (a small float in ~[0,1]); shape (B,).
-    timestep = torch.full((batch_size,), 0.5, device=device, dtype=dtype)
-
-    # Position ids (T, H, W, L). Built via expand() like the pipeline, which yields a
-    # stride-0 batch dim — call .contiguous() to fix the stride/alignment that would
-    # otherwise break torch.export (the known FLUX-family pitfall, §6.4).
-    img_ids = _latent_ids(packed_h, packed_w, num_axes, batch_size, device).contiguous()
-    txt_ids = _text_ids(max_sequence_length, num_axes, batch_size, device).contiguous()
-
-    example: dict[str, Any] = {
-        "hidden_states": hidden_states,
-        "encoder_hidden_states": encoder_hidden_states,
-        "timestep": timestep,
-        "img_ids": img_ids,
-        "txt_ids": txt_ids,
-        # Klein runs CFG via two passes; the transformer is called with guidance=None
-        # (the distilled-guidance embedder is unused). Export that exact path.
-        "guidance": None,
-        "joint_attention_kwargs": None,
-        "return_dict": False,
-    }
-    # Keep only kwargs the actual forward accepts (robust to model variants).
-    accepted = set(inspect.signature(transformer.forward).parameters)
-    return {k: v for k, v in example.items() if k in accepted}
-
-
-def _latent_ids(h: int, w: int, num_axes: int, batch_size: int, device):
-    import torch
-
-    ids = torch.cartesian_prod(
-        torch.arange(1), torch.arange(h), torch.arange(w), torch.arange(1)
-    )  # (h*w, 4): T=0, H, W, L=0
-    if num_axes != 4:
-        ids = ids[:, :num_axes]
-    return ids.unsqueeze(0).expand(batch_size, -1, -1).to(device)
-
-
-def _text_ids(seq_len: int, num_axes: int, batch_size: int, device):
-    import torch
-
-    coords = torch.cartesian_prod(
-        torch.arange(1), torch.arange(1), torch.arange(1), torch.arange(seq_len)
-    )  # (seq_len, 4): T=H=W=0, L=arange
-    if num_axes != 4:
-        coords = coords[:, :num_axes]
-    return coords.unsqueeze(0).expand(batch_size, -1, -1).to(device)
 
 
 # --------------------------------------------------------------------------- #
@@ -331,8 +217,6 @@ def _write_sidecar(package_path, torch, ctx, cfg: AOTI, example_shapes) -> None:
         "device_capability": ctx.hardware.sm,
         "device_name": ctx.hardware.name,
         "dtype": str(ctx.dtype),
-        "example_height": cfg.example_height,
-        "example_width": cfg.example_width,
         "max_autotune": cfg.max_autotune,
         "dynamic_shapes": cfg.dynamic_shapes,
         "input_shapes": {k: list(v) for k, v in example_shapes.items()},

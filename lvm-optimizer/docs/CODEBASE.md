@@ -20,9 +20,9 @@ src/lvm_optimizer/
 │   ├── fora.py        FORA lever (STUB)
 │   └── _base.py       BlockCache — shared hook plumbing for caching levers (scaffold)
 └── compiler/
-    ├── _common.py     shared preflight helpers (require_torch / warn_if_old_torch / warn_if_not_cuda)
+    ├── _common.py     component resolution + warmup driver (preflight helpers removed for now)
     ├── compile.py     torch.compile lever (implemented)
-    └── aoti.py        AOTInductor lever (implemented) + build_flux2_example_inputs + AOTIRunner
+    └── aoti.py        AOTInductor lever (implemented) + AOTIRunner
 ```
 
 Dependency direction (who imports whom): `registry` and `hardware` are the leaves;
@@ -95,8 +95,12 @@ versioned JSON save/load.
   subclassing `CacherConfig` — no repeated shared knobs, and `config.py` is untouched.
 - `QualityGate` — `min_psnr/min_ssim/max_latency_ms/reference_prompt` + `to_dict/from_dict`.
 - `OptimizationConfig` — slots `sampler/caching/compile/quality_gate/device/
-  calibration_data`; `active_levers()` (enabled levers sorted by `_CATEGORY_ORDER`);
-  `to_dict/from_dict/save/load`.
+  calibration_data/example_inputs`; `active_levers()` (sorted by `_CATEGORY_ORDER`);
+  `resolve_example_inputs()` (returns `example_inputs`, else fills + stores the
+  hardcoded `default_example_inputs()`); `to_dict/from_dict/save/load`. `example_inputs`
+  and `calibration_data` are runtime fields — **not serialized**.
+- `default_example_inputs()` — module-level hardcoded fallback (FLUX.2 transformer at
+  1024×1024, bf16); torch imported lazily, so only paid at lever time.
 - `SCHEMA_VERSION = 1`; `_CATEGORY_ORDER` (the canonical lever order, §5.1);
   `_CONFIG_REGISTRY`; `_pkg_version()`; `_migrate()` (validates `schema_version`, warns
   on lib/torch/capability drift).
@@ -154,10 +158,13 @@ an output for quality comparison. Used by the orchestrator for gates and latency
 
 ---
 
-## `warmup.py` — warmup utility
+## `warmup.py` — pipe-level warmup utility
 
-**Does:** runs throwaway inferences at the deployment shape to absorb compile/autotune/
-cudagraph cost. Public (`lvmo.warmup`) and called by compile/aoti via `cfg.warmup`.
+**Does:** runs throwaway inferences at the deployment shape (calling `pipe(prompt, ...)`)
+to absorb compile/autotune/cudagraph cost. This is the public **`lvmo.warmup`** for
+manual use. (The compile/aoti levers no longer use this — they warm the compiled
+**components** directly via `compiler/_common.warmup_components`, using the inputs in
+`config.example_inputs`, with no dependence on the pipeline's call signature.)
 
 **Contains:** `warmup(pipe, *, num_runs=2, prompt="warmup", height=1024, width=1024,
 steps=4, ctx=None)`. No-op if `pipe` isn't callable; CUDA-synced between runs.
@@ -179,7 +186,7 @@ compatibility checks, quality gates, rollback, and a structured report. The publ
   — handed to every lever's `apply(pipe, cfg, ctx)`.
 - `LeverRecord`: per-lever outcome (`applied, rolled_back, latency_before/after_ms,
   latency_delta_ms, gate, error`).
-- `Orchestrator(config, *, on_gate_fail="stop", profile=False)`:
+- `Orchestrator(config, *, on_gate_fail="stop", measure=False)` (deprecated `profile=` alias):
   - `apply(pipe)` — the main loop (compat check → build ctx → reference profile if gated
     → per lever: preflight, profile-before, `lever.apply`, profile-after, gate eval,
     rollback).
@@ -211,15 +218,17 @@ compatibility checks, quality gates, rollback, and a structured report. The publ
 `Optimizer` is the reusable object with `report()` and recipe persistence.
 
 **Contains:**
-- `Optimizer(config, *, on_gate_fail="stop", profile=False)`: `apply(pipe)`, `report()`,
+- `Optimizer(config, *, on_gate_fail="stop", measure=False)` (deprecated `profile=` alias): `apply(pipe)`, `report()`,
   `save_recipe(path)` (refuses if an active lever is non-serializable/unregistered, §13.4),
   `load_recipe(path, **kwargs)` (classmethod → rebuilt `Optimizer`).
-- `optimize(pipe, *, profile="balanced", config=None, on_gate_fail="stop", **overrides)`.
+- `optimize(pipe, *, profile="balanced", config=None, on_gate_fail="stop", measure=False, return_report=False, **overrides)`
+  — returns the pipe, or `(pipe, report)` when `return_report=True`.
+  `profile` is the preset **name**; `measure` is the per-lever latency toggle (threaded
+  to `Optimizer(..., measure=...)`). Passing `profile=True` raises a clear error. The
+  legacy `profile=` *bool* on `Optimizer`/`Orchestrator` still works with a
+  `DeprecationWarning`.
 
 **Modify when:**
-- Expose latency profiling through `optimize()` → forward a `profile_latency=` kwarg into
-  `Optimizer(..., profile=...)` (kept off `optimize()` today to avoid the `profile`
-  name clash with the preset name).
 - Different recipe format / metadata → `save_recipe`/`load_recipe`.
 
 ---
@@ -262,11 +271,14 @@ Each subpackage `__init__.py` imports its module so registration happens; keep t
 **Does:** compiles `pipe.transformer` (and optionally the VAE decoder).
 
 **Contains:** the `Compile` config (subclassing `CompilerConfig`) and
-`compile_lever(pipe, cfg, ctx)` (preflight via `_common`:
-`require_torch`/`warn_if_old_torch`/`warn_if_not_cuda`; best-effort QKV fusion; regional
+`compile_lever(pipe, cfg, ctx)` (`import torch`; best-effort QKV fusion; regional
 compilation via `transformer.compile_repeated_blocks(mode=, fullgraph=, dynamic=)` with
-full-module fallback; optional VAE compile; warmup). The shared preflight helpers live
-in `compiler/_common.py` (used by both compile and aoti).
+full-module fallback; other `cfg.targets` (`vae.decode`/`vae.encode`/...) via a generic
+in-place `torch.compile`; then **component-level warmup** of whatever it compiled).
+Shared resolution + the warmup driver (`resolve_callable` / `warmup_components` /
+`as_args_kwargs`) live in `compiler/_common.py`. Warmup inputs come from
+`config.example_inputs[component]` (via `resolve_example_inputs()`, which falls back to
+the hardcoded `default_example_inputs()` for the transformer).
 
 **Modify when:**
 - New `Compile` knob (e.g. `compile_text_encoder`) → add the field in `config.py` and
@@ -281,29 +293,25 @@ in `compiler/_common.py` (used by both compile and aoti).
 version sidecar, and swaps in an `AOTIRunner`.
 
 **Contains:**
-- the `AOTI` config (subclassing `CompilerConfig`).
-- `aoti_lever(pipe, cfg, ctx)` — preflight → `build_flux2_example_inputs` → `torch.export.
-  export(...)` → `torch._inductor.aoti_compile_and_package(...)` → sidecar write+verify →
-  `aoti_load_package` → wrap in `AOTIRunner` → warmup.
-- `build_flux2_example_inputs(transformer, *, height, width, steps, device, dtype,
-  batch_size=1, max_sequence_length=512, vae_scale_factor=8)` — builds the exact forward
-  kwargs for `Flux2Transformer2DModel`: `hidden_states (B, img_seq, in_channels)`,
-  `encoder_hidden_states (B, 512, joint_attention_dim)`, `timestep (B,)`, `img_ids/
-  txt_ids (B, S, 4)` made `.contiguous()` (the export stride fix, §6.4), `guidance=None`,
-  `return_dict=False`. Shapes are read from `transformer.config`; only kwargs the real
-  `forward` accepts are kept.
-- `_latent_ids`, `_text_ids` — id builders mirroring the Klein pipeline.
+- the `AOTI` config (subclassing `CompilerConfig`): `package_path`, `max_autotune`,
+  `dynamic_shapes`.
+- `aoti_lever(pipe, cfg, ctx)` — `import torch` → `config.resolve_example_inputs()["transformer"]`
+  (raises if missing) → `torch.export.export(...)` → `aoti_compile_and_package(...)`
+  → sidecar write+verify → `aoti_load_package` → wrap in `AOTIRunner` → warmup the
+  transformer (via `warmup_components`).
 - `AOTIRunner` — plain class (not `nn.Module`); `__getattr__` delegates to the original
   transformer (so `config`/`dtype`/`cache_context`/`.to()` keep working), `__call__`/
   `forward` route the tensor inputs through the loaded package (`_invoke` tries kwargs
   then positional), map output back to `Transformer2DModelOutput`, and `_validate_shapes`
   warns on runtime/export shape mismatch.
 - `_write_sidecar`/`_verify_sidecar` (torch+capability stamp; warn on mismatch).
-- `SIDECAR_SCHEMA_VERSION`; preflight helpers come from `compiler/_common.py`.
+- `SIDECAR_SCHEMA_VERSION`. (Torch/CUDA preflight checks were removed for now — the
+  lever just `import torch`; re-add later.)
 
 **Modify when (most likely spots on first GPU run):**
-- **Inputs don't match your model** → `build_flux2_example_inputs` (re-read the live
-  `Flux2Transformer2DModel.forward`; check `vae_scale_factor` and `max_sequence_length`).
+- **Inputs don't match your model** → pass `config.example_inputs["transformer"]`
+  explicitly, or edit the hardcoded `config.default_example_inputs()` (a full builder
+  module is planned). This same dict drives both export and warmup.
 - **Loaded-package call convention differs** → `AOTIRunner._invoke` (the kwargs-vs-
   positional fallback).
 - **Dynamic shapes** → currently warns + exports static; implement `dynamic_shapes`

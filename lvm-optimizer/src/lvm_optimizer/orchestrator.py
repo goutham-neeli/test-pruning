@@ -81,15 +81,26 @@ class Orchestrator:
         config: OptimizationConfig,
         *,
         on_gate_fail: str = "stop",
-        profile: bool = False,
+        measure: bool = False,
+        profile: Optional[bool] = None,   # deprecated alias for `measure`
     ) -> None:
         if on_gate_fail not in ("stop", "skip"):
             raise ValueError(
                 f"on_gate_fail must be 'stop' or 'skip', got {on_gate_fail!r}"
             )
+        if profile is not None:
+            warnings.warn(
+                "Orchestrator(profile=...) is deprecated; use measure=... "
+                "(turns on per-lever latency profiling).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            measure = profile
         self.config = config
         self.on_gate_fail = on_gate_fail
-        self.profile = profile
+        # When True, profile each lever's before/after latency even without a gate.
+        # A quality_gate forces measurement regardless (it needs the comparison).
+        self.measure = measure
 
         self._records: List[LeverRecord] = []
         self._ctx: Optional[LeverContext] = None
@@ -107,7 +118,7 @@ class Orchestrator:
         self._ordering = [f"{l.category}/{l.lever_name}" for l in levers]
 
         gate = self.config.quality_gate
-        measure = self.profile or gate is not None
+        measure = self.measure or gate is not None
         profiler = (
             Profiler(
                 prompt=gate.reference_prompt if gate else "a photo of a cat, high detail",
@@ -170,13 +181,25 @@ class Orchestrator:
         return working
 
     def report(self) -> dict:
-        """Structured record of what ran: ordering, per-lever timings/gates/errors."""
+        """Structured record of what ran: ordering, per-lever timings/gates/errors.
+
+        Top-level ``applied`` / ``rolled_back`` / ``errors`` give a quick "did anything
+        fail?" view (lever failures are caught + rolled back, not printed).
+        """
         return {
             "device": self._ctx.device if self._ctx else None,
             "dtype": str(self._ctx.dtype) if self._ctx else None,
             "ordering": self._ordering,
             "on_gate_fail": self.on_gate_fail,
             "reference_latency_ms": self._reference.latency_ms if self._reference else None,
+            # quick summary
+            "applied": [f"{r.category}/{r.name}" for r in self._records if r.applied and not r.rolled_back],
+            "rolled_back": [f"{r.category}/{r.name}" for r in self._records if r.rolled_back],
+            "errors": [
+                {"lever": f"{r.category}/{r.name}", "error": r.error}
+                for r in self._records
+                if r.error
+            ],
             "levers": [
                 {
                     "category": r.category,
@@ -233,11 +256,9 @@ class Orchestrator:
         except Exception:
             pass  # torch unavailable: leave dtype as a string; levers validate later
 
+        # Shape hints for the profiler/quality-gate reference run (warmup/export now use
+        # config.example_inputs, not these).
         height, width, steps = 1024, 1024, None
-        comp = self.config.compile
-        if comp is not None and getattr(comp, "lever_name", None) == "aoti":
-            height = getattr(comp, "example_height", height)
-            width = getattr(comp, "example_width", width)
         samp = self.config.sampler
         if samp is not None and getattr(samp, "lever_name", None) == "olss":
             steps = getattr(samp, "num_inference_steps", None)

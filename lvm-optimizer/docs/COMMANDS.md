@@ -86,7 +86,7 @@ import lvm_optimizer as lvmo
 pipe = Flux2KleinPipeline.from_pretrained(
     "black-forest-labs/FLUX.2-klein-4B", torch_dtype=torch.bfloat16).to("cuda")
 
-opt = lvmo.Optimizer(lvmo.OptimizationConfig(compile=lvmo.Compile()), profile=True)
+opt = lvmo.Optimizer(lvmo.OptimizationConfig(compile=lvmo.Compile()), measure=True)
 pipe = opt.apply(pipe)
 import json; print(json.dumps(opt.report(), indent=2))   # latency_before/after/delta per lever
 ```
@@ -158,9 +158,11 @@ import lvm_optimizer as lvmo
 pipe = Flux2KleinPipeline.from_pretrained(
     "black-forest-labs/FLUX.2-klein-4B", torch_dtype=torch.bfloat16).to("cuda")
 
+# AOTI needs the transformer's forward kwargs to export (you provide them for now):
+example_inputs = {"transformer": { ... forward kwargs: hidden_states=..., ... }}
 cfg = lvmo.OptimizationConfig(
-    compile=lvmo.AOTI(package_path="flux2_transformer.pt2",
-                      example_height=1024, example_width=1024))
+    compile=lvmo.AOTI(package_path="flux2_transformer.pt2"),
+    example_inputs=example_inputs)
 pipe = lvmo.Optimizer(cfg).apply(pipe)          # writes flux2_transformer.pt2 (+ .meta.json)
 img = pipe("a cyberpunk control room", height=1024, width=1024,
            num_inference_steps=50, guidance_scale=4.0).images[0]

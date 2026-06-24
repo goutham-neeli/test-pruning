@@ -168,12 +168,23 @@ class OptimizationConfig:
     quality_gate: QualityGate | None = None
     device: str | None = None                 # None => autodetect (hardware.detect)
     calibration_data: Any | None = None       # reserved for future fit-levers; not serialized
+    # Runtime example inputs per compiled component, e.g.
+    #   {"transformer": {<forward kwargs>}, "vae.decode": (latent,)}
+    # Used by compile/aoti for warmup and by aoti for export. Not serialized.
+    example_inputs: Any | None = None
 
     def active_levers(self) -> List[LeverConfig]:
         """Enabled lever configs, sorted into canonical category order (§5.1)."""
         slots = [self.sampler, self.caching, self.compile]
         active = [s for s in slots if s is not None and getattr(s, "enabled", True)]
         return sorted(active, key=lambda c: _CATEGORY_ORDER.get(c.category, 99))
+
+    def resolve_example_inputs(self) -> Any:
+        """Return ``example_inputs``, filling in (and storing) the hardcoded default
+        when none was provided. Called by the compiler levers at apply time."""
+        if self.example_inputs is None:
+            self.example_inputs = default_example_inputs()
+        return self.example_inputs
 
     # -- serialization (plan §13.2: stamped + validated) -------------------- #
     def to_dict(self) -> dict:
@@ -222,6 +233,42 @@ class OptimizationConfig:
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+def default_example_inputs() -> dict:
+    """Hardcoded fallback example inputs, used when ``OptimizationConfig.example_inputs``
+    is not provided (see :meth:`OptimizationConfig.resolve_example_inputs`).
+
+    Standard FLUX.2-Klein transformer at 1024x1024, bf16. torch is imported lazily, so
+    this is only paid at lever time — never at ``import lvm_optimizer``. This is a
+    placeholder until the input-builder module lands; replace/extend as needed.
+    """
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16
+    img_seq, in_channels = 4096, 128          # 64x64 packed latent grid for 1024x1024
+    txt_seq, joint_attention_dim = 512, 15360
+    h = w = 64
+    img_ids = torch.cartesian_prod(
+        torch.arange(1), torch.arange(h), torch.arange(w), torch.arange(1)
+    ).to(device).contiguous()                 # (img_seq, 4)
+    txt_ids = torch.cartesian_prod(
+        torch.arange(1), torch.arange(1), torch.arange(1), torch.arange(txt_seq)
+    ).to(device).contiguous()                 # (txt_seq, 4)
+    return {
+        "transformer": dict(
+            hidden_states=torch.randn(1, img_seq, in_channels, device=device, dtype=dtype),
+            encoder_hidden_states=torch.randn(
+                1, txt_seq, joint_attention_dim, device=device, dtype=dtype
+            ),
+            timestep=torch.full((1,), 0.5, device=device, dtype=dtype),
+            img_ids=img_ids,
+            txt_ids=txt_ids,
+            guidance=None,
+            return_dict=False,
+        ),
+    }
+
+
 def _pkg_version() -> str:
     """Installed package version (setuptools-scm), or a sentinel if not installed."""
     try:

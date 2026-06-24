@@ -9,7 +9,8 @@ of remaining action items"). `detailed_plan.md` is the spec; section refs are to
   hardware → profiler → warmup → orchestrator → optimizer/profiles → stubs →
   compile → aoti → `__init__` → tests).
 - ✅ §13.4 recipe persistence (`Optimizer.save_recipe`/`load_recipe`, `Lever.serializable`).
-- ✅ §13.5 device check (compile/aoti warn off-CUDA); compile regional path forwards `mode`/`dynamic`.
+- ✅ compile regional path forwards `mode`/`dynamic`. (§13.5 torch/CUDA preflight was
+  added then **removed for now** — levers just `import torch`; re-add later.)
 - ✅ Release tooling (`Makefile`, `RELEASING.md`), docs (`docs/`).
 - ⏳ Validated **torch-free only** (no torch/GPU on the build box). Everything below
   needs a GPU box or maintainer algorithm work.
@@ -31,10 +32,11 @@ of remaining action items"). `detailed_plan.md` is the spec; section refs are to
       graph breaks, VAE compile, warmup. (`lvmo.optimize(pipe, profile="quality")`.)
 - [ ] **aoti lever** end-to-end: `torch.export` → `aoti_compile_and_package` → load →
       `AOTIRunner`. Most likely tweak spots:
-  - [ ] `build_flux2_example_inputs` matches the **live** `Flux2Transformer2DModel.forward`
-        (re-check against your installed diffusers; built against 0.37.0 at
-        `/home/gtm/2026/mmdit_pruning/diffusers`). Check `vae_scale_factor`,
-        `max_sequence_length`, the `.contiguous()` stride fix.
+  - [ ] the `config.example_inputs["transformer"]` kwargs you pass match the **live**
+        `Flux2Transformer2DModel.forward` (shapes/dtypes; `guidance=None`,
+        `return_dict=False`; the id tensors `.contiguous()`).
+  - [ ] **Input-builder module** (deferred): re-add automatic example-input building so
+        callers don't hand-write `example_inputs`.
   - [ ] `AOTIRunner._invoke` call convention (kwargs vs positional for the loaded package).
   - [ ] `.pt2` + `.pt2.meta.json` sidecar written and the mismatch check fires as intended.
 - [ ] **Run `pytest`** in a torch env (`pip install -e ".[dev]" && pytest -q`).
@@ -56,8 +58,9 @@ of remaining action items"). `detailed_plan.md` is the spec; section refs are to
 ## 5. Nice-to-have / not requested (left out by decision)
 
 - [ ] AOTI `dynamic_shapes` auto-derivation (currently warns + exports static).
-- [ ] `supported_torch` range *parsing* in preflight (today: torch presence + `<2.8`
-      warning + device check only).
+- [ ] Re-add compiler **preflight** (torch presence → `MissingBackendError`, torch
+      `<2.8` warning, off-CUDA warning) — removed for now; levers just `import torch`.
+- [ ] Automatic **example-input building** so callers don't hand-write `config.example_inputs`.
 - [ ] Per-lever reversible rollback (v1 rollback is whole-pipeline, reference-based —
       in-place mutations from future olss/fora hooks aren't undone; §5.3 note).
 - [ ] GitHub Actions trusted-publishing workflow (explicitly skipped for now).

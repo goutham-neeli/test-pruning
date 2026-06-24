@@ -21,8 +21,9 @@ pip install lvm-optimizer[all]       # compile + quality
 ```
 
 `import lvm_optimizer` never imports torch/diffusers; each lever imports its backend
-inside `apply()`. A missing backend raises `MissingBackendError` with a `pip install`
-hint, not a bare `ImportError`.
+inside `apply()`. (The quality gate still raises `MissingBackendError` with a `pip
+install` hint for numpy/scikit-image; the compiler levers currently just `import torch`
+— a nicer preflight will return later.)
 
 ---
 
@@ -46,17 +47,18 @@ img = pipe("a cyberpunk control room", height=1024, width=1024,
 Signature:
 
 ```python
-optimize(pipe, *, profile="balanced", config=None, on_gate_fail="stop", **overrides)
+optimize(pipe, *, profile="balanced", config=None, on_gate_fail="stop", measure=False, **overrides)
 ```
 
-- `profile` — preset name (`"quality" | "balanced" | "max"`). Ignored if `config` is given.
+- `profile` — preset **name** (`"quality" | "balanced" | "max"`), a string. Ignored if `config` is given.
 - `config` — an explicit `OptimizationConfig`; wins over `profile`.
 - `on_gate_fail` — `"stop"` (default) or `"skip"` (see §5).
+- `measure` — `True` to profile each lever's before/after latency (extra throwaway
+  inferences; off by default). A configured `quality_gate` turns measurement on regardless.
 - `**overrides` — set top-level `OptimizationConfig` fields, e.g. `device="cuda"`.
 
-> Note: `optimize()`'s `profile=` is the **preset name** (a string). It is unrelated
-> to the `Optimizer(..., profile=True)` boolean that turns on latency measurement
-> (§6). `optimize()` does not expose latency profiling — use `Optimizer` for that.
+> Note: `profile=` is the preset **name**, not a toggle — for latency profiling use
+> `measure=True`. (Passing `profile=True` raises a clear error pointing you to `measure`.)
 
 ### 2b. `Optimizer` — explicit, reusable, inspectable
 
@@ -124,14 +126,33 @@ Compile(mode="max-autotune",   # or "reduce-overhead", "default"
         fullgraph=True,
         dynamic=False,         # static shapes => best kernels for fixed H/W
         regional=True,         # compile one repeated block, reuse kernels
-        compile_vae=False,
+        targets=["transformer"],   # which components to compile; e.g. add "vae.decode",
+                                   # "vae.encode" (img2img). transformer is special-cased
+                                   # (regional); others are a generic torch.compile.
         warmup=True, warmup_runs=2)
 
 AOTI(package_path="transformer.pt2",
      max_autotune=True,
      dynamic_shapes=False,     # static export by default
-     example_height=1024, example_width=1024, example_steps=4)
+     warmup=True, warmup_runs=2)
 ```
+
+> Compiler levers don't build example inputs (yet). You can provide them per component
+> via `OptimizationConfig(example_inputs={...})` (a runtime, non-serialized field):
+>
+> ```python
+> example_inputs = {
+>     "transformer": {<forward kwargs: hidden_states=..., encoder_hidden_states=..., ...>},
+>     "vae.decode": (latent,),     # optional, if you compile vae.decode
+> }
+> ```
+>
+> **If you don't pass `example_inputs`, a hardcoded default is used and stored on the
+> config** (`config.default_example_inputs()` — standard FLUX.2-Klein transformer at
+> 1024×1024, bf16). So `aoti` and `compile` warmup work out-of-the-box for that case;
+> override `example_inputs` for any other shape/component (e.g. `vae.decode`,
+> `vae.encode`). The default covers only `"transformer"`, so warmup of other compiled
+> components is skipped (with a warning) unless you provide their inputs.
 
 Ordering is **fixed for correctness** (`sampler → cacher → compiler`, compiler always
 last); you never choose it. `OptimizationConfig.active_levers()` returns the enabled
@@ -176,10 +197,17 @@ Two error tiers (by design):
 
 ## 6. Inspecting what happened — `report()`
 
+**Lever failures are not printed** — they're caught, rolled back, and recorded in the
+report. Get the report from either flow:
+
 ```python
-opt = lvmo.Optimizer(cfg, profile=True)   # profile=True => measure latency per lever
-opt.apply(pipe)
-opt.report()
+# explicit cfg flow
+opt = lvmo.Optimizer(cfg, measure=True)   # measure=True => also profile latency per lever
+pipe = opt.apply(pipe)
+report = opt.report()
+
+# one-shot flow — pass return_report=True to get (pipe, report)
+pipe, report = lvmo.optimize(pipe, profile="balanced", return_report=True)
 ```
 
 ```python
@@ -188,6 +216,10 @@ opt.report()
   "ordering": ["sampler/olss", "cacher/fora", "compiler/compile"],
   "on_gate_fail": "stop",
   "reference_latency_ms": 1234.5,            # only when a quality gate is set
+  # quick "did anything fail?" summary:
+  "applied": ["sampler/olss", "cacher/fora"],
+  "rolled_back": ["compiler/compile"],
+  "errors": [{"lever": "compiler/compile", "error": "ModuleNotFoundError: ..."}],
   "levers": [
     {"category": "compiler", "name": "compile", "status": "stable",
      "applied": True, "rolled_back": False,
@@ -198,8 +230,11 @@ opt.report()
 }
 ```
 
-`Optimizer(cfg, profile=True)` turns on per-lever latency measurement even without a
-gate. (Profiling runs extra inferences, so it is off by default.)
+Quick check for trouble: `if report["rolled_back"]: print(report["errors"])`.
+```
+
+`measure=True` (on `Optimizer` or `optimize`) turns on per-lever latency measurement
+even without a gate. It runs extra throwaway inferences, so it is off by default.
 
 ---
 
@@ -224,15 +259,24 @@ mismatch check).
 
 ---
 
-## 8. Standalone warmup
+## 8. Warmup
 
-```python
-lvmo.warmup(pipe, num_runs=2, height=1024, width=1024, steps=4)
-```
+Warmup runs throwaway forwards to absorb `torch.compile` JIT/autotune and cudagraph
+capture before real traffic. There are two layers:
 
-Runs throwaway inferences to absorb `torch.compile` JIT/autotune and cudagraph capture
-before real traffic. The shape **must match deployment** to hit the compiled kernels.
-The compile/aoti levers call it automatically when `cfg.warmup=True`.
+- **Inside the compile/aoti levers** (when `cfg.warmup=True`): they warm **whichever
+  components they compiled** (`cfg.targets`) — by calling each module **directly** with
+  the inputs you supplied in `config.example_inputs[component]`. No pipeline call, so it
+  works for any pipeline; a missing entry or a warmup hiccup just warns (never rolls
+  back a good compile).
+
+- **Standalone pipe-level utility** for manual use:
+
+  ```python
+  lvmo.warmup(pipe, num_runs=2, height=1024, width=1024, steps=4)
+  ```
+
+The shape **must match deployment** to hit the size-specialized kernels.
 
 ---
 
