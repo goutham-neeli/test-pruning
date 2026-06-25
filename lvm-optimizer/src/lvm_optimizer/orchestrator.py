@@ -222,6 +222,7 @@ class Orchestrator:
         """Enforce the §8 compatibility matrix. Always on (no escape hatch, §13.6)."""
         cfg = self.config
         caching = cfg.caching if cfg.caching and getattr(cfg.caching, "enabled", True) else None
+        attention = cfg.attention if cfg.attention and getattr(cfg.attention, "enabled", True) else None
         compiler = cfg.compile if cfg.compile and getattr(cfg.compile, "enabled", True) else None
 
         # The single `compile` slot structurally enforces "one compiler max"; verify
@@ -244,6 +245,23 @@ class Orchestrator:
                 warnings.warn(
                     "Combining 'fora' with 'compile' works but may cause graph "
                     "breaks / recompiles from the caching hooks (plan §8).",
+                    stacklevel=2,
+                )
+
+        if attention is not None and compiler is not None:
+            if attention.lever_name == "sageattn2" and compiler.lever_name == "aoti":
+                raise IncompatibleLeversError(
+                    "Levers 'sageattn2' (attention) and 'aoti' (compiler) are "
+                    "incompatible: torch.export (required by AOTI) can't trace the "
+                    "low-bit attention kernel or the global SDPA swap it installs. Use "
+                    "the 'compile' lever instead of 'aoti' when SageAttention2 is "
+                    "enabled (plan §8)."
+                )
+            if attention.lever_name == "sageattn2" and compiler.lever_name == "compile":
+                warnings.warn(
+                    "Combining 'sageattn2' with 'compile' works but the SageAttention "
+                    "kernel needs torch.compile's non-cudagraph mode and may introduce "
+                    "graph breaks (plan §8).",
                     stacklevel=2,
                 )
 

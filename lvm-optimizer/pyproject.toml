@@ -41,6 +41,13 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 lvm_optimizer = ["py.typed"]
+# Vendored SageAttention sm_90 CUDA sources, JIT-compiled at runtime (see
+# attention/_sm90/loader.py). They must ship on disk so cpp_extension can build them.
+"lvm_optimizer.attention._sm90" = [
+    "csrc/*.cuh", "csrc/*.h",
+    "csrc/qattn/*.cu", "csrc/qattn/*.cuh", "csrc/qattn/*.h", "csrc/qattn/*.cpp",
+    "csrc/fused/*.cu", "csrc/fused/*.h", "csrc/fused/*.cpp",
+]
 
 # Version is derived from git tags (setuptools-scm). This package is its own repo,
 # so plain `v*` tags are used. If it is ever vendored into another repo as a

@@ -43,7 +43,7 @@ def test_profile_path_returns_pipe():
 def test_ordering_compiler_is_terminal():
     cfg = lvmo.OptimizationConfig(
         sampler=lvmo.Olss(num_inference_steps=8),
-        caching=lvmo.Fora(threshold=0.08),
+        caching=lvmo.Fora(),
         compile=lvmo.Compile(warmup=False),
     )
     order = [l.lever_name for l in cfg.active_levers()]
@@ -60,7 +60,7 @@ def test_incompatible_combo_errors():
 def test_config_serialization_round_trips(tmp_path):
     cfg = lvmo.OptimizationConfig(
         sampler=lvmo.Olss(num_inference_steps=8),
-        caching=lvmo.Fora(threshold=0.08),
+        caching=lvmo.Fora(),
         compile=lvmo.Compile(warmup=False),
         quality_gate=lvmo.QualityGate(min_psnr=25.0),
     )

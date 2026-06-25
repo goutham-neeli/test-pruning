@@ -17,7 +17,7 @@ src/lvm_optimizer/
 ├── profiles.py        "quality"/"balanced"/"max" -> OptimizationConfig
 ├── sampler/olss.py    OLSS lever (STUB)
 ├── caching/
-│   ├── fora.py        FORA lever (STUB)
+│   ├── fora.py        FORA lever (implemented) + CacheHelper
 │   └── _base.py       BlockCache — shared hook plumbing for caching levers (scaffold)
 └── compiler/
     ├── _common.py     component resolution + warmup driver (preflight helpers removed for now)
@@ -84,7 +84,8 @@ versioned JSON save/load.
   rebuilds the right type without importing lever modules.
 - **Per-category base configs** — `SamplerConfig`, `CacherConfig`, `CompilerConfig`
   carry the fields shared by every lever in a category (e.g. `CacherConfig`:
-  `cache_interval/start_step/end_step`; `CompilerConfig`: `warmup/warmup_runs`). They
+  `cache_interval/start_step/backbone_calls_per_step/end_step`; `CompilerConfig`:
+  `warmup/warmup_runs`). They
   set `category` but no `lever_name`, so they are **not** registered as concrete
   configs.
 - The **concrete configs** (`Olss`, `Fora`, `Compile`, `AOTI`) are **not** defined here
@@ -246,23 +247,31 @@ which the orchestrator rejects until FORA is export-safe — see USAGE §3.)
 
 ---
 
-## `sampler/olss.py`, `caching/fora.py` — STUB levers
+## `sampler/olss.py` — STUB lever
 
-**Does:** registered no-ops (`status="experimental"`) that return the pipe unchanged.
+**Does:** a registered no-op (`status="experimental"`) that returns the pipe unchanged.
 
-**Contains:** the lever's co-located config (`Olss` / `Fora`, subclassing its category
-base) plus a single `@register_lever(...)`-decorated function with a
-`# TODO(maintainer)` docstring describing the intended algorithm.
+**Contains:** the `Olss` config + a `@register_lever`-decorated function with a
+`# TODO(maintainer)` docstring.
 
-**Modify when (this is the maintainer's main job):** implement the body.
-- `olss(pipe, cfg, ctx)` — fit the subspace, install the reduced schedule on
-  `pipe.scheduler` / patch the denoise loop. Must run *before* caching. Use
-  `cfg.num_inference_steps`, `cfg.num_basis`.
-- `fora(pipe, cfg, ctx)` — register forward hooks on `pipe.transformer` blocks to reuse
-  cached outputs every `cfg.cache_interval` steps. Remember it's `aoti`-incompatible.
-  If you make it `torch.export`-safe, also relax the §8 rule in
-  `orchestrator._check_compatibility`.
-Each subpackage `__init__.py` imports its module so registration happens; keep that.
+**Modify when (maintainer's job):** implement `olss(pipe, cfg, ctx)` — fit the subspace,
+install the reduced schedule on `pipe.scheduler` / patch the denoise loop. Must run
+*before* caching. Uses `cfg.num_inference_steps`, `cfg.num_basis`.
+
+## `caching/fora.py` — FORA lever (implemented)
+
+**Does:** feature caching across denoising steps — after `start_step`, only every
+`cache_interval`-th step recomputes transformer block outputs; the rest reuse a cache.
+
+**Contains:** the `Fora` config (subclassing `CacherConfig`; knobs `cache_interval`,
+`start_step`, `backbone_calls_per_step`); the `fora(pipe, cfg, ctx)` lever, which calls
+`apply_fora(pipe, ...)`; and the `CacheHelper` class + `apply_fora`/`disable_fora`/
+`reset_fora` helpers (pure-Python `forward` wrapping — **no torch import**).
+
+**Notes:** `apply_fora`'s first param is named `transformer` but is actually the **pipe**
+(`CacheHelper` reads `pipe.transformer`/`pipe.scheduler` and wraps `pipe.__call__`).
+Incompatible with `aoti` (hooks/control flow break `torch.export`, §8); if you make it
+export-safe, relax that rule in `orchestrator._check_compatibility`.
 
 ---
 

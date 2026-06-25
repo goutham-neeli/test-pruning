@@ -19,6 +19,11 @@ def _quality() -> OptimizationConfig:
     return OptimizationConfig(compile=Compile(mode="max-autotune"))
 
 
+def _lossless() -> OptimizationConfig:
+    # Near-lossless speedup: feature caching (FORA) + compile, no step reduction.
+    return OptimizationConfig(caching=Fora(), compile=Compile())
+
+
 def _balanced() -> OptimizationConfig:
     # Step reduction + caching + compile. The default.
     return OptimizationConfig(sampler=Olss(), caching=Fora(), compile=Compile())
@@ -32,13 +37,14 @@ def _max() -> OptimizationConfig:
     # relaxed). Kept as the plan specifies, per maintainer's instruction.
     return OptimizationConfig(
         sampler=Olss(num_inference_steps=4),
-        caching=Fora(threshold=0.12, cache_interval=4),
+        caching=Fora(cache_interval=4),
         compile=AOTI(max_autotune=True),
     )
 
 
 _PROFILES: Dict[str, Callable[[], OptimizationConfig]] = {
     "quality": _quality,
+    "lossless": _lossless,
     "balanced": _balanced,
     "max": _max,
 }

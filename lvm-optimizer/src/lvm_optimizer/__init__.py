@@ -35,9 +35,10 @@ from .profiles import available_profiles
 # --- levers: register them (import side effect) and re-export their co-located
 #     configs into the package namespace. Each subpackage star-export is its config
 #     surface (subpackage.__all__); the module refs are kept for the __all__ math.
-from . import caching, compiler, sampler  # noqa: F401,E402
+from . import attention, caching, compiler, sampler  # noqa: F401,E402
 from .sampler import *  # noqa: F401,F403,E402
 from .caching import *  # noqa: F401,F403,E402
+from .attention import *  # noqa: F401,F403,E402
 from .compiler import *  # noqa: F401,F403,E402
 
 # Version is derived from git tags via setuptools-scm; falls back when run from a
@@ -74,4 +75,4 @@ __all__ = [
 # this file never changes when a lever is added (edit the lever module + its
 # subpackage __all__). The `__all__ += module.__all__` form keeps it type-checkable.
 __all__ += config.__all__
-__all__ += sampler.__all__ + caching.__all__ + compiler.__all__
+__all__ += sampler.__all__ + caching.__all__ + attention.__all__ + compiler.__all__

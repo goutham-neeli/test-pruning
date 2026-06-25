@@ -5,9 +5,8 @@ pick a named **profile** (one line) or build an explicit **config** of typed
 per-lever objects. The orchestrator handles ordering, hardware autodetect, quality
 gates, and rollback.
 
-> v1 lever status: `compile` and `aoti` are implemented; `olss` and `fora` are
-> registered **no-op stubs** (they return the pipe unchanged until their algorithm
-> bodies are filled). So today the real speedup comes from the compiler levers.
+> v1 lever status: `compile`, `aoti`, and `fora` are implemented; `olss` is still a
+> registered **no-op stub** (returns the pipe unchanged until its body is filled).
 
 ---
 
@@ -65,7 +64,7 @@ optimize(pipe, *, profile="balanced", config=None, on_gate_fail="stop", measure=
 ```python
 cfg = lvmo.OptimizationConfig(
     sampler=lvmo.Olss(num_inference_steps=8),
-    caching=lvmo.Fora(threshold=0.08),
+    caching=lvmo.Fora(cache_interval=3, start_step=0, backbone_calls_per_step=2),
     compile=lvmo.Compile(mode="max-autotune", regional=True, warmup=True),
     quality_gate=lvmo.QualityGate(min_psnr=25.0),
 )
@@ -83,8 +82,9 @@ Both paths funnel into the same `Orchestrator`.
 | Profile | Levers | Notes |
 | --- | --- | --- |
 | `"quality"` | `Compile(mode="max-autotune")` | Compile only; max fidelity. |
-| `"balanced"` (default) | `Olss + Fora + Compile` | Stubs no-op today, so effectively compile-only until filled. |
-| `"max"` | `Olss(4 steps) + Fora + AOTI` | **Currently raises** — see warning below. |
+| `"lossless"` | `Fora + Compile` | Feature caching + compile; near-lossless speedup, no step reduction. |
+| `"balanced"` (default) | `Olss + Fora + Compile` | `olss` still a no-op stub; `fora`/`compile` are real. |
+| `"max"` | `Olss(4 steps) + Fora + AOTI` | **Currently raises** — `fora + aoti` is rejected (§8); see below. |
 
 ```python
 lvmo.available_profiles()    # ['balanced', 'max', 'quality']
@@ -120,7 +120,8 @@ Per-lever fields (defaults shown):
 ```python
 Olss(num_inference_steps=8, num_basis=4)                       # STUB
 
-Fora(threshold=0.08, cache_interval=3, start_step=0, end_step=None)   # STUB
+Fora(cache_interval=3, start_step=0, backbone_calls_per_step=1)   # implemented
+     # cache_interval: recompute every Nth step; backbone_calls_per_step: 2 under CFG
 
 Compile(mode="max-autotune",   # or "reduce-overhead", "default"
         fullgraph=True,

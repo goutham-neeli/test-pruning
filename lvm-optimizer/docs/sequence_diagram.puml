@@ -1,0 +1,101 @@
+@startuml ssneural_optimizer_sequence
+title ssneural-optimizer (ssno) — optimize() sequence
+
+actor User
+participant "ssno.optimize()" as Opt
+participant "Optimizer" as Optimizer
+participant "Orchestrator" as Orch
+participant "profiles /\nOptimizationConfig" as Cfg
+participant "hardware" as HW
+participant "registry" as Reg
+participant "Lever\n(sampler/cacher/\nattention/compiler)" as Lever
+participant "Profiler" as Prof
+
+User -> Opt : optimize(pipe, profile="balanced",\non_gate_fail, measure, return_report, **overrides)
+
+alt config is None
+  Opt -> Cfg : get_profile(profile)
+  Cfg --> Opt : OptimizationConfig
+  Opt -> Cfg : apply **overrides (e.g. device="cuda")
+else explicit config given
+  Opt -> Opt : use config (wins over profile)
+end
+
+Opt -> Optimizer : Optimizer(cfg, on_gate_fail, measure)
+Opt -> Optimizer : apply(pipe)
+Optimizer -> Orch : apply(pipe)
+
+== compatibility (§8) ==
+Orch -> Orch : _check_compatibility()
+note right of Orch
+  hard combos raise **before any lever runs**:
+  fora+aoti, sageattn2+aoti -> IncompatibleLeversError
+  soft combos (fora+compile, sageattn2+compile) -> warn
+end note
+
+== build context ==
+Orch -> HW : detect(config.device)
+HW --> Orch : HardwareInfo(device, cc, dtype)
+Orch -> Cfg : active_levers()
+Cfg --> Orch : [levers]  (sampler→cacher→attention→compiler)
+
+opt quality_gate set
+  Orch -> Prof : profile(pipe)  — reference output on pristine pipe
+  Prof --> Orch : ProfileResult(latency, output)
+end
+
+loop for each lever in canonical order
+  Orch -> Reg : get_lever(category, name)
+  Reg --> Orch : Lever(apply, status, ...)
+  Orch -> Orch : _preflight_lever()  (warn if experimental/deprecated)
+
+  opt measure or gate
+    Orch -> Prof : profile(working)  — latency before
+    Prof --> Orch : latency_ms
+  end
+
+  Orch -> Lever : apply(working, cfg, ctx)
+  note over Lever
+    e.g. **attention/sageattn2** apply():
+    apply_sageattn(model) swaps
+    F.scaled_dot_product_attention; _select_backend(cc):
+      • sm_90 (H100) → JIT-build & call **FP8 CUDA** kernel
+      • sm_80/89     → **Triton** INT8-QK / FP16-PV kernel
+    unsupported call → fall back to torch SDPA
+  end note
+  alt apply succeeds
+    Lever --> Orch : pipe'  (mutated / replaced)
+  else apply raises
+    Orch -> Orch : record error; working = last_good (rollback)
+    break on_gate_fail == "stop"
+      Orch --> Optimizer : return last_good
+    end
+    note right of Orch : on "skip" → continue to next lever
+  end
+
+  opt measure or gate
+    Orch -> Prof : profile(working)  — latency after / output
+    Prof --> Orch : ProfileResult
+  end
+
+  opt quality_gate set
+    Orch -> Orch : _evaluate_gate(reference, current)\n(PSNR / SSIM / latency)
+    break gate failed AND on_gate_fail == "stop"
+      Orch -> Orch : working = last_good (rollback)
+      Orch --> Optimizer : return last_good
+    end
+    note right of Orch : gate failed AND "skip" → rollback + continue
+  end
+
+  Orch -> Orch : last_good = working
+end
+
+Orch --> Optimizer : final pipe
+Optimizer --> Opt : pipe
+
+opt return_report
+  Opt -> Optimizer : report()
+  Optimizer --> Opt : report dict\n(ordering, applied, rolled_back, errors, levers)
+end
+Opt --> User : pipe   (or (pipe, report))
+@enduml

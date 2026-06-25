@@ -112,9 +112,25 @@ class CacherConfig(LeverConfig):
     """Common config for caching levers (feature reuse across denoising steps)."""
 
     category: ClassVar[str] = "cacher"
-    cache_interval: int = 3             # reuse cached features every N steps
+    cache_interval: int = 3             # recompute every Nth step; reuse cached outputs otherwise
     start_step: int = 0                 # don't cache before this step
-    end_step: int | None = None         # don't cache after this step (None => to the end)
+    backbone_calls_per_step: int = 1    # transformer forward passes per denoise step (2 under CFG)
+    end_step: int | None = None         # (unused by FORA; kept for the BlockCache template)
+
+
+@dataclass
+class AttentionConfig(LeverConfig):
+    """Common config for attention-backend levers (drop-in SDPA replacements).
+
+    Attention levers swap the model's scaled-dot-product attention for a faster
+    backend (quantized / fused kernels). ``fallback`` is shared by every such lever:
+    when an individual attention call has a shape/dtype the backend can't handle, it
+    transparently defers to PyTorch's own SDPA instead of erroring — so the swap is
+    safe to install pipeline-wide.
+    """
+
+    category: ClassVar[str] = "attention"
+    fallback: bool = True               # defer to torch SDPA on unsupported shapes/dtypes
 
 
 @dataclass
@@ -164,6 +180,7 @@ class QualityGate:
 class OptimizationConfig:
     sampler: LeverConfig | None = None
     caching: LeverConfig | None = None
+    attention: LeverConfig | None = None      # holds an attention-backend lever (e.g. SageAttention2)
     compile: LeverConfig | None = None        # holds Compile OR AOTI (one compiler)
     quality_gate: QualityGate | None = None
     device: str | None = None                 # None => autodetect (hardware.detect)
@@ -175,7 +192,7 @@ class OptimizationConfig:
 
     def active_levers(self) -> List[LeverConfig]:
         """Enabled lever configs, sorted into canonical category order (§5.1)."""
-        slots = [self.sampler, self.caching, self.compile]
+        slots = [self.sampler, self.caching, self.attention, self.compile]
         active = [s for s in slots if s is not None and getattr(s, "enabled", True)]
         return sorted(active, key=lambda c: _CATEGORY_ORDER.get(c.category, 99))
 
@@ -197,6 +214,7 @@ class OptimizationConfig:
             "levers": {
                 "sampler": self.sampler.to_dict() if self.sampler else None,
                 "caching": self.caching.to_dict() if self.caching else None,
+                "attention": self.attention.to_dict() if self.attention else None,
                 "compile": self.compile.to_dict() if self.compile else None,
             },
             "quality_gate": self.quality_gate.to_dict() if self.quality_gate else None,
@@ -215,6 +233,7 @@ class OptimizationConfig:
         return cls(
             sampler=_slot("sampler"),
             caching=_slot("caching"),
+            attention=_slot("attention"),
             compile=_slot("compile"),
             quality_gate=QualityGate.from_dict(qg) if qg else None,
             device=d.get("device"),
@@ -326,6 +345,7 @@ __all__ = [
     # per-category bases (subclass these when adding a lever)
     "SamplerConfig",
     "CacherConfig",
+    "AttentionConfig",
     "CompilerConfig",
     # other public config types
     "QualityGate",
