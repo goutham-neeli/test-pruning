@@ -53,24 +53,42 @@ pipe = opt.apply(pipe)
 print(opt.report())     # ordering, per-lever latency deltas, gate results, rollbacks
 ```
 
-## Levers (v1)
+## Levers
 
-| Category   | Lever     | Status                      |
-| ---------- | --------- | --------------------------- |
-| `sampler`  | `olss`    | stub (no-op; maintainer fills) |
-| `cacher`   | `fora`    | stub (no-op; maintainer fills) |
-| `compiler` | `compile` | implemented (`torch.compile`)  |
-| `compiler` | `aoti`    | implemented (AOTInductor `.pt2`) |
+| Category    | Lever              | Loss class     | What it does |
+| ----------- | ------------------ | -------------- | ------------ |
+| `runtime`   | `backend_flags`    | lossless       | TF32/matmul-precision/cuDNN/Inductor flags |
+| `runtime`   | `vae_tune`         | lossless       | VAE channels_last + slicing/tiling off |
+| `pipeline`  | `batched_cfg`      | lossless       | one batch-2 forward instead of 2 CFG calls |
+| `sampler`   | `olss`             | lossy          | stub (no-op; maintainer fills) |
+| `cacher`    | `fora`             | near-lossless  | per-block interval caching |
+| `cacher`    | `step_cache`       | near-lossless  | FORA math, decision outside blocks (graph-break-free) |
+| `cacher`    | `cfg_cache`        | near-lossless  | reuse the uncond CFG prediction across steps |
+| `cacher`    | `controlnet_cache` | near-lossless  | interval-reuse controlnet residuals |
+| `cacher`    | `prompt_cache`     | lossless       | memoize `encode_prompt` (incl. the constant `""` uncond) |
+| `cacher`    | `mod_cache`        | lossless       | memoize timestep-embedding + modulation projections |
+| `attention` | `sageattn2`        | near-lossless  | vendored sm_90 FP8-PV/INT8-QK SDPA |
+| `fusion`    | `lora_fuse`        | lossless       | fold LoRA adapters into base weights |
+| `quantizer` | `fp8`              | near-lossless  | torchao FP8 dynamic-quant on the block linears |
+| `compiler`  | `compile`          | near-lossless  | `torch.compile` (regional) |
+| `compiler`  | `aoti`             | near-lossless  | AOTInductor `.pt2` |
+| `compiler`  | `cudagraph`        | lossless       | manual CUDA-graph capture of the block path |
 
-Ordering is fixed for correctness (`sampler → cacher → compiler`); the compiler is
-always terminal. `fora + aoti` is rejected (`torch.export` can't trace FORA's hooks);
-use `compile` when caching is on. See `detailed_plan.md` for the full design.
+Ordering is fixed for correctness (`runtime → pipeline → sampler → cacher →
+attention → fusion → quantizer → compiler`); the compiler is always terminal.
+Incompatible combos (e.g. any hook-based cacher + `aoti`, `fora` + `cudagraph`)
+are rejected by the orchestrator's rule table. Multiple levers of one category go
+in `OptimizationConfig.extras`. See `detailed_plan.md` for the core design and
+`sub1s_spec.md` + `docs/levers/` for the sub-1s levers.
 
 ## Profiles
 
 - `"quality"` — compile only (max fidelity)
 - `"balanced"` — olss + fora + compile (default)
 - `"max"` — olss (fewer steps) + aoti
+- `"turbo"` — the <1s-on-H100 FLUX.2-Klein recipe: backend flags + VAE tune +
+  LoRA fuse + prompt/mod caches + step/CFG/controlnet caching + sageattn2 + fp8 +
+  compile (see `sub1s_spec.md`)
 
 ## Status
 

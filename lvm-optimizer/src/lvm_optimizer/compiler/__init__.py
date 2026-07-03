@@ -11,5 +11,6 @@ from __future__ import annotations
 
 from .aoti import AOTI  # noqa: F401  (re-export config + register lever on import)
 from .compile import Compile  # noqa: F401  (re-export config + register lever on import)
+from .cudagraph import Cudagraph  # noqa: F401  (re-export config + register lever on import)
 
-__all__ = ["AOTI", "Compile"]
+__all__ = ["AOTI", "Compile", "Cudagraph"]

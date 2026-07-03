@@ -38,6 +38,113 @@ class IncompatibleLeversError(ValueError):
     """Raised when the active levers cannot be combined (plan §8)."""
 
 
+# The Python-hook-based cachers: all wrap module forwards / pipeline methods with
+# data-dependent control flow that torch.export (AOTI) rejects (plan §8,
+# sub1s_spec.md §5).
+_HOOK_CACHERS = (
+    "fora",
+    "step_cache",
+    "cfg_cache",
+    "controlnet_cache",
+    "prompt_cache",
+    "mod_cache",
+)
+
+# Pairwise compatibility rules, checked against the *names* of all active levers
+# (named slots + extras). severity "error" raises IncompatibleLeversError; "warn"
+# emits a warning. Extend this table when adding a lever (sub1s_spec.md §5).
+_COMPAT_RULES: List[tuple] = (
+    [
+        (
+            cacher,
+            "aoti",
+            "error",
+            f"Levers {cacher!r} (cacher) and 'aoti' (compiler) are incompatible: "
+            "torch.export (required by AOTI) rejects the forward hooks and "
+            "data-dependent control flow it installs. Use the 'compile' lever "
+            "instead of 'aoti' when caching is enabled (plan §8).",
+        )
+        for cacher in _HOOK_CACHERS
+    ]
+    + [
+        (
+            "sageattn2",
+            "aoti",
+            "error",
+            "Levers 'sageattn2' (attention) and 'aoti' (compiler) are "
+            "incompatible: torch.export (required by AOTI) can't trace the "
+            "low-bit attention kernel or the global SDPA swap it installs. Use "
+            "the 'compile' lever instead of 'aoti' when SageAttention2 is "
+            "enabled (plan §8).",
+        ),
+        (
+            "fora",
+            "compile",
+            "warn",
+            "Combining 'fora' with 'compile' works but may cause graph "
+            "breaks / recompiles from the caching hooks (plan §8). Consider "
+            "'step_cache', whose cache decision lives outside the compiled blocks.",
+        ),
+        (
+            "sageattn2",
+            "compile",
+            "warn",
+            "Combining 'sageattn2' with 'compile' works but the SageAttention "
+            "kernel needs torch.compile's non-cudagraph mode and may introduce "
+            "graph breaks (plan §8).",
+        ),
+        (
+            "fp8",
+            "aoti",
+            "warn",
+            "torch.export of torchao FP8-quantized modules is version-sensitive; "
+            "validate the exported program or use the 'compile' lever instead.",
+        ),
+        (
+            "fora",
+            "cudagraph",
+            "error",
+            "Lever 'fora' wraps every block with data-dependent Python branching, "
+            "which cannot be stream-captured; use 'step_cache' with 'cudagraph' "
+            "(sub1s_spec.md §4F).",
+        ),
+        (
+            "sageattn2",
+            "cudagraph",
+            "warn",
+            "Manual CUDA-graph capture over the SageAttention kernel is "
+            "unvalidated; verify output parity on the target hardware before "
+            "trusting it (sub1s_spec.md §4F).",
+        ),
+        (
+            "fora",
+            "step_cache",
+            "error",
+            "Levers 'fora' and 'step_cache' both interval-cache the transformer "
+            "per step (same math); enable exactly one.",
+        ),
+        (
+            "batched_cfg",
+            "cfg_cache",
+            "warn",
+            "With 'batched_cfg' there is no separate uncond transformer call, so "
+            "'cfg_cache' will never skip anything (no-op). Pick one CFG lever.",
+        ),
+    ]
+    + [
+        (
+            "batched_cfg",
+            cacher,
+            "warn",
+            f"'batched_cfg' merges cond+uncond into one forward per step: set "
+            f"backbone_calls_per_step=1 on {cacher!r} or its step counting will "
+            "run at half speed.",
+        )
+        for cacher in ("fora", "step_cache", "controlnet_cache", "mod_cache")
+    ]
+)
+
+
 @dataclass
 class LeverContext:
     """Read-only context handed to each lever's ``apply(pipe, cfg, ctx)``."""
@@ -219,10 +326,12 @@ class Orchestrator:
 
     # -- internals ---------------------------------------------------------- #
     def _check_compatibility(self) -> None:
-        """Enforce the §8 compatibility matrix. Always on (no escape hatch, §13.6)."""
+        """Enforce the §8 compatibility matrix. Always on (no escape hatch, §13.6).
+
+        Pairwise rules live in the module-level ``_COMPAT_RULES`` table and are
+        evaluated against every active lever (named slots *and* extras).
+        """
         cfg = self.config
-        caching = cfg.caching if cfg.caching and getattr(cfg.caching, "enabled", True) else None
-        attention = cfg.attention if cfg.attention and getattr(cfg.attention, "enabled", True) else None
         compiler = cfg.compile if cfg.compile and getattr(cfg.compile, "enabled", True) else None
 
         # The single `compile` slot structurally enforces "one compiler max"; verify
@@ -232,38 +341,28 @@ class Orchestrator:
                 f"The 'compile' slot must hold a compiler lever, got "
                 f"category={compiler.category!r} (lever {compiler.lever_name!r})."
             )
+        # Same structural guarantee for the quantizer slot.
+        quantizer = cfg.quantizer if cfg.quantizer and getattr(cfg.quantizer, "enabled", True) else None
+        if quantizer is not None and quantizer.category != "quantizer":
+            raise IncompatibleLeversError(
+                f"The 'quantizer' slot must hold a quantizer lever, got "
+                f"category={quantizer.category!r} (lever {quantizer.lever_name!r})."
+            )
 
-        if caching is not None and compiler is not None:
-            if caching.lever_name == "fora" and compiler.lever_name == "aoti":
+        # A compiler-category lever smuggled in via extras would break the
+        # "compiler is terminal and unique" invariant.
+        for lever_cfg in cfg.active_levers():
+            if lever_cfg.category == "compiler" and lever_cfg is not compiler:
                 raise IncompatibleLeversError(
-                    "Levers 'fora' (cacher) and 'aoti' (compiler) are incompatible: "
-                    "torch.export (required by AOTI) rejects the forward hooks and "
-                    "data-dependent control flow FORA installs. Use the 'compile' "
-                    "lever instead of 'aoti' when caching is enabled (plan §8)."
-                )
-            if caching.lever_name == "fora" and compiler.lever_name == "compile":
-                warnings.warn(
-                    "Combining 'fora' with 'compile' works but may cause graph "
-                    "breaks / recompiles from the caching hooks (plan §8).",
-                    stacklevel=2,
+                    "Compiler-category levers must go in the 'compile' slot, not 'extras'."
                 )
 
-        if attention is not None and compiler is not None:
-            if attention.lever_name == "sageattn2" and compiler.lever_name == "aoti":
-                raise IncompatibleLeversError(
-                    "Levers 'sageattn2' (attention) and 'aoti' (compiler) are "
-                    "incompatible: torch.export (required by AOTI) can't trace the "
-                    "low-bit attention kernel or the global SDPA swap it installs. Use "
-                    "the 'compile' lever instead of 'aoti' when SageAttention2 is "
-                    "enabled (plan §8)."
-                )
-            if attention.lever_name == "sageattn2" and compiler.lever_name == "compile":
-                warnings.warn(
-                    "Combining 'sageattn2' with 'compile' works but the SageAttention "
-                    "kernel needs torch.compile's non-cudagraph mode and may introduce "
-                    "graph breaks (plan §8).",
-                    stacklevel=2,
-                )
+        active = {l.lever_name for l in cfg.active_levers()}
+        for a, b, severity, message in _COMPAT_RULES:
+            if a in active and b in active:
+                if severity == "error":
+                    raise IncompatibleLeversError(message)
+                warnings.warn(message, stacklevel=2)
 
     def _build_context(self, pipe) -> LeverContext:
         # detect() respects an explicit device and only fills defaults (§5.2).

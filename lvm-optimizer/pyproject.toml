@@ -30,8 +30,9 @@ dependencies = [
 [project.optional-dependencies]
 compile = []                            # torch already required; placeholder for backend pins
 quality = ["scikit-image"]              # PSNR/SSIM for the quality gate
+fp8 = ["torchao>=0.7"]                  # quantizer/fp8 lever (float8 dynamic quant)
 dev = ["pytest", "build", "twine"]
-all = ["lvm-optimizer[compile,quality]"]
+all = ["lvm-optimizer[compile,quality,fp8]"]
 
 [project.urls]
 Homepage = "https://github.com/black-forest-labs/lvm-optimizer"

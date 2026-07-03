@@ -26,14 +26,19 @@ from . import hardware
 # Bump when the serialized layout changes; gate migrations on it (plan §13.2).
 SCHEMA_VERSION = 1
 
-# Canonical category order (plan §5.1). compiler is always terminal because
-# torch.compile / torch.export trace the *final* module graph.
+# Canonical category order (plan §5.1, extended by sub1s_spec.md §2). compiler is
+# always terminal because torch.compile / torch.export trace the *final* module
+# graph; fusion folds weights (LoRA) so it must precede quantizer, which must
+# precede the compiler so autotuning sees the quantized GEMMs.
 _CATEGORY_ORDER: Dict[str, int] = {
-    "sampler": 0,
-    "cacher": 1,
-    "attention": 2,   # reserved for a future lever
-    "quantizer": 3,   # reserved for a future lever
-    "compiler": 4,
+    "runtime": 0,     # process/backend flags — first, they affect everything after
+    "pipeline": 1,    # pipeline-structure rewrites (e.g. batched CFG)
+    "sampler": 2,
+    "cacher": 3,
+    "attention": 4,
+    "fusion": 5,      # weight-level fusion (LoRA fold-in) — before quantizer
+    "quantizer": 6,
+    "compiler": 7,
 }
 
 # (category, lever_name) -> LeverConfig subclass. Populated by __init_subclass__ so
@@ -142,6 +147,35 @@ class CompilerConfig(LeverConfig):
     warmup_runs: int = 2
 
 
+@dataclass
+class QuantizerConfig(LeverConfig):
+    """Common config for quantizer levers (low-precision weight/activation GEMMs)."""
+
+    category: ClassVar[str] = "quantizer"
+
+
+@dataclass
+class FusionConfig(LeverConfig):
+    """Common config for fusion levers (weight-level graph simplification, e.g.
+    folding LoRA adapters into their base linears)."""
+
+    category: ClassVar[str] = "fusion"
+
+
+@dataclass
+class RuntimeConfig(LeverConfig):
+    """Common config for runtime levers (process/backend/global tuning flags)."""
+
+    category: ClassVar[str] = "runtime"
+
+
+@dataclass
+class PipelineConfig(LeverConfig):
+    """Common config for pipeline levers (denoise-loop structure rewrites)."""
+
+    category: ClassVar[str] = "pipeline"
+
+
 # --------------------------------------------------------------------------- #
 # Concrete per-lever configs  — plan §4.2
 # --------------------------------------------------------------------------- #
@@ -181,7 +215,13 @@ class OptimizationConfig:
     sampler: LeverConfig | None = None
     caching: LeverConfig | None = None
     attention: LeverConfig | None = None      # holds an attention-backend lever (e.g. SageAttention2)
+    quantizer: LeverConfig | None = None      # holds a quantizer lever (e.g. Fp8)
     compile: LeverConfig | None = None        # holds Compile OR AOTI (one compiler)
+    # Levers that don't fit (or would collide in) the named slots above — e.g.
+    # several cacher-category levers at once (CfgCache + ControlNetCache), runtime
+    # flags, LoRA fusion. Sorted into canonical category order together with the
+    # named slots; relative order within a category is preserved (sub1s_spec.md §2).
+    extras: List[LeverConfig] = dataclasses.field(default_factory=list)
     quality_gate: QualityGate | None = None
     device: str | None = None                 # None => autodetect (hardware.detect)
     calibration_data: Any | None = None       # reserved for future fit-levers; not serialized
@@ -192,8 +232,10 @@ class OptimizationConfig:
 
     def active_levers(self) -> List[LeverConfig]:
         """Enabled lever configs, sorted into canonical category order (§5.1)."""
-        slots = [self.sampler, self.caching, self.attention, self.compile]
+        slots = [self.sampler, self.caching, self.attention, self.quantizer, self.compile]
+        slots += list(self.extras or [])
         active = [s for s in slots if s is not None and getattr(s, "enabled", True)]
+        # sorted() is stable: extras keep their relative order within a category.
         return sorted(active, key=lambda c: _CATEGORY_ORDER.get(c.category, 99))
 
     def resolve_example_inputs(self) -> Any:
@@ -215,7 +257,9 @@ class OptimizationConfig:
                 "sampler": self.sampler.to_dict() if self.sampler else None,
                 "caching": self.caching.to_dict() if self.caching else None,
                 "attention": self.attention.to_dict() if self.attention else None,
+                "quantizer": self.quantizer.to_dict() if self.quantizer else None,
                 "compile": self.compile.to_dict() if self.compile else None,
+                "extras": [e.to_dict() for e in (self.extras or [])],
             },
             "quality_gate": self.quality_gate.to_dict() if self.quality_gate else None,
         }
@@ -234,7 +278,9 @@ class OptimizationConfig:
             sampler=_slot("sampler"),
             caching=_slot("caching"),
             attention=_slot("attention"),
+            quantizer=_slot("quantizer"),
             compile=_slot("compile"),
+            extras=[LeverConfig.from_dict(sd) for sd in (levers.get("extras") or []) if sd],
             quality_gate=QualityGate.from_dict(qg) if qg else None,
             device=d.get("device"),
         )
@@ -347,6 +393,10 @@ __all__ = [
     "CacherConfig",
     "AttentionConfig",
     "CompilerConfig",
+    "QuantizerConfig",
+    "FusionConfig",
+    "RuntimeConfig",
+    "PipelineConfig",
     # other public config types
     "QualityGate",
     "OptimizationConfig",

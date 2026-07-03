@@ -8,9 +8,13 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List
 
-from .caching import Fora
+from .attention import SageAttention2
+from .caching import CfgCache, ControlNetCache, Fora, ModCache, PromptCache, StepCache
 from .compiler import AOTI, Compile
 from .config import OptimizationConfig
+from .fusion import LoraFuse
+from .quantizer import Fp8
+from .runtime import BackendFlags, VaeTune
 from .sampler import Olss
 
 
@@ -42,11 +46,37 @@ def _max() -> OptimizationConfig:
     )
 
 
+def _turbo() -> OptimizationConfig:
+    # The <1s-on-H100 recipe for FLUX.2-Klein-4B (sub1s_spec.md §6): every lever is
+    # lossless or near-lossless — no step reduction. Lossless: backend flags, VAE
+    # tuning, LoRA fusion, prompt/modulation caching. Near-lossless (gate on the
+    # H100): sageattn2, fp8 linears, step/CFG/controlnet interval caching.
+    # Alternatives (documented, not defaulted): compile=Cudagraph() when sage x
+    # inductor-cudagraphs misbehaves; extras += [BatchedCfg()] *instead of* CfgCache
+    # (then set backbone_calls_per_step=1 on every cacher).
+    return OptimizationConfig(
+        caching=StepCache(cache_interval=3, start_step=8, backbone_calls_per_step=2),
+        attention=SageAttention2(),
+        quantizer=Fp8(),
+        compile=Compile(mode="max-autotune", targets=["transformer", "vae.decode"]),
+        extras=[
+            BackendFlags(),
+            VaeTune(),
+            LoraFuse(),
+            PromptCache(),
+            ModCache(),
+            CfgCache(cache_interval=2, start_step=4),
+            ControlNetCache(cache_interval=2, start_step=4),
+        ],
+    )
+
+
 _PROFILES: Dict[str, Callable[[], OptimizationConfig]] = {
     "quality": _quality,
     "lossless": _lossless,
     "balanced": _balanced,
     "max": _max,
+    "turbo": _turbo,
 }
 
 
