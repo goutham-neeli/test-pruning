@@ -117,6 +117,85 @@ _COMPAT_RULES: List[tuple] = (
             "trusting it (sub1s_spec.md §4F).",
         ),
         (
+            "spargeattn2",
+            "aoti",
+            "error",
+            "Levers 'spargeattn2' (attention) and 'aoti' (compiler) are "
+            "incompatible: torch.export (required by AOTI) can't trace the "
+            "block-sparse attention kernel or the global SDPA swap it installs. Use "
+            "the 'compile' lever instead of 'aoti' when SpargeAttention2 is enabled.",
+        ),
+        (
+            "spargeattn2",
+            "compile",
+            "warn",
+            "Combining 'spargeattn2' with 'compile' works but the SpargeAttn kernel "
+            "needs torch.compile's non-cudagraph mode and may introduce graph breaks "
+            "(same caveat as 'sageattn2').",
+        ),
+        (
+            "spargeattn2",
+            "cudagraph",
+            "warn",
+            "Manual CUDA-graph capture over the SpargeAttn kernel is unvalidated and "
+            "its per-step block map is data-dependent; verify output parity on the "
+            "target hardware before trusting it (sub1s_spec.md §4F).",
+        ),
+        (
+            "spargeattn2",
+            "sageattn2",
+            "warn",
+            "'spargeattn2' already runs SageAttention2's quantized kernel *plus* block "
+            "sparsity, so enabling both swaps SDPA twice and only the last one installed "
+            "takes effect. Enable exactly one attention lever.",
+        ),
+        (
+            "dfa2",
+            "aoti",
+            "error",
+            "Levers 'dfa2' (attention) and 'aoti' (compiler) are incompatible: "
+            "torch.export (required by AOTI) can't trace DiTFastAttnV2's per-step, "
+            "per-head data-dependent arrow/cache control flow or FlexAttention. Use the "
+            "'compile' lever instead of 'aoti' when dfa2 is enabled.",
+        ),
+        (
+            "dfa2",
+            "cudagraph",
+            "warn",
+            "DiTFastAttnV2's per-step plan and output_share caching are data-dependent; "
+            "manual CUDA-graph capture over them is unvalidated — verify parity on the "
+            "target hardware before trusting it.",
+        ),
+        (
+            "dfa2",
+            "sageattn2",
+            "warn",
+            "'dfa2' and 'sageattn2' both replace the transformer's attention; only one "
+            "takes effect. Enable exactly one attention lever.",
+        ),
+        (
+            "dfa2",
+            "spargeattn2",
+            "warn",
+            "'dfa2' and 'spargeattn2' both replace the transformer's attention; only one "
+            "takes effect. Enable exactly one attention lever.",
+        ),
+        (
+            "dfa2",
+            "fora",
+            "warn",
+            "'dfa2' does its own head-wise cross-timestep caching (output_share); combining "
+            "it with 'fora' block caching double-caches the same redundancy — measure before "
+            "stacking.",
+        ),
+        (
+            "dfa2",
+            "step_cache",
+            "warn",
+            "'dfa2' does its own head-wise cross-timestep caching (output_share); combining "
+            "it with 'step_cache' double-caches the same redundancy — measure before stacking.",
+        ),
+        (
             "fora",
             "step_cache",
             "error",

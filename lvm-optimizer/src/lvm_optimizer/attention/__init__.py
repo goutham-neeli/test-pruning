@@ -9,5 +9,7 @@ config surface; the top-level package aggregates it.
 from __future__ import annotations
 
 from .sageattn import SageAttention2  # noqa: F401  (re-export config + register lever on import)
+from .spargeattn import SpargeAttention2  # noqa: F401  (re-export config + register lever on import)
+from .dfa2 import DiTFastAttn2  # noqa: F401  (re-export config + register lever on import)
 
-__all__ = ["SageAttention2"]
+__all__ = ["SageAttention2", "SpargeAttention2", "DiTFastAttn2"]

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List
 
-from .attention import SageAttention2
+from .attention import DiTFastAttn2, SageAttention2, SpargeAttention2
 from .caching import CfgCache, ControlNetCache, Fora, ModCache, PromptCache, StepCache
 from .compiler import AOTI, Compile
 from .config import OptimizationConfig
@@ -71,12 +71,38 @@ def _turbo() -> OptimizationConfig:
     )
 
 
+def _turbo_sparge() -> OptimizationConfig:
+    # Variant of "turbo" that swaps SageAttention2 for SpargeAttn's block-sparse kernel
+    # (spargeattn2 = Sage2 INT8-QK/FP8-PV quantization *plus* tuning-free top-k sparsity
+    # in one kernel). Hopper-only: on non-sm_90 hardware spargeattn2 warns and no-ops
+    # (leaving torch SDPA), so prefer "turbo" off Hopper. topk / min_seq_len are
+    # near-lossless-leaning defaults — sweep them on the H100 behind the quality gate.
+    cfg = _turbo()
+    cfg.attention = SpargeAttention2()
+    return cfg
+
+
+def _turbo_dfa() -> OptimizationConfig:
+    # Variant of "turbo" using DiTFastAttnV2 head-wise arrow attention + caching in the
+    # attention slot instead of sageattn2/spargeattn2. NOTE: dfa2 needs a *calibrated plan*
+    # to compress — without one it runs full attention (no speedup). Calibrate on the H100
+    # and set plan_path (see docs/levers/dfa2.md); alpha is the near-lossless knob. Because
+    # dfa2 already does head-wise cross-timestep caching, this variant drops the separate
+    # StepCache to avoid double-caching the same redundancy.
+    cfg = _turbo()
+    cfg.attention = DiTFastAttn2(alpha=0.05)
+    cfg.caching = None
+    return cfg
+
+
 _PROFILES: Dict[str, Callable[[], OptimizationConfig]] = {
     "quality": _quality,
     "lossless": _lossless,
     "balanced": _balanced,
     "max": _max,
     "turbo": _turbo,
+    "turbo-sparge": _turbo_sparge,
+    "turbo-dfa": _turbo_dfa,
 }
 
 

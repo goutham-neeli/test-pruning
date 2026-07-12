@@ -31,8 +31,14 @@ dependencies = [
 compile = []                            # torch already required; placeholder for backend pins
 quality = ["scikit-image"]              # PSNR/SSIM for the quality gate
 fp8 = ["torchao>=0.7"]                  # quantizer/fp8 lever (float8 dynamic quant)
+# attention/dfa2 lever (DiTFastAttnV2). Default FlexAttention backend + greedy planner need
+# nothing beyond torch. `pyomo` enables the optional exact-ILP planner (planner="ilp"), which
+# ALSO needs a system glpk solver (e.g. `apt-get install glpk-utils`). The optional `dfav2`
+# FA3 fused kernel (kernel="dfav2") builds out-of-tree from
+# github.com/changdong1687/dfav2_fused_kernel — not a pip dependency.
+dfa2 = ["pyomo"]
 dev = ["pytest", "build", "twine"]
-all = ["lvm-optimizer[compile,quality,fp8]"]
+all = ["lvm-optimizer[compile,quality,fp8,dfa2]"]
 
 [project.urls]
 Homepage = "https://github.com/black-forest-labs/lvm-optimizer"
