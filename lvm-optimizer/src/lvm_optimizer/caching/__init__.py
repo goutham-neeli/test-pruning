@@ -13,5 +13,6 @@ from .fora import Fora  # noqa: F401
 from .modcache import ModCache  # noqa: F401
 from .promptcache import PromptCache  # noqa: F401
 from .stepcache import StepCache  # noqa: F401
+from .zeus import Zeus  # noqa: F401
 
-__all__ = ["CfgCache", "ControlNetCache", "Fora", "ModCache", "PromptCache", "StepCache"]
+__all__ = ["CfgCache", "ControlNetCache", "Fora", "ModCache", "PromptCache", "StepCache", "Zeus"]

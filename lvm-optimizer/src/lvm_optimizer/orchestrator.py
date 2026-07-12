@@ -48,6 +48,7 @@ _HOOK_CACHERS = (
     "controlnet_cache",
     "prompt_cache",
     "mod_cache",
+    "zeus",
 )
 
 # Pairwise compatibility rules, checked against the *names* of all active levers
@@ -220,6 +221,44 @@ _COMPAT_RULES: List[tuple] = (
             "run at half speed.",
         )
         for cacher in ("fora", "step_cache", "controlnet_cache", "mod_cache")
+    ]
+    + [
+        (
+            "zeus",
+            other,
+            "error",
+            f"Levers 'zeus' and {other!r} both skip/reuse whole transformer steps "
+            "along the trajectory; stacking them double-skips and corrupts ZEUS's "
+            "observed information set. Enable exactly one trajectory cacher.",
+        )
+        for other in ("fora", "step_cache")
+    ]
+    + [
+        (
+            "zeus",
+            "cfg_cache",
+            "warn",
+            "'zeus' routes its full-step compute through _lvmo_compute_forward, "
+            "bypassing 'cfg_cache''s forward wrapper (it becomes inert), and zeus "
+            "already skips both CFG forwards on reduced steps. Pick one.",
+        ),
+        (
+            "zeus",
+            "batched_cfg",
+            "warn",
+            "'zeus' works under 'batched_cfg' (step indexing is driven by "
+            "scheduler.step, not forward counting), but the combination is "
+            "unvalidated on the target hardware — verify parity first.",
+        ),
+        (
+            "zeus",
+            "sdtm",
+            "warn",
+            "'sdtm' detects steps from timestep changes inside transformer "
+            "forwards; under 'zeus' it only sees the non-skipped steps, so its "
+            "structure/detail stage schedule mis-aligns with the real trajectory. "
+            "Set sdtm's switch_step manually and validate, or use one of the two.",
+        ),
     ]
     + [
         (
