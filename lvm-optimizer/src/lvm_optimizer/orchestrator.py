@@ -221,6 +221,61 @@ _COMPAT_RULES: List[tuple] = (
         )
         for cacher in ("fora", "step_cache", "controlnet_cache", "mod_cache")
     ]
+    + [
+        (
+            "sdtm",
+            "aoti",
+            "error",
+            "Levers 'sdtm' (merging) and 'aoti' (compiler) are incompatible: "
+            "SDTM changes the token count per step and per layer with "
+            "data-dependent index selection, which torch.export rejects. Drop "
+            "one of the two.",
+        ),
+        (
+            "sdtm",
+            "cudagraph",
+            "error",
+            "Levers 'sdtm' (merging) and 'cudagraph' (compiler) are incompatible: "
+            "CUDA-graph capture bakes in one sequence length, but SDTM's merged "
+            "token count changes every step (CRA cosine schedule). Drop one of "
+            "the two.",
+        ),
+        (
+            "sdtm",
+            "compile",
+            "warn",
+            "Combining 'sdtm' with 'compile' works but the merged sequence length "
+            "changes across steps, causing recompiles/dynamic-shape graphs; "
+            "expect long warmup and measure before trusting the win.",
+        ),
+        (
+            "sdtm",
+            "step_cache",
+            "warn",
+            "'step_cache' computes via a duplicated forward body that bypasses the "
+            "SDTM-wrapped transformer.forward, so SDTM's per-step state never "
+            "advances and merging stays inert. Use 'fora' (block-level cache) "
+            "with 'sdtm' instead.",
+        ),
+        (
+            "sdtm",
+            "batched_cfg",
+            "warn",
+            "With 'batched_cfg' each forward carries cond+uncond in one batch; "
+            "SDTM merge plans are batch-shared (computed on the batch mean), so "
+            "cond and uncond share one plan — quality impact unvalidated.",
+        ),
+        (
+            "sdtm",
+            "fp8",
+            "warn",
+            "'fp8' quantizes the fused single-block projections that SDTM's "
+            "stage-II 'split' mode decomposes; SDTM auto-falls back to unmerged "
+            "single blocks in that stage (reduced speedup). Exclude "
+            "'to_qkv_mlp_proj'/'to_out' from fp8 or set "
+            "single_stage2_mode='full'/'skip' to avoid the fallback.",
+        ),
+    ]
 )
 
 

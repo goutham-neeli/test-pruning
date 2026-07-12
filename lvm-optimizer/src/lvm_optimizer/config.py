@@ -29,16 +29,19 @@ SCHEMA_VERSION = 1
 # Canonical category order (plan §5.1, extended by sub1s_spec.md §2). compiler is
 # always terminal because torch.compile / torch.export trace the *final* module
 # graph; fusion folds weights (LoRA) so it must precede quantizer, which must
-# precede the compiler so autotuning sees the quantized GEMMs.
+# precede the compiler so autotuning sees the quantized GEMMs. merging swaps block
+# classes, so it must precede cachers (they capture block/transformer forwards at
+# apply time and would otherwise cache the un-merged path).
 _CATEGORY_ORDER: Dict[str, int] = {
     "runtime": 0,     # process/backend flags — first, they affect everything after
     "pipeline": 1,    # pipeline-structure rewrites (e.g. batched CFG)
     "sampler": 2,
-    "cacher": 3,
-    "attention": 4,
-    "fusion": 5,      # weight-level fusion (LoRA fold-in) — before quantizer
-    "quantizer": 6,
-    "compiler": 7,
+    "merging": 3,     # token-merging block rewrites (e.g. SDTM) — before cachers
+    "cacher": 4,
+    "attention": 5,
+    "fusion": 6,      # weight-level fusion (LoRA fold-in) — before quantizer
+    "quantizer": 7,
+    "compiler": 8,
 }
 
 # (category, lever_name) -> LeverConfig subclass. Populated by __init_subclass__ so
@@ -160,6 +163,16 @@ class FusionConfig(LeverConfig):
     folding LoRA adapters into their base linears)."""
 
     category: ClassVar[str] = "fusion"
+
+
+@dataclass
+class MergingConfig(LeverConfig):
+    """Common config for token-merging levers (dynamic token-count reducers that
+    merge redundant tokens inside the backbone and unmerge them after each
+    sub-block, e.g. SDTM/ToMe-style methods)."""
+
+    category: ClassVar[str] = "merging"
+    ratio: float = 0.5                  # basic fraction of image tokens to merge
 
 
 @dataclass
@@ -395,6 +408,7 @@ __all__ = [
     "CompilerConfig",
     "QuantizerConfig",
     "FusionConfig",
+    "MergingConfig",
     "RuntimeConfig",
     "PipelineConfig",
     # other public config types

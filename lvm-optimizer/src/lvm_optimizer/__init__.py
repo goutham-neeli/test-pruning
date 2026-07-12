@@ -35,8 +35,9 @@ from .profiles import available_profiles
 # --- levers: register them (import side effect) and re-export their co-located
 #     configs into the package namespace. Each subpackage star-export is its config
 #     surface (subpackage.__all__); the module refs are kept for the __all__ math.
-from . import attention, caching, compiler, fusion, pipeline, quantizer, runtime, sampler  # noqa: F401,E402
+from . import attention, caching, compiler, fusion, merging, pipeline, quantizer, runtime, sampler  # noqa: F401,E402
 from .sampler import *  # noqa: F401,F403,E402
+from .merging import *  # noqa: F401,F403,E402
 from .caching import *  # noqa: F401,F403,E402
 from .attention import *  # noqa: F401,F403,E402
 from .quantizer import *  # noqa: F401,F403,E402
@@ -81,3 +82,4 @@ __all__ = [
 __all__ += config.__all__
 __all__ += sampler.__all__ + caching.__all__ + attention.__all__ + compiler.__all__
 __all__ += quantizer.__all__ + fusion.__all__ + runtime.__all__ + pipeline.__all__
+__all__ += merging.__all__
