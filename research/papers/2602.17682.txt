@@ -1,0 +1,1808 @@
+Duality Models: An Embarrassingly Simple One-step Generation Paradigm
+
+Peng Sun 1 2 Xinyi Shang 3 4 Tao Lin 1 Zhiqiang Shen 4
+Previous single-branch paradigm:
+
+Abstract
+
+Noisy Data
+& Time (�� ,
+�, � = �)
+
+arXiv:2602.17682v1 [cs.LG] 4 Feb 2026
+
+Consistency-based generative models like Shortcut and MeanFlow achieve impressive results via
+a target-aware design for solving the Probability
+Flow ODE (PF-ODE). Typically, such methods introduce a target time r alongside the current time
+t to modulate outputs between a local multi-step
+derivative (r = t) and a global few-step integral
+(r = 0). However, the conventional “one input,
+one output” paradigm enforces a partition of the
+training budget, often allocating a significant portion (e.g., 75% in MeanFlow) solely to the multistep objective for stability. This separation forces
+a trade-off: allocating sufficient samples to the
+multi-step objective leaves the few-step generation undertrained, which harms convergence and
+limits scalability.
+To this end, we propose Duality Models (D U M O)
+via a “one input, dual output” paradigm. Using a shared backbone with dual heads, D U M O
+simultaneously predicts velocity vt and flowmap ut from a single input xt . This applies
+geometric constraints from the multi-step objective to every sample, bounding the few-step estimation without separating training objectives,
+thereby significantly improving stability and efficiency. On ImageNet 256 × 256, a 679M Diffusion Transformer with SD-VAE achieves a stateof-the-art (SOTA) FID of 1.79 in just 2 steps.
+Code is available at: https://github.com/
+LINs-lab/DuMo.
+
+or
+
+Noisy Data
+& Time (�� ,
+�, � = 0)
+
+Network (�� , e.g., DiT)
+Backbone
+
+Head
+
+Proposed dual-branch paradigm:
+
+Noisy Data
+& Time
+(�� , �)
+
+Network (�� , dual-head)
+Backbone
+
+�-Head
+
+�-Head
+
+Velocity
+(�-loss for
+multi-step)
+or
+
+Flow-map
+(�-loss for
+few-step)
+
+Velocity
+(�-loss for
+multi-step)
+and (&)
+
+Flow-map
+(�-loss for
+few-step)
+
+Figure 1. Schematic comparison. (Top) Existing one-step models (Geng et al., 2025; Cheng et al., 2025) adopt a “one input,
+one output” scheme, predicting either velocity vt or flow-map ut
+conditioned on r. (Bottom) D U M O employs a “one input, dual
+output” design to simultaneously predict vt and ut from xt . This
+incurs negligible overhead (< 0.5%, e.g., +3M on a 675M DiT)
+by adding only an output head while preserving the backbone.
+
+Song et al., 2020). Despite their success, the standard formulation requires solving the PF-ODE through dozens or hundreds of iterative steps, creating a significant computational
+bottleneck during inference. To mitigate this latency, the
+community has actively explored acceleration techniques,
+with consistency-based methods (Song et al., 2023) emerging as a premier paradigm for mapping noise to data in as
+few as one or two steps.
+However, scaling consistency-based methods to large-scale,
+high-resolution models remains a formidable challenge due
+to their notorious training instability (Sun & Lin, 2026;
+Cheng et al., 2025). Without sufficient local constraints, the
+recursive enforcement of self-consistency often leads to optimization divergence or mode collapse. To counteract this
+volatility, recent SOTA approaches, such as Shortcut (Frans
+et al., 2024), MeanFlow (Geng et al., 2025) and RCGM (Sun
+& Lin, 2026), have adopted a target-aware design. These
+methods introduce a target time r to modulate the learning
+objective: the model minimizes a stable multi-step regression loss (velocity field) when r ≈ t, and switches to the
+volatile few-step consistency loss (flow-map) only when
+
+1. Introduction
+Diffusion probabilistic models have fundamentally transformed the landscape of generative Artificial Intelligence,
+demonstrating unprecedented capability in high-fidelity image synthesis and distribution modeling (Ho et al., 2020;
+1
+
+Westlake University, Hangzhou, China 2 Zhejiang University, Hangzhou, China 3 University College London, London, UK 4 Mohamed bin Zayed University of Artificial Intelligence, Abu Dhabi, UAE. Correspondence to: Tao Lin <lintao@westlake.edu.cn>.
+Preprint. February 23, 2026.
+
+1
+
+Duality Models
+
+r = 0. By anchoring the training process in the stable
+velocity field, these methods prevent divergence, enabling
+consistency training to scale to complex datasets.
+
+parameter design, specialized loss functions, or learning
+curricula to stabilize training and scaling, as justified by our
+comprehensive empirical validation in Sec. 4.
+
+While effective for stability, we contend that this “one input,
+one output” paradigm imposes a structural bottleneck on
+the generation quality. Since the network is constrained
+to predict either the velocity or the flow-map for any given
+input, the training process necessitates a trade-off in data
+partitioning. To prevent divergence, existing methods are
+compelled to route the vast majority of training samples
+(e.g., up to 75% in MeanFlow (Geng et al., 2025)) exclusively to the auxiliary velocity task. Crucially, this leaves
+the flow-map head—which is solely responsible for inference—effectively “starved” of supervision. This severe
+data scarcity does not merely slow down convergence: it
+fundamentally caps the performance ceiling, trapping
+the one-step generator in a suboptimal regime despite the
+large-scale pre-training (Geng et al., 2025; Frans et al., 2024;
+Lu & Song, 2024). Moreover, this issue becomes particularly acute when training large-scale models on massive
+datasets (Sun & Lin, 2026; Cheng et al., 2025).
+
+2. Background and Preliminaries
+Generative modeling via diffusion aims to learn a mapping
+from a simple prior distribution p1 (z) = N (0, I) to a complex data distribution p0 (x). Modern continuous-time generative models, including Diffusion Models (Ho et al., 2020;
+Song et al., 2020) and Flow Matching (FM) (Lipman et al.,
+2022), unify this process through the lens of the PF-ODE.
+Consider a probability path pt (x) interpolating between
+data at t = 0 and noise at t = 1. A sample xt along this
+path is typically constructed via an affine transformation of
+data x ∼ p0 and noise z ∼ p1 :
+xt = α(t)z + γ(t)x ,
+
+(1)
+
+1
+
+where α(t), γ(t) ∈ C [0, 1] are schedule functions satisfying boundary conditions α(0) = 0, γ(0) = 1 (pure data)
+and α(1) = 1, γ(1) = 0 (pure noise). The trajectory of
+samples over time defines a vector field vt (xt ), which characterizes the instantaneous velocity of the probability mass
+transport. The corresponding PF-ODE is given by:
+
+In this paper, we propose to resolve this trade-off via a
+novel Duality Models (D U M O) framework. Breaking away
+from the conditional switching paradigm, D U M O employs
+a simple yet effective “one input, dual output” architecture
+that simultaneously predicts both the local velocity vt and
+the global flow-map ut from a single noisy input xt . This
+design is mathematically elegant: it allows the geometric
+constraints of the PF-ODE (provided by the velocity head)
+to act as a regularizer for the flow-map prediction on every
+single training sample, without the need to partition the
+training data budget. By jointly optimizing these objectives
+in a single model with dual heads, D U M O inherently bridges
+the gap between stability and data efficiency.
+
+dxt
+= vt (xt ) , where vt (xt ) is the velocity field. (2)
+dt
+Generative sampling is performed by numerically integrating (2) from t = 1 to t = 0. Depending on the learning
+target relative to this ODE, existing methods can be broadly
+categorized into two paradigms: learning the local derivative
+(Multi-step) or learning the global integral (Few-step).
+2.1. Multi-step Models: Learning the Local Derivative
+Diffusion and Flow-matching models focus on learning the
+local geometry of the PF-ODE. Specifically, they aim to
+approximate the velocity field vt defined in (2). As unified
+in previous studies (Sun et al., 2025; Lipman et al., 2022),
+despite differences in transport paths, the core objective is
+to regress a neural network vθ (xt , t) to the ground-truth
+conditional velocity field. The general loss function is:
+h
+i
+2
+Lv (θ) = Et,x,z ∥vθ (xt , t) − ẋt ∥2 ,
+(3)
+
+Our contributions are summarized as follows:
+(a) We identify a critical bottleneck in existing target-aware
+models: the requisite partition of the training budget creates a data scarcity for the generative objective, limiting
+the performance ceiling of one-step sampling.
+(b) We propose D U M O, a “one input, dual output” framework that unifies the learning of velocity and flow-maps.
+This design leverages multi-step physics to bound and
+regularize few-step estimation on every sample, ensuring both stability and efficiency.
+(c) We achieve SOTA performance on ImageNet 256 × 256.
+D U M O enables a 679M-parameter Diffusion Transformer with SD-VAE to reach an FID of 1.79 in just 2
+sampling steps, surpassing previous teacher-free methods in both convergence speed and generation quality.
+
+d
+where ẋt = dt
+(α(t)z+γ(t)x) represents the target velocity
+derived from the forward process. A conceptual illustration
+of this learning paradigm is provided in Fig. 2(a).
+
+Remarks. This paradigm relies on a simple regression objective (ℓ2 loss) to a stable target. Consequently, training is
+notoriously stable and scalable. However, sampling requires
+solving the ODE with small step sizes to faithfully follow the
+local curvature, necessitating dozens or hundreds of function
+evaluations (NFE), which hinders real-time applications.
+
+We detail our remarkably simple and effective framework
+D U M O in Alg. 1. Notably, D U M O does not require complex
+
+2
+
+Duality Models
+(a):
+
+(b):
+
+(c):
+
+Figure 2. Conceptual illustration of learning paradigms. Trajectories illustrate the mapping from a current prediction state to a target
+learning state. (a) Multi-step methods, such as standard diffusion (Ho et al., 2020) and flow-matching (Lipman et al., 2022), learn the
+local derivative (velocity). (b) Prominent one-step approaches, including consistency models (Song et al., 2023), MeanFlow (Geng et al.,
+2025), and Shortcut models (Frans et al., 2024), learn the global integral (flow-map). (c) D U M O unifies these paradigms via a dual-output
+architecture, establishing a natural combination of the geometric constraints from (a) and the generative efficiency of (b).
+
+2.2. Consistency-based Few-step Models
+
+(Sec. 3.2). Finally, we detail the practical implementation
+of our framework, including the architectural modifications
+and the training algorithm (Sec. 3.3 and Alg. 1).
+
+To accelerate sampling, Consistency Models (Song et al.,
+2023) and Flow-map models (Geng et al., 2025; Frans et al.,
+2024) learn the PF-ODE integral directly. Unlike local
+derivative methods (vt ), these approaches parameterize a
+global flow-map uθ (xt , t). Here, t · uθ (xt , t) represents a
+straight-line vector from xt to the data x0 .
+
+3.1. Revisiting the Dilemma in Single-Branch Paradigm
+Modern SOTA one-step generative models, such as MeanFlow (Geng et al., 2025) and Shortcut models (Frans et al.,
+2024), predominantly adopt a single-branch paradigm coupled with a mixture optimization strategy. Formally, these
+methods can be viewed as optimizing a composite objective
+governed by a hyperparameter ρ (the Velocity Ratio):
+
+The self-consistency principle behind consistency models
+states that points on the same ODE trajectory must map
+to the same origin. Consistency models enforce this by
+ensuring predictions at t and t − ∆t remain consistent:
+dxt
+t · uθ (xt , t) ≡
+· ∆t + (t − ∆t)uθ (xt−∆t , t) .
+dt
+
+L(θ) = Ex,z,t,p [Ip<ρ · Lv (θ) +Ip≥ρ · Lu (θ)] ,
+| {z }
+| {z }
+
+(4)
+
+Stability
+
+(5)
+
+Efficacy
+
+where p ∼ Uniform(0, 1) is a random variable determining
+the task for the current step, and Lv , Lu denote the multistep (velocity) and few-step (flow-map) losses, respectively,
+as defined in Sec. 2. This formulation creates a zero-sum
+trade-off between two critical requirements:
+
+Training uses a recursive objective where the model learns
+from its own predictions (bootstrapping) rather than fixed
+ground truth. Recent methods (Frans et al., 2024; Geng et al.,
+2025; Sun & Lin, 2026) introduce a target time r to modulate
+between local and global predictions; see Fig. 2(b).
+
+(a) Training stability: The velocity loss Lv is indispensable for grounding the generation process in the physical
+constraints of the PF-ODE. As evidenced in prior studies (Sun et al., 2025; Geng et al., 2025; Sun & Lin,
+2026; Cheng et al., 2025), this term provides stable,
+low-variance supervision. We illustrate this empirically
+in Fig. 3: removing this supervision (ρ = 0.0) leads to
+training divergence (high MMD). Consequently, existing methods are forced to allocate a dominant portion
+of the training budget (e.g., ρ ∈ [0.75, 0.9]) solely to
+stabilize the optimization (Geng et al., 2025).
+(b) Few-step generation efficacy: Conversely, the capability for one-step generation stems directly from Lu .
+However, the high ρ required for stability inevitably
+limits the effective training data for this objective. As
+shown in Fig. 3, while a balanced ratio improves results, an excessive focus on stability (ρ = 1.0) fails
+to optimize the flow-map effectively, thus significantly
+degrading generation quality.
+
+Remarks. By approximating the integral mapping, these
+models facilitate 1-step or few-step generation. However,
+training stability is often compromised by the recursive nature of the objective (i.e., the “moving target” problem) and
+the difficulty of learning the global flow without local constraints. Consequently, these methods often require complex
+training schedules or large batch sizes, presenting a trade-off
+between training stability and sampling efficiency.
+
+3. Methodology
+In this section, we present D U M O, a framework designed to
+overcome the structural limitations of existing target-aware
+generative models. We begin by analyzing the dilemma
+inherent in the single-branch paradigm, identifying a critical trade-off between training stability and sample efficiency (Sec. 3.1). Building on this analysis, we introduce
+our Dual-Branch design, which unifies the learning of local velocity and global flow-maps to resolve this conflict
+
+In practice, this dilemma forces a compromise: models
+3
+
+Duality Models
+
+Vel Ratio: 0.0
+MMD: 0.0185
+
+Vel Ratio: 0.4
+MMD: 0.0159
+
+Vel Ratio: 0.8
+MMD: 0.0136
+
+Vel Ratio: 1.0
+MMD: 0.0826
+
+Figure 3. Impact of Velocity Ratio (ρ) on one-step generation using MeanFlow (Geng et al., 2025). We visualize samples generated
+on the Moons dataset to analyze the behavior of this representative single-branch model. Gray areas: Ground truth distribution; Red dots:
+Samples generated via one-step inference. We report Maximum Mean Discrepancy (MMD) to quantify quality (lower is better). The
+results highlight a rigid trade-off: low velocity supervision (ρ = 0) leads to instability/divergence, while excessive supervision (ρ = 1.0)
+hampers the learning of the few-step mapping. Optimal performance is achieved at ρ = 0.8, confirming that MeanFlow requires a specific
+partition of the training budget to balance stability and efficacy.
+
+must sacrifice data efficiency to prevent divergence. The
+root cause lies in the single-branch constraint: the network
+is structurally incapable of leveraging the geometric stability
+of the ODE derivative to regularize the flow-map prediction
+within a single forward pass. This observation motivates
+our proposed Dual-Branch design, which aims to dissolve
+this trade-off by simultaneously satisfying both objectives.
+
+consistency training objective (Song et al., 2023; Lu & Song,
+2024; Geng et al., 2025; Sun & Lin, 2026):
+"
+#
+duθ− ,t 2
+, (8)
+Lu (θ) = Ex0 ,z,t uθ,t − vt + t ·
+dt
+2
+where θ − denotes a copy of the parameters with stopped
+gradients (or a target network). The total training objective
+is a weighted combination of these two terms:
+
+3.2. Key Design of Dual-Branch Paradigm
+In this section, we elaborate on the architectural design of
+D U M O and justify its efficacy. Without loss of generality,
+we anchor our exposition in the “Linear” transport path (i.e.,
+α(t) = t, γ(t) = 1 − t), a setting widely adopted in recent
+one-step generative models (Frans et al., 2024; Geng et al.,
+2025; Sun & Lin, 2026; Sun et al., 2025; Cheng et al., 2025).
+
+L(θ) = β · Lv (θ) + (1 − β) · Lu (θ) .
+
+A conceptual illustration of this learning paradigm is provided in Fig. 2(c). Intuitively, the hyperparameter β governs
+the trade-off between training stability—inherent to the
+velocity regression Lv —and generation efficiency, which
+is driven by the consistency objective Lu . We provide a
+detailed analysis of β and its empirical settings in Sec. 4.
+
+Dual-branch diffusion and flow models. Conventional
+single-branch diffusion and flow-matching models typically
+parameterize a network F θ (xt , t) to approximate the velocity field alone (Sun et al., 2025; Ho et al., 2020). In contrast,
+we propose a dual-branch formulation where the model
+simultaneously predicts two distinct geometric quantities:
+F θ (xt , t) = (vθ,t , uθ,t ) ,
+
+(9)
+
+Justification on compatibility. For (9), one might question whether combining velocity and flow-map losses creates conflicting gradients, as these tasks are conventionally
+treated separately. In App. D, we analyze and justify the
+compatibility of these objectives, demonstrating that they
+are theoretically consistent within our framework.
+
+(6)
+
+t
+which aim to learn the instantaneous velocity vt := dx
+dt and
+xt −x0
+the flow-map ut := t targeting the data endpoint x0
+along the PF-ODE trajectory passing through xt .
+
+3.3. Practical Design Implementation
+This section details implementation strategies ensuring the
+stability and efficiency of D U M O. We cover time sampling,
+guidance integration, loss function selection, and architectural modifications for the dual-head paradigm.
+
+Dual loss design in D U M O. Leveraging this simultaneous
+prediction capability, we construct a composite objective
+that unifies local geometric constraints with global consistency enforcement. For the velocity head, we adopt the
+standard flow-matching regression loss:
+h
+i
+2
+Lv (θ) = Ex0 ,z,t ∥vθ,t − vt ∥2 ,
+(7)
+
+Time distribution sampling. To align the training process with the signal-to-noise ratio of the data, we adopt a
+flexible time sampling strategy, following established practices (Frans et al., 2024; Sun et al., 2025; Sun & Lin, 2026;
+Song et al., 2023). Specifically, time steps are sampled as
+t ∼ Beta(θ1 , θ2 ). The hyperparameters θ1 and θ2 allow
+us to bias the training focus towards specific noise levels
+
+where the target velocity is given by vt = z − x0 under
+the linear path. For the flow-map head, we employ the
+4
+
+Duality Models
+
+Algorithm 1. D U M O Training Step
+
+(e.g., concentrating on mid-trajectory regions where consistency learning is most critical). We provide detailed ablation
+studies on the choice of θ1 and θ2 in Sec. 4.4.
+
+Require: Data distribution p(x), model parameters θ, stop
+gradient operator sg, enhancement ratio ζ, Beta distribution parameters (θ1 , θ2 ), loss weighting factor β.
+1: Preparation Phase:
+2: Sample data x ∼ p(x) and noise z ∼ N (0, I).
+3: Sample time step t ∼ Beta(θ1 , θ2 ).
+4: Construct perturbed state xt = t · z + (1 − t) · x.
+5: Compute ground truth velocity vt = z − x.
+6: Learning Target Estimation:
+7: Compute model outputs (vθ,t , uθ,t ) = F θ (xt , t).
+8: Compute unconditional prediction vθ− ,t,∅ .
+9: Enhance velocity: vt ← vt + ζ · (sg(vθ,t ) − vθ− ,t,∅ ).
+
+Enhanced target velocity via guidance. It is wellestablished that incorporating guidance during training or
+sampling significantly improves perceptual quality (Ho &
+Salimans, 2022; Dhariwal & Nichol, 2021; Karras et al.,
+2022). Theoretically, this corresponds to modifying the conditional target score function
+from ∇xt log pt (xt )to an en
+
+ζ
+pt,θ (xt |c)
+hanced version ∇xt log pt (xt |c) · pt,θ
+, where
+(xt |∅)
+ζ ∈ (0, 1) denotes the enhancement ratio (guidance scale).
+In practice, we implement this via Training-time ClassifierFree Guidance (CFG). We update the ground-truth velocity
+target vt used in (7) and (8) using the model’s own predictions: vt ← vt + ζ · (vθ−,t − vθ− ,t,∅ ), where vθ− ,t,∅
+represents the unconditional prediction from the EMA (or
+stop-gradient) model. This aligns our implementation with
+recent SOTA frameworks (Frans et al., 2024; Geng et al.,
+2025; Sun et al., 2025; Sun & Lin, 2026).
+
+10: Compute flow-map target: ut = vt − t ·
+
+duθ− ,t
+dt .
+
+11: Loss Calculation & Model Update:
+12: Update parameters θ by minimizing the objective:
+2
+
+2
+
+L(θ) = β · ∥vθ,t − vt ∥2 + (1 − β) · ∥uθ,t − ut ∥2
+
+creases the model size by only ∼ 3M parameters (< 0.5%).
+
+Simplicity in loss design. While the standard ℓ2 -norm is
+ubiquitous in multi-step diffusion training (Ho et al., 2020),
+few-step distillation methods often require complex, taskspecific loss functions (e.g., LPIPS or heavily weighted ℓ2
+variants) to prevent signal decay (Song & Dhariwal, 2023;
+Geng et al., 2025). These specialized losses introduce additional hyperparameters (e.g., norm orders p) that necessitate
+extensive tuning for different resolutions or architectures.
+In contrast, we demonstrate the robustness and simplicity
+of D U M O by utilizing the standard, unweighted ℓ2 -norm for
+all experiments. Our method achieves SOTA results without
+relying on complex metric engineering.
+
+Computational efficiency. Alg. 1 summarizes the complete training procedure of D U M O. A key advantage is that
+simultaneous prediction of vθ,t and uθ,t eliminates redundant forward passes during target enhancement. Specifically, when computing the enhanced target velocity vt ←
+vt + ζ · (vθ− ,t − vθ− ,t,∅ ), standard methods require a separate forward pass to obtain vθ,t . In our framework, this term
+is already available from the main forward pass (detached
+via stopgrad), eliminating redundant computation.
+D U M O achieves superior computational efficiency. Each
+training step requires only 1 gradient-tracking and 3
+gradient-free forward passes. In comparison, SOTA singlebranch methods like MeanFlow (Geng et al., 2025) (using
+JVP-free implementations) require 1 gradient-tracking and
+4 gradient-free passes, making D U M O approximately 12%
+more efficient per iteration (cf., Sec. 4.4 for more details).
+
+Efficient u-loss calculation. The consistency loss term
+duθ− ,t
+in (8) involves a time derivative dt
+, which technically
+requires a Jacobian-vector product (JVP) computation (Lu &
+Song, 2024). To mitigate the computational overhead of JVP,
+we adopt the efficient JVP-free approximation proposed
+in Sun et al. (2025). This method utilizes a central finitedifference approximation to estimate the tangent vector,
+reducing the cost to simple forward passes without autodifferentiation through the graph.
+
+4. Experiments
+We empirically validate the D U M O framework. We first
+detail the experimental setup, covering datasets, architectures, and training protocols, followed by an evaluation of
+generation quality and efficiency against SOTA baselines.
+
+Architectural adaptation for dual heads. We adapt standard single-head architectures (e.g., Diffusion Transformers (Peebles & Xie, 2023)) to the D U M O paradigm with minimal structural changes. We retain the entire backbone encoder and simply introduce a parallel output projection layer
+(head) for the flow-map ut , while the original head continues to predict vt . The parameter overhead is negligible; for
+instance, adding a second head to a 675M parameter DiT in-
+
+4.1. Experimental Setup
+Datasets and latent space operations. We conduct our
+primary evaluation on the ImageNet-1K dataset (Deng et al.,
+2009) at resolutions of 256 × 256 and 512 × 512, adhering
+to established benchmarks in high-fidelity generative mod5
+
+Duality Models
+
+eling (Karras et al., 2024; Song et al., 2023). We follow
+the standard preprocessing pipeline from ADM (Dhariwal
+& Nichol, 2021). To ensure computational efficiency, all
+experiments are performed in the latent space:
+
+based model—demonstrating that our teacher-free approach
+can rival the quality of distilled models without their associated pipeline complexity.
+
+(a) 256 × 256: We utilize the widely adopted SDVAE (Rombach et al., 2022) as the default autoencoder.
+(b) 512 × 512: In addition to SD-VAE, we employ DCAE (Chen et al., 2024a), which offers a higher compression ratio (f32c32), to mitigate the computational
+demands of high-resolution training.
+
+Comparison on 256 × 256 resolution. The superiority
+of our dual-branch paradigm is further pronounced in the
+long-training regime. D U M O achieves FID 1.79 with 2
+NFEs, establishing a new SOTA for teacher-free models.
+We substantially outperform single-branch baselines such
+as MeanFlow-XL/2 (2.20 FID) and the computationally
+demanding IMM-XL/2 (3.99 FID, 3840 epochs). This indicates that the bottleneck in direct consistency training lies
+not in the training duration, but in the paradigm itself, which
+our dual-branch formulation effectively resolves.
+
+Network architectures. We adopt the Diffusion Transformer (DiT) (Peebles & Xie, 2023) as our backbone, consistent with recent SOTA few-step generation methods (Frans
+et al., 2024; Geng et al., 2025; Sun et al., 2025). Specifically,
+we use the DiT-XL/2 variant (675M parameters). To adapt
+this single-branch architecture for our D U M O paradigm, we
+introduce a parallel output head for flow-map prediction
+(ut ) alongside the original velocity head (vt ). Crucially,
+this modification incurs a negligible parameter overhead
+of approximately 3M (< 0.5% increase), preserving the
+model’s computational efficiency.
+
+Summary. D U M O sets a new benchmark among Teacherfree One-step Models. By addressing the limitations of
+single-branch paradigm, it consistently outperforms strong
+baselines like MeanFlow and sCT, offering the best trade-off
+between generation quality and training simplicity.
+4.3. Exploration of Higher-Order Multiplicity
+A natural question arises: given the efficacy of dual-branch
+learning, does extending the framework to predict additional geometric quantities (i.e., scaling beyond two output
+heads) yield further gains? We investigate this “Multiplicity
+Model” hypothesis on ImageNet-1K 256 × 256 by equipping the backbone with three output heads. We evaluate
+two representative configurations trained for 424 epochs:
+
+Implementation details. Models are implemented in PyTorch (Paszke, 2019) and trained using the AdamW optimizer (Loshchilov & Hutter, 2017) with β1 = 0.9, β2 =
+0.95, and no weight decay. We use a constant learning rate
+of 1 × 10−4 and a global batch size of 512. Further hyperparameter configurations are analyzed and detailed in
+Sec. 4.4 and App. C.1. Evaluation is performed using the
+standard Fréchet Inception Distance (FID) (Heusel et al.,
+2017), computed on 50, 000 generated samples against the
+full training set, following the protocol of Ho et al. (2020).
+
+(a) Tri-head (FM + MeanFlow + Consistency): Simultaneously predicts velocity, the MeanFlow target (Geng
+et al., 2025), and the consistency mapping. The 1-NFE
+FID degrades to 2.84 (vs. 2.60 FID for our dual-branch
+baseline).
+(b) Tri-head (FM + Shortcut + Consistency): Predicts
+velocity, the Shortcut target (Frans et al., 2024), and
+consistency. Performance drops to an FID of 4.73.
+
+4.2. Comparison with SOTA Few-step Methods
+As presented in Tab. 1, we primarily compare our
+D U M O with teacher-free single-branch models. Unlike
+distillation-based approaches that rely on pre-trained teacher
+networks, these methods (including ours) learn the generation trajectory directly. We demonstrate that our dual-branch
+design significantly enhances the efficiency and quality of
+this direct training paradigm.
+
+We attribute these negative results to two primary factors:
+(a) Homologous redundancy: Theoretically, Flow Matching, MeanFlow, and Shortcut are all derived from the
+same underlying PF-ODE mechanics(Sun et al., 2025;
+Sun & Lin, 2026). Consequently, they provide highly
+correlated supervision signals. Adding a third branch offers marginal information gain while merely increasing
+the optimization complexity.
+(b) Quality of supervision: As observed in Tab. 1, baselines like Shortcut exhibit relatively poor intrinsic performance (FID > 10.0). Including such objectives acts
+as a “noisy teacher”, introducing suboptimal gradients
+that effectively drag down the overall training trajectory.
+
+Comparison on 512×512 resolution. Under the standard
+training schedule (360 epochs), our dual-branch paradigm
+proves more effective than the conventional single-branch
+design. We achieve an FID of 2.76, surpassing MeanFlowXL/4 (3.41 FID) by a clear margin. Notably, even when
+compared to the parameter-heavy sCT-XXL (1.5B params),
+our method yields superior results while being significantly
+more compact. When equipped with the DC-AE, our performance improves to 2.23 FID. This result is particularly impressive as it outperforms sCD-M (2.26 FID)—a distillation-
+
+Conclusion: The dual-branch design appears to be the
+optimal “sweet spot” within the PF-ODE paradigm. To
+6
+
+Duality Models
+Table 1. System-level quality comparison for few-step generation task on class-conditional ImageNet-1K. The best results of each
+resolution are highlighted. Notation A⊕B denotes the result obtained by combining methods A and B.
+512 × 512
+Method
+
+NFE ↓
+
+256 × 256
+FID ↓
+
+#Params
+
+#Epochs
+
+Method
+
+NFE ↓
+
+FID ↓
+
+#Params
+
+#Epochs
+
+250×2
+50×2
+250×2
+250×2
+250×2
+250×2
+250×2
+250×2
+250×2
+
+4.59
+2.29
+2.27
+2.06
+1.26
+1.96
+1.42
+2.11
+1.35
+
+559M
+501M
+675M
+675M
+675M
+675M
+675M
+675M
+675M
+
+396
+400
+1400
+1400
+400
+200
+800
+64
+800
+
+1
+1
+
+6.95
+3.45
+
+112M
+569M
+
+-
+
+8
+10×2
+
+6.18
+1.73
+
+227M
+2.0B
+
+300
+350
+
+1
+2
+2
+2
+2
+1
+1
+
+2.10
+1.94
+1.95
+2.06
+1.90
+3.34
+2.85
+
+675M
+675M
+675M
+675M
+675M
+675M
+675M
+
+424
+424
+801
+801
+401
+448
+448
+
+1
+4
+1×2
+2×2
+1×2
+2×2
+1
+2
+2
+
+10.6
+7.80
+7.77
+5.33
+8.05
+3.99
+3.43
+2.93
+2.20
+
+676M
+676M
+675M
+675M
+675M
+675M
+676M
+676M
+676M
+
+250
+250
+3840
+3840
+3840
+3840
+240
+240
+1000
+
+1
+2
+1
+2
+
+3.07
+2.82
+2.60
+1.79
+
+679M
+679M
+679M
+679M
+
+240
+240
+432
+432
+
+Diffusion & flow-matching models
+ADM-G (Dhariwal & Nichol, 2021)
+U-ViT-H/4 (Bao et al., 2023)
+DiT-XL/2 (Peebles & Xie, 2023)
+SiT-XL/2 (Ma et al., 2024)
+MaskDiT (Zheng et al., 2023)
+EDM2-S (Karras et al., 2024)
+EDM2-L (Karras et al., 2024)
+EDM2-XXL (Karras et al., 2024)
+DiT-XL⊕DC-AE
+
+250×2
+50×2
+250×2
+250×2
+79×2
+63
+63
+63
+250×2
+
+7.72
+4.05
+3.04
+2.62
+2.50
+2.56
+2.06
+1.91
+2.41
+
+559M
+501M
+675M
+675M
+736M
+280M
+778M
+1.5B
+675M
+
+388
+400
+600
+600
+1678
+1476
+734
+400
+
+BigGAN (Brock et al., 2018)
+StyleGAN (Sauer et al., 2022)
+
+1
+1×2
+
+8.43
+2.41
+
+160M
+168M
+
+-
+
+ADM-G (Dhariwal & Nichol, 2021)
+U-ViT-H/2 (Bao et al., 2023)
+DiT-XL/2 (Peebles & Xie, 2023)
+SiT-XL/2 (Ma et al., 2024)
+DDT-XL/2 (Wang et al., 2025)
+REPA-XL/2 (Yu et al., 2024)
+REPA-XL/2 (Yu et al., 2024)
+Light.DiT (Yao et al., 2025)
+Light.DiT (Yao et al., 2025)
+GANs
+BigGAN (Brock et al., 2018)
+GigaGAN (Kang et al., 2023)
+
+Masked & autoregressive models
+MaskGIT (Chang et al., 2022)
+VAR-d36-s (Tian et al., 2024)
+
+12
+10×2
+
+7.32
+2.63
+
+sCD-M (Lu & Song, 2024)
+
+1
+2
+1
+2
+1
+2
+1
+
+2.75
+2.26
+2.55
+2.04
+2.28
+1.88
+2.63
+
+1
+2
+1
+2
+1
+2
+1
+2
+2
+
+5.84
+5.53
+5.15
+4.65
+4.29
+3.76
+4.21
+3.41
+2.73
+
+227M
+2.3B
+
+300
+350
+
+MaskGIT (Chang et al., 2022)
+VAR-d30-re (Tian et al., 2024)
+
+Single-branch one-step models (distillation-based)
+
+sCD-L (Lu & Song, 2024)
+sCD-XXL (Lu & Song, 2024)
+UCGM-XL (Sun et al., 2025)
+
+498M
+498M
+778M
+778M
+1.5B
+1.5B
+675M
+
+1997
+1997
+1434
+1434
+921
+921
+360
+
+UCGM-XL/2 (Sun et al., 2025)
+UCGM⊕REPA-XL/2
+UCGM⊕Light.DiT
+UCGM⊕DDT-XL/2
+π-Flow (Chen et al., 2025a)
+π-Flow⊕REPA-XL/2
+
+Single-branch one-step models (teacher-free)
+sCT-M (Lu & Song, 2024)
+sCT-L (Lu & Song, 2024)
+sCT-XXL (Lu & Song, 2024)
+MeanFlow-XL/4 (Geng et al., 2025)
+MeanFlow-XL/2⊕DC-AE
+
+498M
+498M
+778M
+778M
+1.5B
+1.5B
+676M
+676M
+676M
+
+1837
+1837
+1274
+1274
+762
+762
+360
+360
+840
+
+Shortcut-XL/2 (Frans et al., 2024)
+IMM-XL/2 (Zhou et al., 2025)
+IMM-XL/2 (ω = 1.5)
+MeanFlow-XL/2 (Geng et al., 2025)
+MeanFlow-XL/2 (longer training)
+
+Dual-branch one-step models (teacher-free)
+D U M O-XL/4
+D U M O-XL/4
+D U M O-XL/2⊕DC-AE
+D U M O-XL/2⊕DC-AE
+
+1
+2
+1
+2
+
+3.47
+2.76
+2.89
+2.23
+
+679M
+679M
+679M
+679M
+
+360
+360
+840
+840
+
+D U M O-XL/2
+D U M O-XL/2
+D U M O-XL/2 (longer training)
+D U M O-XL/2 (longer training)
+
+achieve further breakthroughs, we conjecture that future
+work must look beyond homologous ODE solvers and explore heterogeneous algorithms—such as adversarial learning (GANs)—that can provide orthogonal training signals.
+
+majority of the spectrum, particularly in the effective convergence regimes. Crucially, D U M O achieves a significantly
+deeper basin of convergence (best FID=63.86) compared to
+the optimal MeanFlow (best FID=76.04).
+This empirical observation aligns with our expectation of
+higher data efficiency: by leveraging unified supervision
+without strictly partitioning the budget, D U M O accelerates
+optimization. This also corroborates the findings in Tab. 1,
+explaining why our method yields superior performance
+under comparable or reduced training steps.
+
+4.4. Ablation Studies
+To validate the effectiveness of our design choices, we conduct comprehensive ablation studies on ImageNet 256×256.
+We analyze three critical dimensions: the sensitivity to the
+loss weighting factor β, training computational efficiency,
+and the impact of time step sampling distributions. The
+results are summarized in Fig. 4.
+
+Training efficiency. A common concern is that dualoutput architectures might incur significant computational
+overhead. However, Fig. 4b dispels this assumption. D U M O
+(purple bars) consistently demonstrates higher training
+throughput (Steps/Sec) compared to MeanFlow (blue bars)
+
+Impact of velocity ratio (β). Fig. 4a reveals an advantage
+for our paradigm.D U M O (green stars) consistently outperforms the single-branch MeanFlow (blue circles) across the
+7
+
+(a) Performance vs. velocity ratio (β).
+
+2.0
+
+4.91 4.57 4.24 4.06 4.42
+
+5.00
+
+4.61 4.35 4.16 4.20 4.58
+
+4.75
+
+4.49 4.32 4.25 4.37 4.76
+
+4.50
+
+4.47 4.38 4.31 4.52 4.92
+0.25 0.5 1.0 2.0 4.0
+Value of 2
+
+4.25
+
+Value of 1
+
+5
+
+B
+
+L
+
+XL
+
+log(FID-50K)
+
+5.25
+
+4.0
+
+5.45 5.13 4.64 4.25 4.17
+
+1.0
+
+FM
+MeanFlow
+DuMo
+
+0.5
+
+Velocity Ratio
+
+20.0
+17.5
+15.0
+12.5
+10.0
+7.5
+5.0
+2.5
+
+0.2
+
+130
+DuMo
+120
+MeanFlow
+110
+100
+90
+80
+70
+60 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0
+
+Steps/Sec.
+
+FID-50K
+
+Duality Models
+
+(c) Performance sensitivity to (θ1 , θ2 ).
+
+(b) Training speed vs. model size.
+
+Figure 4. Ablation studies of D U M O on ImageNet-1K 256×256. We investigate key design factors of D U M O for one-step generation,
+benchmarking against the single-branch baseline, MeanFlow. Unless noted otherwise, experiments in (a) and (c) employ a DiT-B/2
+backbone trained for 10K iterations with a learning rate of 2 × 10−4 , adhering to the optimization protocol in Sec. 4.1.
+Table 2. System-level quality comparison for one-step generation task on unconditional CIFAR-10.
+
+across all model sizes (B, L, XL). Specifically, on the DiTXL backbone, D U M O achieves a speedup of approximately
+12.6%. This efficiency stems from the streamlined target construction described in Alg. 1: by reusing the stopgradient velocity estimate vθ,t , we reduce the per-step cost
+to just 1 gradient-based and 3 gradient-free forward passes
+(versus 4 for MeanFlow). Thus, D U M O balances advanced
+generative capabilities with computational economy.
+
+Method
+
+iCT
+
+ECT
+
+sCT
+
+IMM
+
+MeanFlow
+
+D U M O (ours)
+
+NFE ↓
+FID ↓
+
+1
+2.83
+
+1
+3.60
+
+1
+2.97
+
+1
+3.20
+
+1
+2.92
+
+1
+2.86
+
+App. C.1. In addition to the standard metric (i.e., FID),
+we assess D U M O based on (a) qualitative visualization to
+demonstrate fine-grained details, and (b) the Inception Score
+(IS), another widely used metric for evaluating the fidelity of
+generated samples. Comprehensive results are in App. C.2.
+
+Time distribution strategy. Fig. 4c presents a grid search
+over the Beta distribution parameters t ∼ Beta(θ1 , θ2 ), measuring performance via log(FID). We observe a clear “sweet
+spot” at θ1 = 2.0, θ2 = 2.0, which yields the lowest logFID of 4.06 (deepest blue cell). This corresponds to a symmetric, bell-shaped distribution that concentrates sampling
+probability in the middle of the trajectory (t ≈ 0.5). This
+finding suggests that the most critical signal for learning the
+consistency mapping lies in the intermediate noise regime,
+aligning with observations in prior literature (Sun et al.,
+2025; Rombach et al., 2022).
+
+Exploration of real-world applications. We validate the
+scalability of D U M O on two demanding tasks: text-to-image
+generation (App. C.3) and unified multimodal modeling
+(App. C.4). Notably, in text-to-image synthesis, D U M O establishes a new efficiency benchmark, achieving a GenEval
+score of 0.82 with just 2 NFE. This significantly surpasses
+the previous SOTA, SANA-Sprint (Chen et al., 2025b)
+(0.77), demonstrating superior performance in computationally constrained regimes.
+
+Comparison on CIFAR-10. Finally, we extend our evaluation to unconditional generation on CIFAR-10 (32 × 32)
+to benchmark against a broader range of methods. As detailed in Tab. 2, we compare D U M O against established
+few-step baselines including iCT (Song & Dhariwal, 2023),
+ECT (Geng et al., 2024), and IMM. All methods utilize the
+same U-Net backbone (∼ 55M parameters) operating in
+pixel space. D U M O achieves an impressive one-step FID
+of 2.86. This result outperforms both the direct competitor MeanFlow (2.92) and sCT (2.97), and remains highly
+competitive with the SOTA iCT (2.83), demonstrating the
+robustness of our approach across different data modalities.
+
+5. Conclusion
+In this work, we introduce Duality Models (D U M O), a
+unified framework that fundamentally resolves the "budget
+partition dilemma" inherent in target-aware generative models by embracing the core philosophy we term "Let one Do
+More!": unifying distinct capabilities within a single representation. Specifically, by transitioning from a conditional
+"one input, one output" switch to a parallel "one input, dual
+output" paradigm, D U M O effectively leverages the PF-ODE
+velocity as a geometric regularizer for the flow-map integral.
+This architectural innovation enables a 679M parameter
+DiT to achieve SOTA performance (FID 1.79) on ImageNet
+256 × 256 in just 2 steps, successfully bridging the stability
+of flow matching with the efficiency of consistency models
+without relying on pre-trained teachers.
+
+4.5. Additional Experiments and Analyses
+Beyond the analysis in Sec. 4.4, we provide more details
+of the hyper-parameters used in our main experiments in
+8
+
+Duality Models
+
+Impact Statement
+
+continuous-time consistency distillation. arXiv preprint
+arXiv:2503.09641, 2025b.
+
+This paper introduces Duality Models, a framework designed to significantly accelerate the inference of diffusion
+probabilistic models while maintaining high generation quality. Our work has two primary societal implications:
+
+Cheng, Z., Sun, P., Li, J., and Lin, T. Twinflow: Realizing
+one-step generation on large models with self-adversarial
+flows. arXiv preprint arXiv:2512.05150, 2025.
+
+Environmental and Accessibility Impact: By reducing
+the required sampling steps from hundreds to as few as one
+or two, our method substantially lowers the computational
+cost and energy consumption associated with generative
+model inference. This efficiency contributes to “Green AI”
+initiatives and helps democratize access to high-fidelity generation tools on consumer-grade hardware.
+
+Dao, T., Fu, D., Ermon, S., Rudra, A., and Ré, C. Flashattention: Fast and memory-efficient exact attention with
+io-awareness. Advances in neural information processing
+systems, 35:16344–16359, 2022.
+Deng, J., Dong, W., Socher, R., Li, L.-J., Li, K., and Fei-Fei,
+L. Imagenet: A large-scale hierarchical image database.
+In 2009 IEEE conference on computer vision and pattern
+recognition, pp. 248–255. Ieee, 2009.
+
+Potential for Misuse: As with any advancement in highfidelity image synthesis, there is a risk that these techniques
+could be misused for creating misleading content or deepfakes. While our focus is on the fundamental optimization
+of the generative process, we advocate for the responsible deployment of such models, including the integration
+of watermarking and provenance tracking technologies to
+mitigate malicious use.
+
+Dhariwal, P. and Nichol, A. Diffusion models beat gans
+on image synthesis. Advances in neural information
+processing systems, 34:8780–8794, 2021.
+Frans, K., Hafner, D., Levine, S., and Abbeel, P. One
+step diffusion via shortcut models. arXiv preprint
+arXiv:2410.12557, 2024.
+Geng, Z., Pokle, A., Luo, W., Lin, J., and Kolter,
+J. Z. Consistency models made easy. arXiv preprint
+arXiv:2406.14548, 2024.
+
+References
+Bao, F., Nie, S., Xue, K., Cao, Y., Li, C., Su, H., and Zhu, J.
+All are worth words: A vit backbone for diffusion models.
+In Proceedings of the IEEE/CVF conference on computer
+vision and pattern recognition, pp. 22669–22679, 2023.
+
+Geng, Z., Deng, M., Bai, X., Kolter, J. Z., and He, K. Mean
+flows for one-step generative modeling. arXiv preprint
+arXiv:2505.13447, 2025.
+
+Brock, A., Donahue, J., and Simonyan, K. Large scale gan
+training for high fidelity natural image synthesis. arXiv
+preprint arXiv:1809.11096, 2018.
+
+Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., and
+Hochreiter, S. Gans trained by a two time-scale update
+rule converge to a local nash equilibrium. Advances in
+neural information processing systems, 30, 2017.
+
+Chang, H., Zhang, H., Jiang, L., Liu, C., and Freeman,
+W. T. Maskgit: Masked generative image transformer. In
+Proceedings of the IEEE/CVF conference on computer
+vision and pattern recognition, pp. 11315–11325, 2022.
+
+Ho, J. and Salimans, T. Classifier-free diffusion guidance.
+arXiv preprint arXiv:2207.12598, 2022.
+Ho, J., Jain, A., and Abbeel, P. Denoising diffusion probabilistic models. Advances in neural information processing systems, 33:6840–6851, 2020.
+
+Chen, H., Zhang, K., Tan, H., Guibas, L., Wetzstein, G.,
+and Bi, S. pi-flow: Policy-based few-step generation via
+imitation distillation. arXiv preprint arXiv:2510.14974,
+2025a.
+
+Jiang, D., Liu, D., Wang, Z., Wu, Q., Li, L., Li, H., Jin, X.,
+Liu, D., Li, Z., Zhang, B., et al. Distribution matching
+distillation meets reinforcement learning. arXiv preprint
+arXiv:2511.13649, 2025.
+
+Chen, J., Cai, H., Chen, J., Xie, E., Yang, S., Tang, H.,
+Li, M., Lu, Y., and Han, S. Deep compression autoencoder for efficient high-resolution diffusion models. arXiv
+preprint arXiv:2410.10733, 2024a.
+
+Kang, M., Zhu, J.-Y., Zhang, R., Park, J., Shechtman, E.,
+Paris, S., and Park, T. Scaling up gans for text-to-image
+synthesis. In Proceedings of the IEEE/CVF conference
+on computer vision and pattern recognition, pp. 10124–
+10134, 2023.
+
+Chen, J., Wu, Y., Luo, S., Xie, E., Paul, S., Luo, P., Zhao, H.,
+and Li, Z. Pixart-{\delta}: Fast and controllable image
+generation with latent consistency models. arXiv preprint
+arXiv:2401.05252, 2024b.
+
+Karras, T., Aittala, M., Aila, T., and Laine, S. Elucidating
+the design space of diffusion-based generative models.
+Advances in neural information processing systems, 35:
+26565–26577, 2022.
+
+Chen, J., Xue, S., Zhao, Y., Yu, J., Paul, S., Chen, J., Cai, H.,
+Xie, E., and Han, S. Sana-sprint: One-step diffusion with
+9
+
+Duality Models
+
+Karras, T., Aittala, M., Lehtinen, J., Hellsten, J., Aila, T.,
+and Laine, S. Analyzing and improving the training
+dynamics of diffusion models. In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pp. 24174–24184, 2024.
+
+Paszke, A. Pytorch: An imperative style, high-performance
+deep learning library. arXiv preprint arXiv:1912.01703,
+2019.
+Peebles, W. and Xie, S. Scalable diffusion models with
+transformers. In Proceedings of the IEEE/CVF international conference on computer vision, pp. 4195–4205,
+2023.
+
+Kim, D., Lai, C.-H., Liao, W.-H., Murata, N., Takida, Y.,
+Uesaka, T., He, Y., Mitsufuji, Y., and Ermon, S. Consistency trajectory models: Learning probability flow ode
+trajectory of diffusion. arXiv preprint arXiv:2310.02279,
+2023.
+
+Peng, Y., Zhu, K., Liu, Y., Wu, P., Li, H., Sun, X., and
+Wu, F. Facm: Flow-anchored consistency models. arXiv
+preprint arXiv:2507.03738, 2025.
+
+Labs, B. F.
+Flux.
+https://github.com/
+black-forest-labs/flux, 2024.
+
+Pu, Y., Han, Y., Tang, Z., Tang, J., Wang, F., Zhuang, B., and
+Huang, G. Few-step distillation for text-to-image generation: A practical guide. arXiv preprint arXiv:2512.13006,
+2025.
+
+Lin, S., Wang, A., and Yang, X. Sdxl-lightning: Progressive adversarial diffusion distillation. arXiv preprint
+arXiv:2402.13929, 2024.
+
+Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and
+Ommer, B. High-resolution image synthesis with latent
+diffusion models. In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pp.
+10684–10695, 2022.
+
+Lipman, Y., Chen, R. T., Ben-Hamu, H., Nickel, M., and
+Le, M. Flow matching for generative modeling. arXiv
+preprint arXiv:2210.02747, 2022.
+Liu, D., Gao, P., Liu, D., Du, R., Li, Z., Wu, Q., Jin, X.,
+Cao, S., Zhang, S., Li, H., et al. Decoupled dmd: Cfg
+augmentation as the spear, distribution matching as the
+shield. arXiv preprint arXiv:2511.22677, 2025.
+
+Salimans, T. and Ho, J. Progressive distillation for
+fast sampling of diffusion models. arXiv preprint
+arXiv:2202.00512, 2022.
+
+Loshchilov, I. and Hutter, F. Decoupled weight decay regularization. arXiv preprint arXiv:1711.05101, 2017.
+
+Salimans, T., Goodfellow, I., Zaremba, W., Cheung, V.,
+Radford, A., and Chen, X. Improved techniques for
+training gans. Advances in neural information processing
+systems, 29, 2016.
+
+Lu, C. and Song, Y. Simplifying, stabilizing and scaling continuous-time consistency models. arXiv preprint
+arXiv:2410.11081, 2024.
+
+Sauer, A., Schwarz, K., and Geiger, A. Stylegan-xl: Scaling
+stylegan to large diverse datasets. In ACM SIGGRAPH
+2022 conference proceedings, pp. 1–10, 2022.
+
+Luhman, E. and Luhman, T. Knowledge distillation in
+iterative generative models for improved sampling
+speed. ArXiv, abs/2101.02388, 2021. URL https:
+//api.semanticscholar.org/CorpusID:
+230799531.
+
+Sauer, A., Boesel, F., Dockhorn, T., Blattmann, A., Esser,
+P., and Rombach, R. Fast high-resolution image synthesis with latent adversarial diffusion distillation. In SIGGRAPH Asia 2024 Conference Papers, pp. 1–11, 2024a.
+
+Luo, S., Tan, Y., Huang, L., Li, J., and Zhao, H. Latent consistency models: Synthesizing high-resolution
+images with few-step inference.
+arXiv preprint
+arXiv:2310.04378, 2023.
+
+Sauer, A., Lorenz, D., Blattmann, A., and Rombach, R. Adversarial diffusion distillation. In European Conference
+on Computer Vision, pp. 87–103. Springer, 2024b.
+
+Luo, T., Yuan, H., and Liu, Z. Soflow: Solution flow models for one-step generative modeling. arXiv preprint
+arXiv:2512.15657, 2025.
+
+Song, Y. and Dhariwal, P. Improved techniques for training
+consistency models. arXiv preprint arXiv:2310.14189,
+2023.
+
+Ma, N., Goldstein, M., Albergo, M. S., Boffi, N. M., VandenEijnden, E., and Xie, S. Sit: Exploring flow and diffusionbased generative models with scalable interpolant transformers. In European Conference on Computer Vision,
+pp. 23–40. Springer, 2024.
+
+Song, Y., Sohl-Dickstein, J., Kingma, D. P., Kumar, A., Ermon, S., and Poole, B. Score-based generative modeling
+through stochastic differential equations. arXiv preprint
+arXiv:2011.13456, 2020.
+
+Nie, W., Berner, J., Ma, N., Liu, C., Xie, S., and Vahdat, A.
+Transition matching distillation for fast video generation.
+arXiv preprint arXiv:2601.09881, 2026.
+
+Song, Y., Dhariwal, P., Chen, M., and Sutskever, I. Consistency models. arXiv preprint arXiv:2303.01469, 2023.
+10
+
+Duality Models
+
+Sun, P. and Lin, T. Any-step generation via n-th order recursive consistent velocity field estimation. In The Fourteenth International Conference on Learning Representations, 2026. URL https://openreview.net/
+forum?id=GnawtLKGkP.
+
+Training diffusion transformers is easier than you think.
+arXiv preprint arXiv:2410.06940, 2024.
+Yu, X., Qi, X., Li, Z., Zhang, K., Zhang, R., Lin, Z., Shechtman, E., Wang, T., and Nitzan, Y. Self-evaluation unlocks any-step text-to-image generation. arXiv preprint
+arXiv:2512.22374, 2025.
+
+Sun, P., Jiang, Y., and Lin, T. Unified continuous generative
+models. arXiv preprint arXiv:2505.07447, 2025.
+
+Zhao, Y., Gu, A., Varma, R., Luo, L., Huang, C.-C., Xu, M.,
+Wright, L., Shojanazeri, H., Ott, M., Shleifer, S., et al.
+Pytorch fsdp: experiences on scaling fully sharded data
+parallel. arXiv preprint arXiv:2304.11277, 2023.
+
+Team, T. H. Hunyuanimage 2.1: An efficient diffusion
+model for high-resolution (2k) text-to-image generation.
+https://github.com/Tencent-Hunyuan/
+HunyuanImage-2.1, 2025.
+
+Zheng, H., Nie, W., Vahdat, A., and Anandkumar, A. Fast
+training of diffusion models with masked transformers.
+arXiv preprint arXiv:2306.09305, 2023.
+
+Tian, K., Jiang, Y., Yuan, Z., Peng, B., and Wang, L. Visual
+autoregressive modeling: Scalable image generation via
+next-scale prediction. Advances in neural information
+processing systems, 37:84839–84865, 2024.
+
+Zheng, K., Chen, Y., Chen, H., He, G., Liu, M.-Y., Zhu, J.,
+and Zhang, Q. Direct discriminative optimization: Your
+likelihood-based visual generative model is secretly a gan
+discriminator. arXiv preprint arXiv:2503.01103, 2025a.
+
+Tong, S., Ma, N., Xie, S., and Jaakkola, T. Flow map distillation without data. arXiv preprint arXiv:2511.19428,
+2025.
+
+Zheng, K., Wang, Y., Ma, Q., Chen, H., Zhang, J., Balaji, Y.,
+Chen, J., Liu, M.-Y., Zhu, J., and Zhang, Q. Large scale
+diffusion distillation via score-regularized continuoustime consistency. arXiv preprint arXiv:2510.08431,
+2025b.
+
+Wang, S., Tian, Z., Huang, W., and Wang, L. Ddt:
+Decoupled diffusion transformer.
+arXiv preprint
+arXiv:2504.05741, 2025.
+Wu, C., Li, J., Zhou, J., Lin, J., Gao, K., Yan, K., ming Yin,
+S., Bai, S., Xu, X., Chen, Y., Chen, Y., Tang, Z., Zhang,
+Z., Wang, Z., Yang, A., Yu, B., Cheng, C., Liu, D., Li,
+D., Zhang, H., Meng, H., Wei, H., Ni, J., Chen, K., Cao,
+K., Peng, L., Qu, L., Wu, M., Wang, P., Yu, S., Wen, T.,
+Feng, W., Xu, X., Wang, Y., Zhang, Y., Zhu, Y., Wu, Y.,
+Cai, Y., and Liu, Z. Qwen-image technical report, 2025a.
+URL https://arxiv.org/abs/2508.02324.
+
+Zhou, L., Ermon, S., and Song, J. Inductive moment matching. arXiv preprint arXiv:2503.07565, 2025.
+
+Wu, S., Wu, Z., Gong, Z., Tao, Q., Jin, S., Li, Q., Li, W.,
+and Loy, C. C. Openuni: A simple baseline for unified
+multimodal understanding and generation. 2025b. URL
+https://arxiv.org/abs/2505.23661.
+Yao, J., Yang, B., and Wang, X. Reconstruction vs. generation: Taming optimization dilemma in latent diffusion
+models. arXiv preprint arXiv:2501.01423, 2025.
+Yin, T., Gharbi, M., Park, T., Zhang, R., Shechtman, E., Durand, F., and Freeman, W. T. Improved distribution matching distillation for fast image synthesis. arXiv preprint
+arXiv:2405.14867, 2024a.
+Yin, T., Gharbi, M., Zhang, R., Shechtman, E., Durand, F.,
+Freeman, W. T., and Park, T. One-step diffusion with
+distribution matching distillation. In Proceedings of the
+IEEE/CVF conference on computer vision and pattern
+recognition, pp. 6613–6623, 2024b.
+Yu, S., Kwak, S., Jang, H., Jeong, J., Huang, J., Shin, J.,
+and Xie, S. Representation alignment for generation:
+11
+
+Duality Models
+
+A. Limitations and Future Work
+Despite these advancements, our current exploration is primarily limited to dual-branch systems involving homologous
+PF-ODE objectives. While preliminary experiments suggest that simply stacking additional ODE-based heads (e.g., shortcut
+or MeanFlow) yields diminishing returns due to signal redundancy, the broader potential of D U M O lies in its ability to fuse
+distinct generative paradigms. A critical and unexplored avenue is the integration of heterogeneous objectives. For instance,
+combining the geometric stability of flow matching with the perceptual sharpness of adversarial learning (GANs) or the
+statistical alignment of distribution matching losses (e.g., DMD (Yin et al., 2024b) or TwinFlow (Cheng et al., 2025)) could
+provide orthogonal training signals. We believe D U M O serves as a foundational blueprint for such unified, multi-objective
+architectures, opening new possibilities for pushing the boundaries of one-step generation quality.
+
+B. Related Work
+The landscape of continuous-time generative models has evolved from multi-step integration towards high-fidelity, few-step
+synthesis. Our work builds upon this trajectory by addressing the limitations of existing paradigms. We contextualize
+our contributions by surveying three dominant research thrusts—multi-step foundations, interval-based consistency, and
+adversarial refinement—and concluding with their specific challenges in large-scale applications.
+B.1. Foundations: Multi-Step Integration of Instantaneous Fields
+The dominant paradigm in continuous generative modeling, including Denoising Diffusion Models (Ho et al., 2020; Song
+et al., 2020; Dhariwal & Nichol, 2021) and Flow-Matching (Lipman et al., 2022), relies on learning an instantaneous velocity
+t
+field. These models train a neural network to approximate the local dynamics dx
+dt of a Probability Flow Ordinary Differential
+Equation (PF-ODE). To generate a sample, one must numerically integrate this field, typically requiring hundreds or
+thousands of steps to ensure fidelity. The core limitation of this approach is its sensitivity to coarse discretization; when
+using few steps, large truncation errors accumulate, particularly for trajectories with high curvature, leading to a significant
+degradation in sample quality (Karras et al., 2022). This challenge has catalyzed the development of methods designed
+specifically for the few-step regime.
+B.2. Interval-Based Consistency for Few-Step Generation
+A major research thrust aims to overcome the integration bottleneck by enforcing consistency over finite time intervals or
+distilling the trajectory. Early distillation methods (Luhman & Luhman, 2021; Salimans & Ho, 2022) trained students to
+match teacher steps. Consistency Models (CMs) (Song et al., 2023; Song & Dhariwal, 2023) advanced this by enforcing a
+relative constraint: the model’s prediction of the trajectory’s endpoint (x0 ) should be consistent across different starting
+points. This concept was extended by methods like MeanFlow (Geng et al., 2025), which directly models the average
+velocity.
+Improving Training Efficiency and Objectives. A critical implementation challenge is the efficient computation of
+time derivatives. Early methods relied on Jacobian-Vector Products (JVP) (Geng et al., 2025; Lu & Song, 2024), which
+are computationally intensive and incompatible with modern optimizations like FlashAttention (Dao et al., 2022) and
+FSDP (Zhao et al., 2023). Recent work addresses this bottleneck: Sun et al. (2025) propose finite-difference estimators,
+while SoFlow (Luo et al., 2025) introduces a solution consistency loss that bypasses JVP entirely. Similarly, T2I-Distill (Pu
+et al., 2025) develops efficient kernels for open-domain generation. New approaches continue to emerge: FACM (Peng et al.,
+2025) stabilizes training by anchoring to the instantaneous field, π-Flow (Chen et al., 2025a) adopts an imitation learning
+perspective, and Self-E (Yu et al., 2025) leverages self-evaluation to refine generation.
+B.3. Adversarial and Distribution-Matching Refinement
+A parallel approach achieves high-fidelity, one-step generation by incorporating external signals—either adversarial or
+distribution-matching—to explicitly anchor outputs to the data manifold. Methods such as CTM (Kim et al., 2023),
+ADD/LADD (Sauer et al., 2024b;a), and distillation techniques like DMD/DMD2 (Yin et al., 2024b;a) employ auxiliary
+discriminators or minimizing KL divergence to sharpen model outputs. Notably, recent works like TwinFlow (Cheng et al.,
+2025) further advance this direction by coupling dual flows to enforce distribution consistency without relying heavily on
+unstable adversarial min-max games. Other GAN-based refiners (Zheng et al., 2025a) similarly push the student to surpass
+12
+
+Duality Models
+
+the teacher.
+Recent advancements refine this paradigm: Decoupled-DMD (Liu et al., 2025) identifies CFG as the primary acceleration
+driver, while DMD-R (Jiang et al., 2025) integrates reinforcement learning for better mode coverage. However, this reliance
+is a double-edged sword. Adversarial and distribution-matching frameworks typically depend on a frozen, pre-trained
+teacher to generate synthetic data, the cost of which can be prohibitive for ultra-large models (Yin et al., 2024a). Moreover,
+auxiliary networks increase memory overhead and training instability. Approaches like Tong et al. (2025) attempt to mitigate
+this via data-free distillation from prior distributions, but balancing fidelity and complexity remains a key challenge.
+B.4. Applications in Large-Scale Generative Models
+The tension between speed and quality is amplified in state-of-the-art large-scale systems. For instance, Qwen-Image20B (Wu et al., 2025a) typically requires 100 NFEs, resulting in substantial latency (∼40s for a 1024×1024 image on a
+single A100). While pipelines like Hunyuan-Image-2.1 (Team, 2025) have explored MeanFlow for mid-step acceleration,
+and others apply LCM-style or hybrid distillation (e.g., PixArt-Delta (Chen et al., 2024b), SDXL (Lin et al., 2024), FLUXschnell (Labs, 2024), SANA-Sprint (Chen et al., 2025b), LCM (Luo et al., 2023)), targeting extreme acceleration (1-2 NFEs)
+for 10B-20B backbones remains difficult. The prohibitive memory costs of teacher-dependent pipelines and the instability
+of adversarial training hinder straightforward scaling. Beyond static images, this challenge extends to video generation,
+where recent works like rCM (Zheng et al., 2025b) and TMD (Nie et al., 2026) represent initial steps towards applying
+continuous-time consistency and decoupled distillation to temporally complex data.
+
+C. Detailed Experiment
+C.1. Implementation Details
+Training setup. We implement all models using PyTorch and train them on NVIDIA GPUs. We employ the AdamW
+optimizer (Loshchilov & Hutter, 2017) with a global batch size of 512. The learning rate follows a constant schedule
+throughout training, with no warmup phase. To stabilize sampling, we apply Exponential Moving Average (EMA) to the
+model parameters with a decay rate of 0.9999.
+Hyperparameter configuration. Detailed hyperparameter settings for ImageNet-1K training are provided in Tab. 3.
+Regarding the specific coefficients for D U M O: the Beta distribution parameters (θ1 , θ2 ) determine the shape of the time
+sampling distribution during training (illustrated in Fig. 4c); the parameter β modulates the velocity ratio, representing the
+weight of the multi-step loss (see Fig. 4a); and ζ governs the scale of the training-time classifier-free guidance, following
+Sun et al. (2025).
+Table 3. Hyperparameter configurations for D U M O on ImageNet-1K. This table details the settings for few-step training and sampling
+across different resolutions and architectures.
+Task
+
+Optimizer
+
+DUMO
+
+Resolution
+
+VAE/AE
+
+Model
+
+Type
+
+lr
+
+(β1 ,β2 )
+
+Transport
+
+256
+
+SD-VAE
+
+XL/2
+
+AdamW
+
+0.0001
+
+(0.9,0.95)
+
+Linear
+
+512
+
+DC-AE
+SD-VAE
+
+XL/1
+XL/4
+
+AdamW
+AdamW
+
+0.0001
+0.0001
+
+(0.9,0.95)
+(0.9,0.95)
+
+Linear
+Linear
+
+β (see Fig. 4a)
+
+ζ (see Sun et al. (2025))
+
+(2.4,2.4)
+
+0.7
+
+0.55
+
+(1.0,1.0)
+(2.4,2.4)
+
+0.7
+0.7
+
+0.66
+0.66
+
+(θ1 ,θ2 ) (see Fig. 4c)
+
+Few-step model training and sampling
+
+C.2. Additional Results on ImageNet-1K
+In this section, we provide a comprehensive evaluation of generation quality on ImageNet-1K (256×256), complementing the
+main results in Sec. 4. Beyond the standard Fréchet Inception Distance (FID), we report the Inception Score (IS) (Salimans
+et al., 2016) to explicitly assess the diversity and class-conditional distinctiveness of the generated samples. We compare
+our proposed D U M O against the strongest single-branch baseline, MeanFlow (Geng et al., 2025), under identical training
+budgets (432 epochs).
+Quantitative analysis. As illustrated in Fig. 7 through Fig. 10, D U M O consistently outperforms MeanFlow across both
+sampling regimes.
+13
+
+Duality Models
+
+(a) One-step Generation: At 1 NFE, D U M O achieves an IS of 246.26 and an FID of 2.60, surpassing MeanFlow (IS
+239.58, FID 2.87). This confirms that our dual-branch design effectively mitigates the “starvation” of the generative
+head, allowing for better convergence even in the ultra-low step regime.
+(b) Two-step Generation: The performance gap widens significantly when a second denoising step is allowed. D U M O
+achieves a remarkable IS of 285.67 and an SOTA FID of 1.79 (Fig. 10). In contrast, MeanFlow saturates at an
+IS of 254.39 and FID of 2.39 (Fig. 9). The substantially higher Inception Score (+31.28 points) indicates that our
+model captures a much richer diversity of ImageNet classes with higher confidence, validating the efficacy of the
+velocity-guided regularization.
+Qualitative analysis. We provide randomly sampled visualizations to corroborate these metrics. Fig. 7 and Fig. 9 show
+samples from MeanFlow. While structurally coherent, they occasionally exhibit texture over-smoothing or minor artifacts in
+complex geometries. In comparison, samples from D U M O (Fig. 8 and Fig. 10) demonstrate superior perceptual fidelity.
+Notably, in the 2-step regime, our model generates images with sharp fine-grained details and accurate semantic structures,
+closely approximating the data distribution. This visual evidence aligns with our hypothesis: by simultaneously enforcing
+local geometric constraints (velocity) and global consistency (flow-map) on every sample, D U M O learns a more robust and
+accurate transport trajectory.
+C.3. Comparison with Text-to-image Models
+To investigate the versatility of the D U M O paradigm beyond the scope of standard class-conditional generation, we extend
+our evaluation to the more challenging text-to-image synthesis task. This benchmark serves to verify whether the architectural
+advantages of our dual-branch design can effectively translate to open-domain scenarios involving complex semantic control.
+Comprehensive experimental analyses and qualitative comparisons will be presented in the forthcoming version of this
+manuscript.
+C.4. Experimental Results on Large-scale Unified Multimodal Models
+To rigorously assess the robustness and scalability of D U M O under regimes of extreme parameter counts, we further
+evaluate our framework within the domain of Unified Multimodal Models (UMMs). We benchmark our approach against
+state-of-the-art large-scale foundational models, such as Qwen-Image-20B (Wu et al., 2025a) and OpenUni (Wu et al.,
+2025b), to validate the efficacy of the proposed objective at scale. The detailed quantitative results from this large-scale
+evaluation will be updated in the future manuscript.
+
+Figure 5. Visualization of sampling trajectories at the baseline state (0 training steps). Initially, the model requires significant
+computational steps to resolve coherent images. The leftmost columns (low NFE) remain unstructured and blurry, with high-fidelity
+results only emerging in the rightmost columns, indicating a highly curved generation trajectory typical of the teacher model.
+
+Qualitative analysis of convergence trend. To explicitly verify the convergence trend of the model towards a few-step
+generator, we compare the visualization of sampling trajectories at different training stages. As shown in Fig. 5 (0 steps), the
+initial model follows the teacher’s curved trajectory, where coherent image structure only emerges at higher NFEs (right
+columns), with low-NFE outputs remaining largely unstructured. Conversely, Fig. 6 (3000 steps) clearly demonstrates the
+model is converging: even at the lowest NFEs (leftmost columns), the generated images—such as the park bench, cow,
+and crystal chicken—already exhibit clear structures and recognizable details, representing a significant improvement over
+14
+
+Duality Models
+
+Figure 6. Visualization of sampling trajectories demonstrating the trend towards convergence (3000 training steps). At this
+intermediate training stage, D U M O already shows significant improvement in few-step generation. Compared to Fig. 5, clear object
+structures emerge much earlier at lower NFEs (left columns), visually affirming that the generation trajectory is being effectively
+straightened towards a few-step model.
+
+the initial state. This visual evidence confirms that D U M O is effectively straightening the generation flow, progressively
+enabling the model to map noise to high-quality data in fewer steps.
+
+D. Theoretical Analysis
+Intrinsic encompassment of multi-step dynamics in consistency learning. To understand the theoretical legitimacy
+of the proposed D U M O, we analyze the composition of the consistency training objective. Following the unified perspective established in Sun et al. (2025), we demonstrate that the learning target of one-step consistency models inherently
+encompasses the objective of multi-step flow matching.
+Theorem 1 (Surrogate objective for unified linear case (α(t) = t, γ(t) = 1 − t), see Sun et al. (2025)) . The
+training of consistency-based models can be analyzed via a surrogate loss function L(θ, λ). Here, λ ∈ (0, 1) denotes the
+Consistency Ratio. This objective asymptotically recovers flow matching models as λ → 0 and approximates consistency
+models as λ → 1. Crucially, for any λ, the objective decomposes as:
+"
+#
+λ
+2
+2
+F θ (xt , t) − F θ− (xλt , λt) 2 ,
+L(θ, λ) = Ez,x, t F θ (xt , t) − zt 2 +
+(10)
+|
+{z
+} 1−λ |
+{z
+}
+Flow Matching Term
+
+Self-Alignment Term
+
+where xt = t · z + (1 − t) · x and zt = z − x.
+Thm. 1 provides two critical insights that justify the D U M O paradigm:
+Gradient compatibility. (10) reveals that the standard consistency objective is effectively a superposition of a velocity
+regression loss (first term) and a self-alignment loss (second term). Consequently, the gradient direction derived from
+consistency training already contains the gradient component required for flow matching. This theoretical inclusion implies
+that explicitly adding a flow matching loss via a secondary head (as done in D U M O) does not introduce adversarial gradients
+or objective conflicts. Instead, it acts as a compatible reinforcement, explicitly supervising a signal that the consistency
+objective was already implicitly attempting to minimize.
+Implicit-to-explicit duality. Since the flow matching term is an intrinsic component of the surrogate objective, a welltrained one-step consistency model must, by definition, implicitly capture the multi-step velocity field to achieve minimal
+loss. In other words, a functional one-step generator naturally contains a multi-step estimator within its latent representations.
+Therefore, the design of D U M O —extracting this implicit knowledge via a dedicated velocity head—is a natural architectural
+evolution. It allows the shared backbone to learn a unified representation that is valid for both local differential dynamics
+(vt ) and global integral mappings (ut ) without representation collapse or task interference.
+
+15
+
+Duality Models
+
+Figure 7. Visualization of randomly generated images (256 × 256) from MeanFlow-XL/2 (Geng et al., 2025). The model was
+trained for 432 epochs and sampled using 1 NFE, achieving FID= 2.87 and IS= 239.58.
+
+16
+
+Duality Models
+
+Figure 8. Visualization of randomly generated images (256 × 256) from our D U M O-XL/2. The model was trained for 432 epochs
+and sampled using 1 NFE, achieving FID= 2.60 and IS= 246.26.
+
+17
+
+Duality Models
+
+Figure 9. Visualization of randomly generated images (256 × 256) from MeanFlow-XL/2 (Geng et al., 2025). The model was
+trained for 432 epochs and sampled using 2 NFE, achieving FID= 2.39 and IS= 254.39.
+
+18
+
+Duality Models
+
+Figure 10. Visualization of randomly generated images (256 × 256) from our D U M O-XL/2. The model was trained for 432 epochs
+and sampled using 2 NFE, achieving FID= 1.79 and IS= 285.67.
+
+19
+
+

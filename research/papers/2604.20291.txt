@@ -1,0 +1,820 @@
+Efficient INT8 Single-Image Super-Resolution via Deployment-Aware
+Quantization and Teacher-Guided Training
+Pham Phuong Nam Nguyen1,3
+
+Nam Tien Le2,3
+
+Thi Kim Trang Vo1,3
+
+Nhu Tinh Anh Nguyen2,3
+
+1
+
+University of Information Technology
+Ho Chi Minh City University of Technology
+3
+Vietnam National University, Ho Chi Minh City
+
+arXiv:2604.20291v1 [cs.CV] 22 Apr 2026
+
+2
+
+Abstract
+Efficient single-image super-resolution (SISR) requires balancing reconstruction fidelity, model compactness, and robustness under low-bit deployment, which is especially
+challenging for ×3 SR. We present a deployment-oriented
+quantized SISR framework based on an extract–refine–
+upsample design. The student performs most computation in the low-resolution space and uses a lightweight
+re-parameterizable backbone with PixelShuffle reconstruction, yielding a compact inference graph. To improve quality without significantly increasing complexity, we adopt a
+three-stage training pipeline: Stage 1 learns a basic reconstruction mapping with spatial supervision; Stage 2 refines fidelity using Charbonnier loss, DCT-domain supervision, and confidence-weighted output-level distillation from
+a Mamba-based teacher; and Stage 3 applies quantizationaware training directly on the fused deploy graph. We further use weight clipping and BatchNorm recalibration to
+improve quantization stability. On the MAI 2026 Quantized
+4K Image Super-Resolution Challenge test set, our final
+AIO MAI submission achieves 29.79 dB PSNR and 0.8634
+SSIM, obtaining a final score of 1.8 under the target mobile INT8 deployment setting. Ablation on Stage 3 optimization shows that teacher-guided supervision improves the dynamic INT8 TFLite reconstruction from 29.91 dB / 0.853 to
+30.0003 dB / 0.856, while the fixed-shape deployable INT8
+TFLite artifact attains 30.006 dB / 0.857.
+
+1. Introduction
+Recent progress in deep learning and computer vision has
+led to substantial improvements across a wide range of
+tasks, including image retrieval [22, 23] and visual question answering [21, 24, 31]. Among low-level vision tasks,
+single-image super-resolution (SISR), which seeks to reconstruct a high-resolution image from a low-resolution input, remains a fundamental and challenging problem. For
+
+a scale factor ×3, the model must recover missing highfrequency details while preserving spatial fidelity. Although
+recent SR models achieve strong reconstruction fidelity,
+they typically do so by increasing representational capacity or architectural complexity. EDSR improves SR quality with a higher-capacity residual backbone [19]; RCAN
+further deepens this design through residual-in-residual
+groups with channel attention for adaptive feature rescaling [33]; SwinIR replaces purely convolutional processing
+with residual Swin Transformer blocks to capture longerrange dependencies [18]; and HAT further increases modeling complexity by combining hybrid attention and crosswindow interaction for stronger texture reconstruction [4].
+As a result, these models are harder to compress and less
+robust under low-bit deployment. This issue is especially
+critical in SR because small numerical errors can directly
+cause visible texture degradation and edge artifacts.
+
+Figure 1. Overview of the proposed deployment-oriented quantized ×3 super-resolution framework. The method combines
+an LR-space extract–refine–upsample architecture, teacher-guided
+fidelity enhancement, and deploy-before-QAT optimization to
+achieve a strong trade-off between reconstruction quality, model
+compactness, and INT8 robustness.
+
+A key step toward efficient SR is to keep most computation in the low-resolution (LR) space and postpone upsampling to the reconstruction stage. Methods such as ESPCN
+and LapSRN follow this principle and reduce unnecessary
+high-resolution computation while maintaining reconstruction quality [16, 27]. Later lightweight SR models, including CARN, IDN, IMDN, and RFDN, further improved the
+accuracy–efficiency trade-off through stronger feature reuse
+
+and selective information propagation [2, 11, 12, 20, 25].
+In parallel, structural re-parameterization provides another
+route to efficiency: RepVGG and MobileOne use expressive
+multi-branch training structures that can be fused into simple single-branch graphs for inference [5, 30]. For SR, this
+is attractive because it improves optimization while keeping
+deployment simple and compact.
+However, a lightweight design alone is not sufficient for
+robust low-bit SR. Quantization in SR is more difficult than
+in high-level vision because reconstruction quality is highly
+sensitive to activation range, rounding effects, and train–
+deploy mismatch. While QAT provides a strong basis for
+low-bit optimization [15], recent SR-specific studies show
+that restoration features are highly dynamic and require tailored quantization strategies [26]. At the same time, compact SR models often lack the capacity to recover difficult
+textures and long-range structures. Knowledge distillation
+offers a natural way to transfer richer reconstruction priors
+from a stronger teacher to a lightweight student [10]. Recent Mamba-based restoration models, such as MambaIR
+and MambaIRv2, further show strong ability in modelling
+non-local dependencies for image restoration [8, 9], making
+them suitable teachers for compact SR students.
+Motivated by the above observations, we propose a compact and quantization-aware SISR framework for ×3 superresolution. Our network adopts an extract–refine–upsample
+design: a shallow input stem projects the LR image into
+feature space, a sequence of lightweight MobileOne-style
+re-parameterizable blocks refines features entirely in the
+LR domain, and a PixelShuffle reconstruction head produces the HR output with a global skip pathway for coarsestructure preservation.
+Training is organized into three stages to align fidelity
+optimization with low-bit deployment. Stage 1 learns a
+stable base mapping using L1 reconstruction. Stage 2 improves reconstruction quality with a hybrid objective consisting of robust Charbonnier loss [16], DCT-domain frequency supervision for explicit high-frequency constraint
+[3], and confidence-weighted output-level distillation [10,
+32] from a pretrained MambaIRv2Light teacher [9]. Stage
+3 applies QAT directly on the fused deploy graph [15];
+clipping-based weight control and BatchNorm recalibration
+are introduced to improve quantization stability before lowbit inference [28]. Together, these components couple efficient LR-space reconstruction with teacher-guided fidelity
+enhancement and deployment-aware quantization.
+Rather than introducing a new SR primitive, our contribution lies in a deployment-oriented INT8 super-resolution
+pipeline that tightly aligns training-time optimization with
+the actual deployed inference graph.
+In summary, our method is based on the idea that efficient low-bit SR requires joint optimization of architecture,
+supervision, and deployment consistency. The main contri-
+
+butions are:
+• A compact LR-space ×3 SR architecture with
+MobileOne-style re-parameterizable refinement and
+PixelShuffle reconstruction.
+• A fidelity-oriented teacher–student training strategy combining spatial reconstruction, DCT-domain supervision,
+and confidence-weighted distillation from a Mambabased teacher.
+• A deployment-aware quantization pipeline that performs
+QAT on the fused deploy graph with weight clipping
+and BatchNorm recalibration for improved low-bit robustness.
+• On the MAI 2026 Quantized 4K Image Super-Resolution
+Challenge test set, our final AIO MAI submission
+achieves 29.79 dB PSNR and 0.8634 SSIM, obtaining a
+final score of 1.8 under the target mobile INT8 deployment setting.
+• Ablation on backbone design shows that the MobileOnestyle block provides the strongest FP32/INT8 performance and the smallest quantization drop among the
+tested building blocks, outperforming both RepConv and
+our re-parameterizable depthwise block (RepDW).
+• Ablation on Stage 3 optimization shows that adding
+teacher-guided supervision improves INT8 reconstruction from 29.91 dB / 0.853 to 30.0003 dB / 0.856, while
+the exported TFLite model preserves this gain at 30.006
+dB / 0.857.
+
+2. Related Works
+From high-capacity SR to efficient LR-space reconstruction. Early super-resolution (SR) models mainly improved fidelity by increasing network depth and capacity.
+EDSR is a representative high-capacity residual model [19].
+To reduce computation, later methods moved most feature
+extraction to the low-resolution (LR) space and postponed
+upsampling to the reconstruction head. ESPCN used subpixel convolution to reconstruct directly from LR features
+[27], while LapSRN further improved efficiency with progressive coarse-to-fine residual reconstruction [16]. These
+works established the main principle of efficient SR: keep
+computation in LR space and upsample only at the end.
+Lightweight SR via feature distillation. Once LR-space
+reconstruction became standard, efficient SR research focused on improving feature reuse under limited budgets.
+CARN enhanced information flow through cascading connections [2]. IDN introduced information distillation blocks
+to jointly refine and compress features [11]. IMDN extended this design with progressive multi-distillation and
+selective fusion [12], and RFDN further simplified distilled
+feature propagation with lightweight connections and shallow residual blocks [20]. Overall, this line evolved toward
+
+more explicit feature selection and reuse in compact SR
+backbones.
+Structural re-parameterization for efficient inference.
+Another route to efficiency is to separate train-time expressiveness from inference-time simplicity. RepVGG showed
+that multi-branch training blocks can be analytically fused
+into a plain convolutional network for deployment [5]. MobileOne extended this idea with a more lightweight overparameterized design that is folded into single-branch operators at inference [30]. For SR, such designs are attractive
+because they preserve stronger optimization during training
+while producing a compact and regular inference graph.
+State-space modelling and Mamba-based restoration.
+Recent restoration models have explored state-space architectures to model longer-range dependencies more effectively than purely local convolutions. MambaIR adapts
+Mamba to low-level restoration with local enhancement and
+channel attention [8]. MambaIRv2 further strengthens this
+line with attentive state-space modelling for better non-local
+interaction [9]. For efficient SR, DVMSR shows that Vision Mamba can be combined with a lightweight design and
+distillation [17]. This suggests that compact SR can benefit from both efficient local processing and stronger global
+context modelling.
+Knowledge distillation for compact SR. Knowledge
+distillation transfers richer reconstruction behaviour from a
+strong teacher to a lightweight student. Hinton et al. introduced distillation as a general soft-supervision framework
+for model compression [10]. In SR, this is especially useful
+because compact models often struggle with fine textures
+and long-range consistency. Recent works such as DVMSR
+confirm that distillation can improve lightweight SR quality
+without increasing inference complexity [17].
+Quantization for efficient super-resolution. Quantization is essential for efficient SR, but SR is highly sensitive to
+quantization error because quality is measured at the pixel
+level. Jacob et al. established the standard integer-only
+QAT framework [15]. Later SR-specific methods showed
+that restoration features are highly dynamic and need tailored calibration. Tu et al. addressed this with SR-oriented
+calibration and clipping [29], while QuantSR further improved low-bit SR with SR-aware quantization modules
+[26]. Recent challenge reports on quantized SR for mobile
+NPUs further show that practical low-bit SR must also satisfy full INT8 compatibility, hardware-friendly operators,
+and real-device efficiency constraints [13, 14]. This reflects
+the shift from general low-bit methods to SR-aware and
+deployment-aware quantization.
+
+Summary. Overall, the literature has evolved from efficient LR-space reconstruction to lightweight feature distillation, re-parameterized backbones, and SR-aware quantization. More recently, Mamba-based restoration, teacher–
+student SR, and mobile-oriented challenge reports have emphasized stronger global modeling and end-to-end deployability under strict INT8 constraints [13, 14]. Our work
+follows this trend by combining efficient SR design, compact backbone construction, teacher-guided supervision,
+and deployment-aware quantization.
+
+3. Methodology
+3.1. Data Preprocessing
+We address single-image super-resolution (SISR) at scale
+factor ×3, where a low-resolution RGB image x ∈
+RH×W ×3 is mapped to a high-resolution prediction ŷ ∈
+R3H×3W ×3 . Training uses paired DIV2K LR–HR images,
+while validation is performed on full-resolution pairs without border shaving.
+All images are stored in RGB space with intensity range
+[0, 255], while losses are computed in the normalized domain:
+  y_{01}=\frac {y}{255}, \qquad \hat {y}_{01}=\frac {\hat {y}}{255}. 
+(1)
+During training, aligned LR–HR patches are randomly
+cropped. For an LR crop of size p × p with top-left coordinate (u, v), the corresponding HR crop is
+  y\bigl [3v:3(v+p),\;3u:3(u+p)\bigr ]. 
+
+(2)
+
+The LR patch size is 128 × 128 in Stage 1, 160 × 160 in
+Stage 2, and 144 × 144 in Stage 3. We also apply random
+horizontal flips, vertical flips, and transpose augmentation.
+
+3.2. Network Architecture
+Our student network follows an extract–refine–upsample
+design for deployment-constrained SR. Most computation
+is performed in LR space and upsampling is deferred to the
+final PixelShuffle layer [27]. To improve train-time capacity
+while keeping inference efficient, we use MobileOne-style
+structural re-parameterization [5, 30].
+The LR input is first projected by a 3 × 3 convolution:
+  f_0=\phi _{\mathrm {in}}(x), 
+
+(3)
+
+H×W ×C
+
+where f0 ∈ R
+and C = 32.
+The backbone contains N = 8 MobileOne-style blocks.
+Each block uses four 3 × 3 convolution branches, one 1 × 1
+branch, one identity branch, BatchNorm on active branches,
+and a final ReLU:
+  \begin {aligned} B(f)=\sigma \!\Big ( &\sum _{i=1}^{5}\mathrm {BN}_i\!\left (\mathrm {Conv}^{(i)}_{3\times 3}(f)\right ) \\ &+ \mathrm {BN}_{1\times 1}\!\left (\mathrm {Conv}_{1\times 1}(f)\right ) + \mathrm {BN}_{\mathrm {id}}(f) \Big ), \end {aligned} 
+(4)
+
+Figure 2. Architecture of the proposed student network. A shallow input stem first projects the LR image into feature space, followed
+by a stack of MobileOne-style re-parameterizable blocks operating entirely in the LR domain. A global feature skip preserves coarse
+structures, and a PixelShuffle head reconstructs the final ×3 HR output. At deployment, all training-time branches are fused into a compact
+single-branch inference graph.
+
+where σ(·) = ReLU(·).
+After training, all branches are fused into a single equivalent 3 × 3 convolution. For a convolution-BN branch with
+parameters (W, b) and BN statistics (µ, σ 2 , γ, β), the fused
+parameters are
+  \widetilde {W}=\frac {\gamma }{\sqrt {\sigma ^2+\epsilon }}\,W, \qquad \widetilde {b}=\beta +\frac {\gamma }{\sqrt {\sigma ^2+\epsilon }}(b-\mu ). 
+
+(5)
+
+In Stages 2 and 3, L1 is replaced by the Charbonnier loss
+[16]:
+  \mathcal {L}_{\mathrm {char}}= \frac {1}{N}\sum _i \sqrt {\left (\hat {y}^{\,i}_{01}-y^{\,i}_{01}\right )^2+\epsilon ^2}, 
+where ϵ = 10−3 .
+To improve frequency fidelity, we also use
+  \mathcal {L}_{\mathrm {DCT}}= \left \lVert D(\hat {y}_{01})-D(y_{01})\right \rVert _1. 
+
+A feature-level global skip is applied after the backbone:
+  f=f_N+f_0. 
+
+(6)
+
+(7)
+
+The final model uses 8 MobileOne-style blocks and
+32 channels, without an image-residual branch. Because
+the backbone operates in LR space, the main computation scales with H × W rather than 3H × 3W , which is
+favourable for mobile deployment [14, 27].
+
+3.3. Training Objectives
+The final run uses a compact objective set: L1 reconstruction in Stage 1, and Charbonnier reconstruction with DCT
+supervision and output-level knowledge distillation (KD) in
+Stages 2 and 3. Specifically,
+In Stage 1, we optimize:
+  \mathcal {L}_{\mathrm {L1}}= \frac {1}{N}\left \lVert \hat {y}_{01}-y_{01}\right \rVert _1. 
+
+(8)
+
+(10)
+
+For output-level KD, a pretrained MambaIRv2Light ×3
+model provides teacher predictions t [9]:
+
+The refined feature map is projected to 27 channels and upsampled by PixelShuffle:
+  z=\phi _{\mathrm {out}}(f), \qquad \hat {y}=\mathrm {PixelShuffle}_3(z). 
+
+(9)
+
+  \mathcal {L}_{\mathrm {KD}}= \frac {1}{N}\sum _p w(p)\left |\hat {y}_{01}(p)-t(p)\right |. 
+
+(11)
+
+The confidence weight is computed from teacher error:
+  e(p)=\frac {1}{3}\sum _{c=1}^{3}\left |t_c(p)-y_{01,c}(p)\right |, 
+  w(p)=\mathrm {clip}\!\left (\exp (-\gamma e(p)),\,w_{\min },\,w_{\max }\right ), 
+
+(12)
+(13)
+
+with γ = 10.0, wmin = 0.10, and wmax = 0.75.
+The stage-wise objectives are
+  \mathcal {L}^{(1)}=\mathcal {L}_{\mathrm {L1}}, 
+
+(14)
+
+  \mathcal {L}^{(2)}= \mathcal {L}_{\mathrm {char}} +0.02\,\mathcal {L}_{\mathrm {DCT}} +0.03\,\mathcal {L}_{\mathrm {KD}}, 
+
+(15)
+
+  \mathcal {L}^{(3)}= \mathcal {L}_{\mathrm {char}} +0.015\,\mathcal {L}_{\mathrm {DCT}} +\lambda _{\mathrm {KD}}(t)\mathcal {L}_{\mathrm {KD}}. 
+
+(16)
+
+and
+
+Figure 3. Overall training and deployment pipeline. Stage 1 learns a stable spatial mapping using L1 reconstruction, Stage 2 improves
+fidelity with Charbonnier loss, DCT-domain supervision, and teacher-guided output distillation, and Stage 3 performs QAT directly on the
+fused deploy graph before TFLite export. This staged design reduces the train–deploy mismatch and improves low-bit stability.
+
+3.4. Deployment-Aware Quantization
+The Quantization Mismatch Problem. To deploy the
+proposed super-resolution model on mobile Neural Processing Units (NPUs) with highly constrained integer arithmetic, we quantize the network to 8-bit precision [15].
+However, a significant challenge in quantizing structurally
+re-parameterized networks [5, 30] is the discrepancy between the multi-branch training topology and the plain
+single-branch inference graph. Applying QuantizationAware Training (QAT) directly to the multi-branch structure
+causes severe performance degradation when branches are
+analytically fused, as quantization errors compound unpredictably.
+Deploy-before-QAT Strategy. To alleviate this structural
+mismatch, we propose a Deploy-before-QAT paradigm.
+Prior to the initialization of quantization-aware training,
+we recalibrate the BatchNorm statistics using forward-only
+training mini-batches to ensure accurate running estimates.
+Subsequently, the multi-branch blocks are fully collapsed
+into single-branch 3 × 3 convolutions. The QAT operators,
+specifically utilizing PyTorch FX graph-mode tracing with
+the QNNPACK backend, are inserted directly into this fused
+graph. This ensures a strict mathematical alignment between the simulated fake-quantization during training and
+the actual integer execution during deployment.
+Three-Phase QAT Curriculum. The quantized network
+is optimized following a rigorous three-phase curriculum
+designed to progressively transition the model into a fully
+
+quantized state. During the initial phase, spanning the first
+30 epochs, both the network weights and the quantization
+observers are active, allowing the model to adapt to the
+quantization constraints while continuously calibrating the
+scale and zero-point parameters. In the second phase, from
+epoch 30 to 90, the observers are disabled to freeze the
+quantization grid, compelling the network to fine-tune its
+weights under strict and unchanging 8-bit integer boundaries via the straight-through estimator (STE). Finally, from
+epoch 90 to 150, the fake-quantization nodes are completely
+frozen, and the network purely minimizes residual errors
+under the exact conditions of the target integer arithmetic.
+Upon completion, the optimized QAT graph is seamlessly
+exported to a TFLite flatbuffer, where graph operations are
+mapped to native 8-bit integer operators and tensors are
+converted to the NHWC layout, ensuring optimal hardware
+compatibility and a small precision drop in practice.
+
+4. Experimental Results
+4.1. Dataset
+We follow the dataset setting of the Mobile AI 4K Quantized Image Super-Resolution Challenge and use DIV2K
+for the ×3 single-image super-resolution task [14]. DIV2K
+is a widely used high-resolution restoration benchmark consisting of 1000 RGB images with 2K resolution, including
+800 images for training, 100 for validation, and 100 for
+testing [1]. The dataset covers diverse content, including
+human subjects, man-made objects, urban scenes, plants,
+animals, and natural environments, with high visual quality
+and limited degradations.
+
+4.2. Experimental Setup
+Training follows a three-stage curriculum that progressively
+aligns floating-point reconstruction with low-bit deployment constraints [14, 15]. The student first learns a stable
+spatial mapping, then improves reconstruction fidelity under stronger supervision, and finally adapts to the numerical
+constraints of INT8 inference.
+Stage 1. The floating-point student is trained for 600
+epochs with initial learning rate 10−3 and LR patch size
+128 × 128 using Adam, cosine warmup, and the L1 objective, providing a stable initialization before stronger
+fidelity-oriented supervision is introduced.
+Stage 2. We fine-tune for 200 epochs with initial learning rate 3 × 10−5 and LR patch size 160 × 160. The loss
+combines Charbonnier, DCT, and output-level KD, with
+gradient clipping (max norm 1.0), EMA (decay 0.999), and
+post-update weight clipping. This stage focuses on texture
+and frequency recovery under a larger local context. Before
+Stage 3, the best checkpoint undergoes BatchNorm recalibration with 64 forward-only mini-batches and is fused into
+deploy form so that quantized training matches the inference graph.
+Stage 3. We perform QAT for 150 epochs with initial
+learning rate 10−6 and LR patch size 144 × 144. QAT
+is applied directly to the fused deploy graph rather than
+the multi-branch training graph, reducing the mismatch between fake-quantized training and deployment inference
+[15]. We use FX graph-mode QAT in PyTorch with the
+QNNPACK backend; observers are disabled after epoch 30,
+fake quantization is frozen after epoch 90, mixed precision
+is disabled, and the effective batch size is 1. This schedule
+allows the model to first adapt to quantization and then converge under fixed quantization boundaries that better reflect
+actual INT8 deployment.
+During Stages 2 and 3, weights are clipped after each
+optimization step:
+  W \leftarrow \mathrm {clip}(W,W_{\min },W_{\max }). 
+
+(17)
+
+This operation reduces extreme weight excursions and
+improves stability in the low-bit setting. For deployment on mobile NPUs, the fused PyTorch QAT model
+is exported to TFLite with minimal graph transformation,
+including NCHW-to-NHWC conversion and mapping of
+fake-quantization nodes to native INT8 operators.
+Validation. Validation is performed on full RGB images
+without border shaving. Full-image RGB PSNR is used for
+checkpoint selection, while SSIM with an 11 × 11 Gaussian
+window and σ = 1.5 is reported as a secondary metric. We
+adopt full-image RGB evaluation because it better reflects
+practical deployment behavior than cropped or luminanceonly reporting.
+Unless otherwise specified, Stage-3 ablations are reported on the dynamic fully-quantized INT8 TFLite artifact,
+
+which we use as the primary fidelity proxy. By contrast, deploy/runtime comparisons are reported on the fixed-shape
+deployable INT8 TFLite artifact. We additionally use a dynamic floating-point TFLite model only as a reference for
+consistency analysis.
+
+4.3. Quantitative Results
+As shown in Table 1, the proposed method achieves competitive performance under the target INT8 mobile deployment
+setting, indicating a favorable trade-off between reconstruction fidelity and runtime efficiency under practical hardware
+constraints.
+A key observation is that this performance does not come
+from scaling model size or increasing architectural complexity. Instead, it comes from combining LR-space computation, a lightweight re-parameterizable backbone, and
+fused-graph QAT, which together make the method more
+suitable for mobile NPU deployment. This suggests that
+careful coordination between architecture and deploymentaware optimization can be more effective than relying on
+larger models alone.
+We compare our method with Bicubic, FSRCNN, and
+ABPN to assess whether a compact deployment-oriented
+model can remain competitive with established SR baselines. As shown in Table 2, the fixed-shape deployable
+INT8 TFLite artifact achieves 30.13 dB PSNR and 0.858
+SSIM, clearly outperforming Bicubic and FSRCNN. Compared with ABPN, it attains nearly identical PSNR (30.13
+vs. 30.15) while achieving higher SSIM (0.858 vs. 0.852),
+indicating better preservation of visually important structural patterns under quantized deployment. Before deployment, the Stage 2 FP32 model reaches 30.28 dB PSNR and
+0.863 SSIM, the best results among all compared methods. The small drop from FP32 to deployable INT8 further
+demonstrates the robustness of our architecture and optimization pipeline for low-bit deployment. Overall, the results confirm that the proposed method maintains a favorable trade-off between efficiency and quality despite its very
+small parameter budget.
+
+4.4. Qualitative Results
+We provide a visual comparison against Bicubic interpolation and the High-Resolution (HR) ground truth in Fig. 4.
+The proposed INT8 model reconstructs sharper edges, more
+regular structures, and richer high-frequency details than
+Bicubic, especially in regions with repeated patterns and
+thin boundaries, consistent with the quantitative gains.
+This behavior is particularly important under challengestyle deployment constraints, where even a small accuracy
+drop after export can determine whether the final INT8
+model remains above the required fidelity threshold. Taken
+together, these results show that deployment-oriented optimization should be treated as a first-class design objective
+
+Table 1. Overall results on the MAI 2026 Quantized 4K Image Super-Resolution Challenge. Our method achieves a competitive
+balance between reconstruction fidelity and runtime efficiency under the target INT8 mobile deployment setting.
+
+Team
+
+FP32
+
+INT8
+
+Runtime (ms)
+
+Final Score
+
+PSNR
+
+SSIM
+
+PSNR
+
+SSIM
+
+CPU
+
+GPU
+
+NPU
+
+AntYSP
+AntSR
+z6
+koreatechV2
+IN2GM
+LoongSR
+Godzilla
+Aimf SR
+IVCL
+
+30.04
+30.08
+N.A.
+N.A.
+29.88
+30.43
+N.A.
+27.68
+30.34
+
+0.8757
+0.8764
+N.A.
+N.A.
+0.8708
+0.8831
+N.A.
+0.7923
+0.8814
+
+29.96
+29.98
+29.93
+29.06
+29.85
+29.76
+30.39
+10.46
+N.A.
+
+0.8729
+0.8731
+0.8699
+0.8499
+0.8701
+0.8586
+0.8831
+0.2580
+N.A.
+
+338
+404
+330
+464
+526
+5729
+215160
+10806
+Parsing
+
+50.1
+58.5
+50.7
+69.8
+58.6
+5557
+OOM
+Error
+Error
+
+4.33
+4.52
+5.49
+4.35
+46.5
+N/C
+N/C
+N/C
+N/C
+
+21.8
+21.5
+16.5
+6.2
+1.7
+0.01
+0.0008
+0
+error
+
+AIO MAI (OURS)
+
+29.98
+
+0.8730
+
+29.79
+
+0.8634
+
+610
+
+114
+
+41.1
+
+1.8
+
+Table 2. Comparison with standard super-resolution baselines.
+Results for our method are reported using the fixed-shape deployable INT8 TFLite artifact. Despite using a compact deployable
+model with only 82K parameters, the proposed method achieves
+stronger structural similarity than larger or less deploymentoriented baselines.
+
+Method
+
+DataType
+
+PSNR (dB)
+
+SSIM
+
+Bicubic
+FSRCNN [6]
+ABPN [7]
+
+FP32
+FP32
+INT8
+
+28.26
+29.45
+30.15
+
+0.828
+0.838
+0.852
+
+Ours (Stage 2)
+Ours (Deploy)
+
+FP32
+INT8
+
+30.28
+30.13
+
+0.863
+0.858
+
+rather than a post-hoc conversion step for lightweight superresolution.
+In the zoomed-in regions, Bicubic interpolation tends
+to produce blurry boundaries and oversmoothed textures,
+whereas our method restores clearer geometry and more
+faithful local details. The improvement is particularly visible in structured regions, where preserving regular patterns
+is important for perceptual quality, as well as in texture-rich
+areas that require better recovery of subtle high-frequency
+information. Compared with simple interpolation, the proposed method generates outputs that are visually closer to
+the HR reference.
+Importantly, the final INT8 model remains visually stable after quantization, without obvious blocking artifacts
+or irregular edge distortions. This suggests that the proposed pipeline preserves visual fidelity effectively even under strict low-bit constraints. Overall, the qualitative results support the quantitative comparisons and show that
+
+the deployment-oriented design improves efficiency without sacrificing reconstruction quality.
+
+4.5. Ablation Studies
+To evaluate the impact of our design choices, we conduct ablations on both the backbone structure and the
+quantization-oriented optimization strategy. These experiments help identify not only the strongest configuration,
+but also the components that are most important for stable
+low-bit ×3 SR.
+Table 3 compares a RepVGG-style re-parameterized
+convolution block (RepConv) [5], our re-parameterizable
+depthwise block (RepDW), and a MobileOne-style
+block [30]. We include RepDW mainly as a comparison
+variant to examine whether a more aggressively factorized
+depthwise–pointwise design is suitable for compact and
+quantized SR. Specifically, RepDW replaces stronger
+convolutional mixing with depthwise multi-branch processing followed by pointwise projection, allowing us to
+test whether this lighter formulation can preserve reconstruction fidelity after quantization. In practice, however,
+RepDW performs clearly worse than both RepConv and
+MobileOne in FP32 and INT8 settings, and also suffers the
+largest quantization drop. By contrast, MobileOne achieves
+the best reconstruction quality after quantization, reaching
+30.0003 dB PSNR and 0.856 SSIM, while also showing
+the smallest degradation from FP32 to INT8. These results
+indicate that the MobileOne-style block provides the most
+effective balance between train-time optimization strength,
+deploy-time simplicity, and quantization robustness, making it the best choice for our deployment-oriented SR
+model.
+We further analyze the effect of the teacher network
+during Stage 3 QAT. As shown in Table 4, adding it im-
+
+Figure 4. Qualitative comparison of ×3 quantized image super-resolution on representative images from the DIV2K validation set. We
+compare our proposed method against the Bicubic baseline and the HR ground truth. Red boxes indicate the regions that are zoomed in
+for a detailed view. Despite strict INT8 quantization constraints, our AIO MAI model produces sharper edges and recovers finer textures,
+yielding results closer to the HR ground truth without obvious quantization artifacts.
+
+Table 3. Comparison of different building blocks, including the
+performance drop from FP32 to the dynamic fully-quantized INT8
+TFLite artifact.
+
+5. Conclusion
+
+In this work, we presented a compact and deploymentoriented framework for ×3 single-image super-resolution
+under INT8 quantization constraints. Our method combines
+PSNR
+SSIM
+PSNR
+SSIM ∆PSNR ∆SSIM
+an extract–refine–upsample architecture with a MobileOneRepConv
+30.0897 0.855 29.8492 0.847
+0.2405
+0.008
+RepDW
+29.3583 0.838 28.7031 0.814
+0.6552
+0.024
+style re-parameterizable backbone, PixelShuffle reconstrucMobileOne 30.1350 0.859 30.0003 0.856
+0.1347
+0.003
+tion, and a three-stage training pipeline that progressively
+aligns reconstruction fidelity with low-bit deployment.
+By combining Charbonnier and DCT losses, confidenceproves convergence and raises INT8 PSNR from 29.91 dB
+weighted distillation from a Mamba-based teacher, and
+to above 30.00 dB, highlighting the sensitivity of low-bit
+QAT on the fused deploy graph, our method balances reconSR to quantization-aware stabilization. Although the nustruction quality, compactness, and quantization robustness.
+merical gain is modest, it is meaningful under a strict chalExperimental results show that the method remains comlenge threshold. This result indicates that stronger supervipetitive under mobile deployment constraints while presion remains useful even in the final quantized regime. This
+serving structural details and maintaining stable INT8 peralso suggests that teacher guidance helps reduce the optiformance. These findings suggest that practical low-bit
+mization gap between floating-point training and deployed
+super-resolution benefits from jointly optimizing architecINT8 inference, leading to more reliable quantized reconture, supervision, quantization stability, and deployment
+struction.
+consistency. The results also show that a carefully designed lightweight model can remain effective after quanTable 4. Ablation study on Stage 3 quantization-oriented optimizatization without relying on large capacity or overly comtion. Teacher-guided supervision improves quantized reconstrucplex architectures. In future work, we plan to improve
+tion, and its combination with the proposed QAT setting provides
+texture recovery and runtime efficiency through stronger
+the most stable and effective INT8 performance.
+lightweight backbones, better quantization strategies, and
+Configuration
+Teacher Precision PSNR (dB) SSIM more hardware-aware optimization. Since the present evaluation is primarily centered on the official MAI 2026 target
+Stage 3 (Direct QAT)
+×
+INT8
+29.9114
+0.853
+Stage 3 (Ours Full)
+✓
+INT8
+30.0003
+0.856 platform, broader validation on other mobile accelerators,
+such as MediaTek NPUs or Apple Neural Engine, remains
+an important direction for future work.
+Block
+
+FP32
+
+INT8
+
+Drop ↓
+
+References
+[1] Eirikur Agustsson and Radu Timofte. Ntire 2017 challenge
+on single image super-resolution: Dataset and study. In Proceedings of the IEEE Conference on Computer Vision and
+Pattern Recognition Workshops (CVPRW), 2017. 5
+[2] Namhyuk Ahn, Byungkon Kang, and Kyung-Ah Sohn. Fast,
+accurate, and lightweight super-resolution with cascading
+residual network. In ECCV, 2018. 2
+[3] Runyuan Cai, Yue Ding, and Hongtao Lu. Freqnet: A
+frequency-domain image super-resolution network with discrete cosine transform. arXiv preprint arXiv:2111.10800,
+2021. 2
+[4] Xiangyu Chen, Xintao Wang, Jiantao Zhou, Yu Qiao,
+and Chao Dong. Activating more pixels in image superresolution transformer. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 22367–22377, 2023. 1
+[5] Xiaohan Ding, Xiangyu Zhang, Ningning Ma, Jungong Han,
+Guiguang Ding, and Jian Sun. Repvgg: Making vgg-style
+convnets great again. In CVPR, 2021. 2, 3, 5, 7
+[6] Chao Dong, Chen Change Loy, and Xiaoou Tang. Accelerating the super-resolution convolutional neural network, 2016.
+7
+[7] Zongcai Du, Jie Liu, Jie Tang, and Gangshan Wu. Anchorbased plain net for mobile image super-resolution. In Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR) Workshops, pages 2494–
+2502, 2021. 7
+[8] Hang Guo, Jinmin Li, Tao Dai, Zhihao Ouyang, Xudong
+Ren, and Shu-Tao Xia. Mambair: A simple baseline for
+image restoration with state-space model. In ECCV, pages
+222–241, 2024. 2, 3
+[9] Hang Guo, Yong Guo, Yaohua Zha, Yulun Zhang, Wenbo
+Li, Tao Dai, Shu-Tao Xia, and Yawei Li. Mambairv2: Attentive state space restoration. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), 2025. 2, 3, 4
+[10] Geoffrey Hinton, Oriol Vinyals, and Jeff Dean. Distilling the knowledge in a neural network. arXiv preprint
+arXiv:1503.02531, 2015. 2, 3
+[11] Zheng Hui, Xiumei Wang, and Xinbo Gao. Fast and accurate single image super-resolution via information distillation network. In CVPR, 2018. 2
+[12] Zheng Hui, Xinbo Gao, Yunchu Yang, and Xiumei Wang.
+Lightweight image super-resolution with information multidistillation network. In Proceedings of the 27th ACM International Conference on Multimedia, pages 2024–2032,
+2019. 2
+[13] Andrey Ignatov, Radu Timofte, et al. Efficient and accurate quantized image super-resolution on mobile npus, mobile ai & aim 2022 challenge: Report. arXiv preprint
+arXiv:2211.05910, 2022. 3
+[14] Andrey Ignatov, Georgy Perevozchikov, Radu Timofte,
+Zhiyu Zhang, Tianxiao Gao, Yukun Yang, et al. Quantized image super-resolution on mobile npus, mobile ai 2025
+challenge: Report. In Proceedings of the IEEE/CVF Con-
+
+ference on Computer Vision and Pattern Recognition Workshops (CVPRW), 2025. 3, 4, 5, 6
+[15] Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu,
+Matthew Tang, Andrew Howard, Hartwig Adam, and Dmitry
+Kalenichenko. Quantization and training of neural networks
+for efficient integer-arithmetic-only inference. In CVPR,
+2018. 2, 3, 5, 6
+[16] Wei-Sheng Lai, Jia-Bin Huang, Narendra Ahuja, and MingHsuan Yang. Deep laplacian pyramid networks for fast and
+accurate super-resolution. In CVPR, 2017. 1, 2, 4
+[17] Xiaoyan Lei, Wenlong Zhang, and Weifeng Cao. Dvmsr:
+Distillated vision mamba for efficient super-resolution. In
+CVPR Workshops, 2024. 3
+[18] Jingyun Liang, Jiezhang Cao, Guolei Sun, Kai Zhang,
+Luc Van Gool, and Radu Timofte. Swinir: Image restoration
+using swin transformer. In Proceedings of the IEEE/CVF International Conference on Computer Vision Workshops (ICCVW), 2021. 1
+[19] Bee Lim, Sanghyun Son, Heewon Kim, Seungjun Nah, and
+Kyoung Mu Lee. Enhanced deep residual networks for single
+image super-resolution. In CVPR Workshops, 2017. 1, 2
+[20] Jie Liu, Jie Tang, and Gangshan Wu. Residual feature distillation network for lightweight image super-resolution. In
+Computer Vision – ECCV 2020 Workshops, pages 41–55,
+2020. 2
+[21] Tien-Huy Nguyen, Quang-Khai Tran, and Anh-Tuan QuangHoang. Improving generalization in visual reasoning via
+self-ensemble, 2024. 1
+[22] Tien-Huy Nguyen, Huu-Loc Tran, Huu-Phong PhanNguyen, and Quang-Vinh Dinh. Hybrid, unified and iterative: A novel framework for text-based person anomaly retrieval, 2025. 1
+[23] Tien-Huy Nguyen, Huu-Loc Tran, and Thanh Duc Ngo. Itself: Attention guided fine-grained alignment for visionlanguage retrieval, 2026. 1
+[24] Tinh-Anh Nguyen-Nhu, Triet Dao Hoang Minh, Dat ToThanh, Phuc Le-Gia, Tuan Vo-Lan, and Tien-Huy Nguyen.
+Ster-vlm: Spatio-temporal with enhanced reference visionlanguage models, 2025. 1
+[25] Huu-Phong Phan-Nguyen, Anh Dao, Tien-Huy Nguyen,
+Tuan Quang, Huu-Loc Tran, Tinh-Anh Nguyen-Nhu, HuyThach Pham, Quan Nguyen, Hoang M. Le, and Quang-Vinh
+Dinh. Cycle training with semi-supervised domain adaptation: Bridging accuracy and efficiency for real-time mobile
+scene detection, 2025. 2
+[26] Haotong Qin, Yulun Zhang, Yifu Ding, Yifan Liu, Xianglong Liu, Martin Danelljan, and Fisher Yu. Quantsr: Accurate low-bit quantization for efficient image super-resolution.
+In Advances in Neural Information Processing Systems 36
+(NeurIPS 2023), 2023. 2, 3
+[27] Wenzhe Shi, Jose Caballero, Ferenc Huszar, Johannes Totz,
+Andrew P. Aitken, Rob Bishop, Daniel Rueckert, and Zehan
+Wang. Real-time single image and video super-resolution
+using an efficient sub-pixel convolutional neural network. In
+CVPR, 2016. 1, 2, 3, 4
+[28] Gil Shomron and Uri Weiser. Post-training batchnorm recalibration. arXiv preprint arXiv:2010.05625, 2020. 2
+
+[29] Zhijun Tu, Jie Hu, Hanting Chen, and Yunhe Wang. Toward
+accurate post-training quantization for image super resolution. In CVPR, pages 5856–5865, 2023. 3
+[30] Pavan Kumar Anasosalu Vasu, James Gabriel, Jeff Zhu, Oncel Tuzel, and Anurag Ranjan. Mobileone: An improved one
+millisecond mobile backbone. In CVPR, 2023. 2, 3, 5, 7
+[31] Xi Xiao, Yunbei Zhang, Thanh-Huy Nguyen, Ba-Thinh
+Lam, Janet Wang, Lin Zhao, Jihun Hamm, Tianyang Wang,
+Xingjian Li, Xiao Wang, Hao Xu, Tianming Liu, and Min
+Xu. Describe anything in medical images, 2025. 1
+[32] Hailin Zhang, Defang Chen, and Can Wang. Confidenceaware multi-teacher knowledge distillation. arXiv preprint
+arXiv:2201.00007, 2022. 2
+[33] Yulun Zhang, Kunpeng Li, Kai Li, Lichen Wang, Bineng
+Zhong, and Yun Fu. Image super-resolution using very deep
+residual channel attention networks. In Proceedings of the
+European Conference on Computer Vision (ECCV), 2018. 1
+
+

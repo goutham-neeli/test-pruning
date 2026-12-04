@@ -1,0 +1,3370 @@
+LoopPrune: Recurrent Pruning for Looped Diffusion Transformers
+Weizhong Huang1 Huaijia Kou1 Yan Zhang1 Fei Chao1 Xiawu Zheng1 Liujuan Cao1 *
+1
+Key Laboratory of Multimedia Trusted Perception and Efficient Computing,
+Ministry of Education of China, Xiamen University, 361005, P.R. China.
+
+Performance retained (%)
+
+arXiv:2611.22757v2 [cs.LG] 24 Nov 2026
+
+Abstract
+Looped diffusion Transformers reuse shared blocks to
+deepen computation and match larger models with fewer
+parameters, reducing storage and deployment burdens. Yet
+repeated attention and MLP computations remain costly.
+Pruning reduces storage and computation by removing redundant parameters or units. Training-free methods struggle to resolve recurrent contributions, while training-based
+methods lack explicit constraints on position-specific errors
+affecting later inputs and final outputs. We propose L OOP P RUNE, a pruning and recovery framework addressing these
+requirements. Recurrent importance estimation combines
+shared-removal effects and position variation to select a
+shared structure; shared reconstruction pools recurrent input statistics to compensate weights. Loop-position recovery compares complete denoising predictions at identical
+student states and matches text guidance, updating all student parameters against a fixed dense teacher. Extensive experiments across four open-source models, six benchmarks,
+and three pruning paradigms demonstrate effectiveness. At
+30% structured parameter pruning, Looped-DiT B/16 retains 93.14% of dense six-benchmark average accuracy,
+exceeding the best baseline by 9.49%. Across PyTorch,
+vLLM-Omni, and SGLang Diffusion, pruned SDXSv3 reduces peak allocated GPU memory by 34.36–44.64% and
+accelerates denoising 1.46–1.74× over dense models.
+
+1
+
+Looped-DiT B/16
+
+LoopPrune
+
+(a) Structured
+
+99.79% 97.69%
+100
+EcoDiff
+
+90 98.62%
+
+PPCL
+95.20%
+
+80
+10%
+
+Best baseline at each setting
+
+(b) Unstructured
+
+99.47% 98.01%
+100
+
+93.14%
+
+2ndMatch
+
+90 98.52% 2ndMatch
+95.69%
+
+EcoDiff
+80.02%
+
+80
+
+20%
+30%
+Pruning ratio
+
+93.29%
+2ndMatch
+88.97%
+
+40%
+50%
+60%
+Weight sparsity
+
+(c) 2:4 semi-structured
+
+91.58% LoopPrune
+
+2ndMatch 87.06%
+
+80
+
+90
+
+Performance retained (%)
+
+100
+
+SDXSv3 · Three deployment backends
+Denoising speedup
+
+1.46–1.74×
+
+Peak memory reduction
+
+34.36%–44.64%
+
+Figure 1. Performance and efficiency of L OOP P RUNE. B/16:
+retention of six-benchmark mean accuracy relative to Dense.
+SDXSv3: GPU memory savings and denoising speedups. Teal
+marks each setting’s strongest baseline.
+
+sical Wanda [45] combines weight and activation magnitudes, while SparseGPT and SlimGPT [9, 31] reconstruct
+weights. For diffusion, MosaicDiff [13] uses pretraining
+dynamics; OBS-Diff and Importance-aware OBS [27, 53]
+use second-order reconstruction. These methods may overlook recurrent importance variation and error propagation,
+impairing selection and compensation.
+Training-based pruning. Training learns masks or updates
+weights to restore quality. EcoDiff [51] optimizes structural masks; PPCL [36] combines pruning, optimization,
+and distillation; MobileWan [10] optimizes head masks and
+weights. For unstructured pruning, 2ndMatch [52] uses
+second-order Jacobian matching. These objectives do not
+explicitly constrain position-specific pruning effects on later
+inputs and final outputs, limiting recovery from recurrent
+state shifts.
+We propose L OOP P RUNE, a pruning and recovery framework for looped diffusion Transformers. Recurrent importance estimation combines shared-removal effects and position variation to avoid underestimating canceling contributions and select a shared structure within budget. Under
+the fixed mask, shared projection reconstruction pools calibration statistics across positions to compensate retained
+weights for different recurrent inputs. Pruning and reconstruction initialize compression, but errors still alter
+later states. Loop-position recovery compares student and
+teacher stages at identical student states through the same
+
+Introduction
+
+Diffusion Transformers (DiTs) improve generation by scaling capacity and depth [7, 18, 39, 43], increasing storage and
+deployment memory. Looped diffusion Transformers reuse
+blocks within each denoising step, matching larger DiTs
+with fewer parameters and deeper computation [5, 42, 46].
+Repeated attention and MLP operations remain costly, motivating further compression [24].
+Network pruning [21–23, 50] removes less important parameters and structural units to reduce storage and computation [14, 38] while largely preserving diffusion generation
+quality [13, 27, 53]. Methods are training-free or trainingbased, depending on whether additional training is required.
+Training-free pruning. Calibration statistics score importance or reconstruct weights without gradient training. Clas* Corresponding author.
+
+1
+
+x̂t denotes the denoising prediction. Each denoising step
+calls B nℓ times, reusing its attention and MLP weights to
+update hidden states. Starting from noise, the sampler progressively updates the image or latent variables using the denoising prediction from Equation 1 and text guidance [17];
+when denoising takes place in latent space, the final latent
+variables are passed through a VAE decoder to obtain a
+pixel-space image [43].
+
+teacher continuation. Matching complete conditional, unconditional, and guided predictions, together with states,
+updates all student parameters against a fixed teacher to accommodate recurrent state shifts.
+We evaluate Looped-DiT B/16 and B/32, SDXSv3,
+and Surjo-Image-Preview on six benchmarks covering
+text alignment, reasoning, and spatial understanding under structured, semi-structured, and unstructured pruning.
+L OOP P RUNE consistently achieves overall gains across
+models, benchmarks, and pruning paradigms. At 30% structured parameter pruning, B/16 retains 93.14% of dense sixbenchmark average accuracy, exceeding the best baseline
+by 9.49%. Across PyTorch, vLLM-Omni, and SGLang Diffusion, pruned SDXSv3 reduces peak allocated GPU memory by 34.36–44.64% and accelerates denoising 1.46–1.74×
+over dense models, preserving generation accuracy while
+improving deployment efficiency.
+
+2
+
+Pruning and recovery. Under a budget, pruning P removes whole heads or MLP channels (structured) [37], zeros individual weights (unstructured) [45], or enforces 2:4
+masks (semi-structured) [9]. For each target unit, a binary
+mask mj = 1 means retention and mj = 0 means pruning;
+all recurrent positions share the same pruning mask. Calibration statistics yield training-free reconstruction Rcal [9,
+15, 31]; gradient recovery optimizes Lrec [36, 52]. Dense,
+pruned, reconstructed, and recovered weights follow:
+
+Related Work
+
+Rcal f
+∇Lrec
+P
+W −
+→ W p −−−
+→ W p −−−−
+→ W ⋆.
+
+Looped Diffusion Transformers. DiTs improve generation by scaling capacity and depth [7, 39]. Looped-DiT [5],
+SDXSv3 [42], and Surjo-Image-Preview [46] deepen computation through shared blocks with fewer parameters. Repeated attention and MLP operations still incur substantial
+memory and inference costs, which we reduce by pruning
+these blocks.
+
+3.2
+
+Preliminaries and Motivation
+
+3.1
+
+Preliminaries
+
+Motivation
+
+Section 3.1 separates pruning, reconstruction, and gradient
+recovery. Shared parameters repeatedly process different inputs, with errors affecting later computation. We ask: what
+special requirements does repeated use of shared modules place on pruning and recovery? We examine channel
+selection, weight compensation, and prediction recovery to
+identify their dependence on complete recurrent computation.
+Figure 2 compares these stages on Looped-DiT B/16
+at 30% structured pruning across four recurrent positions,
+i.e., successive shared-module calls within a denoising step.
+These diagnostics identify the recurrent information each
+stage needs; Section 5.5 gives full measurements.
+
+Network Pruning. Pruning removes less important parameters or structures [14, 38]. Training-free methods
+use statistics: Wanda [45] scores weight and activation
+magnitudes; SparseGPT [9] and SlimGPT [31] reconstruct
+weights. For diffusion, MosaicDiff [13] uses pretraining dynamics, while OBS-Diff [53] and Importance-aware
+OBS [27] use second-order reconstruction. Training-based
+methods learn masks or update weights: EcoDiff [51] optimizes structural masks; PPCL [36] combines pruning and
+distillation; MobileWan [10] optimizes head masks and
+weights; 2ndMatch [52] uses second-order Jacobian matching for sparse recovery. We address shared-unit reuse and
+pruning-error propagation in looped diffusion models.
+
+3
+
+(2)
+
+Which channels to prune? Single-loop importance may
+overlook a channel’s role elsewhere. Figure 2a compares
+selection from the first loop alone versus all loops. Against
+channels selected separately at each later position, all-loop
+selection agrees better. We therefore combine importance
+across all loops to choose one common set of retained
+channels.
+How to compensate retained weights? Single-loop reconstruction may not accommodate other positions’ inputs.
+With identical retained channels, Figure 2b compares firstloop versus all-loop reconstruction. On independent inputs,
+all-loop reconstruction reduces output deviations at every
+position. We therefore pool inputs from all loops to reconstruct shared weights.
+
+Looped diffusion Transformers. Looped diffusion models contain patch embeddings, a text encoder, recurrent
+Transformer blocks [47], and an output head. Noisy image/latent xt is projected into patch tokens; with encoded
+text c, these enter pre-loop A to form h(0) , before shared B
+and post-loop C:
+
+
+h(0) = A(xt , c), h(n) = B h(n−1) , x̂t = C h(nℓ ) ,
+(1)
+
+What should recovery compare? Shared weights receive
+different states across positions and influence subsequent
+
+2
+
+(a) Consistency at later loops ↑
+
+(a) Which channels can we remove across all loops?
+Inputs change
+
+Same weights
+
+Score all loops
+
+One shared mask
+
+29.83%
+
+First loop only
+
+1 0 1 0 1 1
+
+42.96%
+
+All loops
+
+Choose one channel set that works across all loops.
+(b) Deviation from Dense ↓
+
+(b) How can retained weights compensate for pruning?
+All-loop inputs
+
+Pool statistics
+
+Adjust weights
+
+Shared weights
+
+0.25
+Loop 1
+
+Fit shared weights to inputs from every loop.
+
+(c) How should shared weights be recovered across loops?
+Shared weights
+
+(1) Module output
+
+All-loop inputs
+
+0.35
+
++
+
+Loop n input
+
+First-loop inputs
+
+(2) Final prediction
+
+Same later network
+
+2
+
+2
+
+3
+
+4
+
+(c) (1) Outputs get closer
+
+0
+
+Pruned
+
+2
+
+Dense
+
+(2) Predictions deviate more
+
+0
+Loop 1
+
+Compare final predictions at all loops to recover shared weights.
+
+2
+
+3
+
+4
+
+Figure 2. Why should pruning consider all loops? (a) All-loop channel selection better agrees with later positions. (b) All-loop reconstruction reduces output deviations across positions. (c) Identical inputs enter pruned and dense modules at each position: compare outputs
+at (1) and final predictions after identical remaining computation at (2). Output deviation falls while prediction deviation rises, motivating
+all-loop prediction matching. Looped-DiT B/16, 30% structured pruning; definitions and full analysis: Section 5.5 and Appendix A.1.
+
+Let j index a unit and n a recurrent position. Calibration freezes dense weights and assigns independent differentiable masks mj,n : one retains the unit and zero prunes
+it; measurement uses all-one masks. Randomly adding or
+subtracting complete prediction components yields a scalar
+whose gradient gj,n with respect to mj,n describes its response to mask changes. One backward pass measures all
+positions without updating weights or masks.
+Let E average over calibration inputs and random signs,
+and ḡj denote the mean gradient across positions. Shared
+effect aj estimates removal at all positions; variation vj captures contributions canceled by gradient summation. Their
+sum is the base importance score sj :
+
+!2 
+"
+#
+X
+X
+2
+aj = E
+gj,n  , vj = E
+(gj,n − ḡj ) ,
+
+computation. Figure 2c compares pruned and dense modules at identical inputs at four positions: first their outputs
+at (1), then predictions after identical remaining computation at (2). Across positions, output deviation falls while
+prediction deviation rises. Thus, output matching alone cannot reliably measure position-specific prediction effects. We
+match final denoising predictions at all positions alongside intermediate features to recover one shared set of
+weights.
+These questions correspond to the algorithm designs for
+pruning, reconstruction, and recovery in Sections 4.2–4.4,
+respectively.
+
+4
+
+Recurrent Pruning and Recovery
+
+4.1
+
+Insight and Method Overview
+
+n
+
+sj = aj + vj .
+
+Our pipeline (Eq. (2), Figure 3) addresses Section 3.2’s
+questions through pruning, training-free reconstruction, and
+gradient recovery, transforming dense weights W into W p ,
+f p , and W ⋆ .
+W
+Section 4.2 aggregates importance across positions to
+select a shared structure; Section 4.3 fixes it and pools
+recurrent inputs to reconstruct weights. Section 4.4 recovers the reconstructed student against a fixed dense
+teacher through final-prediction, intermediate-feature, and
+text-guidance matching, with budget-preserving mask exchanges. Export retains the loop count and sampling procedure. Section 5.5 analyzes these designs.
+
+4.2
+
+n
+
+(3)
+
+In Figure 4, aligned strong gradients yield large aj ; opposing strong gradients yield near-zero aj and mean but
+large deviations and vj ; weak gradients yield small values
+for both. Thus, vj distinguishes cancellation from weak effects. We prune low-sj units to the target rate, enforcing
+per-row retained counts for unstructured pruning and keeping the two highest-scoring weights per consecutive fourweight row group for 2:4. All positions share the mask.
+
+4.3
+
+Training-Free Shared Reconstruction
+
+Rcal
+f p implements
+Training-free reconstruction W p −−−
+→ W
+Eq. (2) of Section 3.1. We fix the shared mask selected by sj
+in Section 4.2 and adjust retained weights using calibration
+inputs to compensate for removed contributions.
+Shared weights receive different inputs across positions,
+so we pool their calibration statistics. Let W be the original projection weights, x the input features, and K, R the
+
+Recurrent-Aware Pruning
+P
+
+Pruning W −
+→ W p in Eq. (2) removes the same units at
+every recurrent position, so we aggregate importance across
+positions. Units are attention heads or MLP channels for
+structured pruning, and individual weights for unstructured
+and semi-structured pruning.
+3
+
+(a) Pruning · Sec. 4.2
+
+(b) Reconstruction · Sec. 4.3
+
+Recurrent inputs
+
+Shared block
+
+s j = aj + v j
+
+Pruned block
+
+WK
+
+Δ
+
+Pruned
+
+Prune
+
+W
+
+Same input
+
+Mask selection during recovery
+Current
+1 0 1 0 1 1
+Candidate
+1 1 1 0 0 1
+
+Et
+
+Wp
+
+Recovered
+
+Recover
+
+Dense
+
+Pruned init.
+
+W*
+
+Recovered
+
+Selected mask
+
+Validation
+
+Matched
+short trials
+
+Same frozen tail Predictions
+
+Update student; teacher stays frozen
+Reconstructed
+
+Reconstruct
+
+Wp
+
+Student
+
+Teacher
+
+WK
+
++
+
+1 0 1 0 1 1
+Dense
+
+(c) Recovery · Sec. 4.4
+H
+
+All recurrent inputs
+
+min Lrec
+Same budget
+
+1
+
+1
+
+1
+
+0
+
+0
+
+1
+
+Figure 3. L OOP P RUNE pruning–reconstruction–recovery pipeline. (a) Score all positions and select a shared mask, obtaining W p .
+f p . (c) Recover student W ⋆ by matching complete
+(b) Pool recurrent inputs to compensate retained weights without training, obtaining W
+predictions and text guidance to a fixed teacher. Arrows connect stage outputs; matched trials select budget-preserving mask exchanges.
+Images share prompt and noise: recovery brings the vase, leaves, and layout closer to Dense.
+
+Aligned
+
+Canceling
+
+1
+2
+3
+4
+
+Σ
+
+}
+
+1
+2
+3
+4
+
+aj > 0, vj = 0
+
+Weak
+
+vj > 0
+
+Σ
+
+stabilizes least squares [12]:
+
+1
+2
+3
+4
+
+2
+
+min Eω ∥W R xR − ∆xK ∥ + λ∥∆∥2F .
+∆
+
+This ridge-regression objective balances output compensation and correction magnitude [19].
+Let I be the identity matrix. Differentiating the objective
+with respect to ∆ and setting the derivative to zero gives the
+linear system ∆(H KK + λI) = W R H RK . The compenf K = W K + ∆ are therefore
+sated retained weights W
+
+aj ≈ 0, vj ≈ 0
+
+aj = 0, vj > 0
+
+sj = aj + vj
+Figure 4. Why importance uses two terms. Arrows show
+aligned, canceling, or weak recurrent gradients. Canceling gradients can deviate strongly from their mean (large vj ), whereas weak
+gradients have small deviations and vj .
+
+f K = W K + W R H RK (H KK + λI)−1 ,
+W
+
+(4)
+
+where Eω is weighted averaging over calibration inputs.
+H KK records statistics within retained features, and H RK
+between removed and retained features.
+Teacher
+
+n=1
+n=2
+n=3
+
+H
+
+Reconstructed
+
+Correction
+
+ΔxK
+
+4.4
+
+Pruned
+
+n=4
+
+(6)
+
+For unstructured and 2:4 pruning, apply Eq. (6) to each output weight row i with its own retained/removed column indices Ki , Ri and corresponding statistics submatrices. Updating only retained weights preserves pruned zeros and the
+2:4 mask.
+Cholesky factorization [12] solves this system without
+gradient training. Applying each projection’s compensated
+f K to W p gives W
+f p for Section 4.4; other
+weights W
+parameters and the shared pruning structure remain unchanged.
+
+mask’s retained and removed feature indices. The pooled
+input-statistics matrix is
+H = Eω [xx⊤ ],
+
+(5)
+
+Gradient-Based Recurrent Recovery
+
+∇Lrec
+fp −
+Recovery implements W
+−−−→ W ⋆ in Eq. (2). Reconstruction (Section 4.3) initializes student S; dense teacher
+D stays fixed. Since pruning alters later recurrent states, we
+recover complete predictions and text guidance.
+
+WK = WK + Δ
+Fixed mask; reconstruction using
+inputs from all recurrent positions
+
+Figure 5. Shared reconstruction. Pooled recurrent inputs estimate H. Under the fixed mask, correction ∆xK moves the pruned
+projection output toward the teacher output.
+
+Comparing complete denoising predictions. Matching
+stage outputs alone does not explicitly constrain their effect
+on subsequent computation. We feed the same student features into student and teacher stages, then pass their outputs
+through identical remaining teacher computation to compare complete current-step predictions (Figure 3c).
+
+The original output sums retained and removed contributions, W K xK and W R xR . We add correction ∆ to retained weights so ∆xK approximates the removed output
+(Figure 5). Damping λ > 0 limits correction magnitude and
+4
+
+Local fit
+
+Frozen teacher
+continuation
+
+Local
+output
+
+Prediction recovery
+Tiny local
+gap ⇒
+
+Local
+output
+
+Large
+final gap
+
+Small
+
+local gap
+
+Local output
+
+Large
+prediction
+gap
+Prediction
+
+⇒
+
+Teacher
+
+}L
+
+rec
+
+Backward to
+student only
+
+Local output
+Student
+
+Recovery objective and weight updates. The term
+Et (S, D) compares complete student and teacher predictions [16] at the same noisy input to constrain overall pruning error; Et (ar , br ) compares Eq. (7) predictions to constrain the selected position’s effect. Auxiliary loss Lh
+matches shared-stage output features [44]. The default recovery loss is
+
+Frozen teacher
+continuation
+
+Prediction
+
+Lrec = Et (S, D) + βr Et (ar , br ) + βh Lh .
+
+Recovered
+
+Figure 6. Why compare complete predictions? Black/rose/teal:
+teacher/student/recovered student. Left: a small local gap can grow
+after identical teacher continuation. Right: recovery targets the
+complete current-step prediction gap; the backward arrow updates
+the student through the fixed teacher.
+
+(8)
+
+Here βr and βh weight the position prediction error and
+state-matching loss, respectively. Backpropagation updates
+all student parameters while teacher and external-encoder
+parameters remain fixed. Algorithm 1 summarizes the pruning and recovery procedure.
+
+Algorithm 1: L OOP P RUNE pruning and recovery overview.
+Require: Teacher, budget, calibration/training datasets
+1: Estimate sj across all positions (Sec. 4.2)
+2: Select a shared mask within budget (Sec. 4.2)
+3: Pool inputs; reconstruct retained weights (Sec. 4.3)
+4: Initialize student; freeze teacher (Sec. 4.4)
+5: Refine the mask with matched trials (Sec. 4.4)
+6: for each recovery step do
+7:
+Select recurrent position r (Sec. 4.4)
+8:
+Compare predictions at identical inputs (Sec. 4.4)
+9:
+Match conditional, unconditional, and guided predictions; compute Lrec (Sec. 4.4)
+10:
+Update all student parameters: ∇Lrec (Sec. 4.4)
+11: end for
+12: Export; retain loop count and sampler (Sec. 4.4)
+
+Shared-mask refinement. Recovery changes weights
+and which units are worth retaining, so we adjust the initial mask to adapt both to recurrent computation. Each
+round starts with four weight updates, using gradients of
+Lrec with respect to the shared mask to reassess importance. A candidate replaces lower-scoring retained units
+with higher-scoring masked units under the same budget
+and sparsity constraints: MLP channels for structured pruning and weight positions for sparse pruning. Full-shaped
+weights remain available so masked units can be reactivated.
+In Figure 3, current and candidate masks start from identical weights and optimizer states and receive four updates
+on the same batches. Comparing Lrec on the same independent validation data selects the lower-loss mask and its
+updated weights. Each mask is shared across all positions.
+After four selection rounds, we fix the shared mask for the
+remaining recovery. Student weights continue to adapt to
+recurrent states, while all positions retain the same selected
+units. This preserves the pruning budget and sparsity constraints; export retains the original loop count and sampling
+procedure. Further settings appear in Appendix D.1.
+
+Figure 6 shows teacher (black), student (rose), and recovered student (teal). The left inset shows local gaps growing
+through teacher continuation; the right bracket targets teal
+predictions toward black, with gradients returning through
+the fixed teacher to the student.
+Let r denote the recurrent position, hSr−1 the student features before it, BS and BD the student and teacher shared
+stages, and TD,r the remaining teacher network and output
+head. In this comparison, G fixes input features, blocking
+gradients to earlier computation while allowing updates to
+the selected student stage. The complete predictions are
+ar = TD,r (BS (G[hSr−1 ])),
+
+br = TD,r (BD (G[hSr−1 ])).
+(7)
+The discrepancy between student-stage prediction ar
+and teacher-stage prediction br , called propagated error,
+measures replacement effects at a common input. Gradients
+pass through the fixed teacher continuation to the student
+stage. Training covers all recurrent positions.
+
+5
+
+Experiments
+
+5.1
+
+Experimental Setup
+
+Models. We evaluate four-loop Looped-DiT B/16 and
+B/32 [5], and two-loop SDXSv3 [42] and Surjo-ImagePreview [46].
+The 11 settings comprise B/16 at
+10%/20%/30% structured, 40%/50%/60% unstructured,
+and 2:4 semi-structured pruning; B/32 at 2:4 and 50% unstructured; SDXSv3 at 50% unstructured; and Surjo at 2:4.
+Architectures: Appendix B.
+
+Simultaneously recovering text guidance. Even small
+conditional and unconditional prediction errors can distort
+their difference, which determines text guidance. We match
+both predictions and the guided prediction constructed from
+their difference. The teacher’s conditional–unconditional
+difference emphasizes text-sensitive regions. Their three errors form Et , where t is denoising time.
+
+Baselines. Structured baselines are Wanda-sp, SlimGPT,
+MosaicDiff, OBS-Diff, Importance-aware OBS, EcoDiff,
+PPCL, and MobileWan [10, 13, 27, 31, 36, 45, 51, 53].
+Semi-structured and unstructured baselines are Wanda,
+SparseGPT, OBS-Diff, Importance-aware OBS, and 2ndMatch [9, 27, 45, 52, 53]. Settings appear in Appendix C.1.
+5
+
+Table 1. Representative results across models and pruning formats. Average is the unweighted mean of six benchmarks; bold marks
+the best pruning score within a configuration.
+Method
+Dense
+Wanda-sp (ICLR’24)
+SlimGPT (NeurIPS’24)
+MosaicDiff (ICCV’25)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+EcoDiff (ICLR’26)
+PPCL (CVPR’26)
+MobileWan (NeurIPS’26)
+L OOP P RUNE
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+
+GenEval
+DPG
+TIIF
+PRISM
+CoRe
+Looped-DiT B/16 (nℓ = 4) — 30% structured parameter pruning
+86.06
+86.98
+76.14
+66.49
+53.67
+51.67
+66.51
+58.91
+28.74
+30.47
+62.57
+75.90
+62.38
+36.93
+37.00
+29.76
+64.68
+47.20
+31.06
+32.55
+61.72
+74.06
+59.93
+40.10
+35.99
+53.97
+70.02
+57.28
+35.32
+34.09
+61.55
+77.68
+67.72
+36.61
+42.42
+60.76
+75.04
+63.29
+35.79
+37.97
+47.46
+70.15
+59.66
+31.00
+37.40
+84.06
+83.44
+71.81
+50.13
+50.09
+Looped-DiT B/16 (nℓ = 4) — 2:4 semi-structured sparsity
+86.06
+86.98
+76.14
+66.49
+53.67
+7.65
+43.51
+37.92
+15.97
+19.85
+43.42
+65.04
+53.54
+29.24
+27.90
+46.09
+66.41
+53.25
+30.42
+28.15
+56.48
+70.10
+59.13
+33.29
+31.21
+76.80
+81.03
+67.75
+47.21
+42.99
+82.95
+83.19
+71.40
+48.04
+48.05
+Looped-DiT B/16 (nℓ = 4) — 50% unstructured sparsity
+86.06
+86.98
+76.14
+66.49
+53.67
+78.32
+83.73
+70.82
+49.79
+48.93
+77.56
+82.79
+70.70
+54.89
+47.42
+77.63
+83.25
+70.93
+54.39
+48.27
+79.46
+83.17
+71.51
+54.75
+48.39
+82.82
+85.15
+73.05
+58.43
+50.84
+86.25
+85.92
+75.41
+60.25
+51.98
+SDXSv3 (nℓ = 2) — 50% unstructured sparsity
+26.35
+63.57
+50.09
+40.36
+29.98
+14.96
+51.19
+44.15
+29.50
+21.93
+24.26
+61.12
+49.00
+37.76
+28.63
+23.72
+62.06
+48.84
+37.97
+28.34
+23.86
+61.81
+49.13
+38.17
+28.12
+24.75
+63.62
+49.99
+37.31
+31.40
+26.30
+63.97
+49.89
+39.41
+30.23
+Surjo-Image-Preview (nℓ = 2) — 2:4 semi-structured sparsity
+32.92
+73.77
+52.33
+46.09
+34.23
+12.74
+59.89
+41.45
+28.38
+23.21
+19.09
+62.83
+43.45
+31.11
+22.99
+20.16
+62.26
+43.05
+31.69
+23.83
+19.17
+63.27
+44.63
+31.20
+24.91
+19.42
+61.49
+44.35
+28.93
+24.28
+22.16
+66.58
+47.53
+35.79
+27.32
+
+Six-benchmark average
+
+Wanda / Wanda-sp*
+SlimGPT
+73
+
+MosaicDiff
+SparseGPT
+
+(a) Structured · 10%
+
+(b) Structured · 20%
+72.17
+
+72
+
+OBS-Diff
+Importance-aware OBS
+
+72
+
+70.65
+
+68
+
+71
+
+Wanda*
+
+70.8
+
+56 64.84
+
+70.2
+
+Wanda*
+
+Average
+
+64.61
+50.07
+60.07
+50.04
+57.85
+54.73
+61.26
+59.73
+56.92
+64.63
+
+72.32
+47.73
+55.81
+42.55
+54.94
+50.90
+57.87
+55.43
+50.43
+67.36
+
+64.61
+39.15
+50.99
+51.66
+54.18
+61.96
+63.77
+
+72.32
+27.34
+45.02
+46.00
+50.73
+62.96
+66.23
+
+64.61
+63.89
+63.65
+63.42
+64.32
+64.94
+65.46
+
+72.32
+65.91
+66.17
+66.32
+66.93
+69.20
+70.88
+
+51.71
+40.83
+51.41
+52.24
+50.61
+52.90
+53.00
+
+43.67
+33.76
+42.03
+42.20
+41.95
+43.33
+43.80
+
+52.93
+41.63
+44.80
+45.23
+45.42
+43.86
+48.98
+
+48.71
+34.55
+37.38
+37.70
+38.10
+37.06
+41.39
+
+LoopPrune
+Dense
+
+(d) Unstructured · 60%
+72
+
+71.94
+
+67.47
+
+66
+60
+
+71.4
+
+60
+
+69 68.05
+
+MobileWan
+2ndMatch
+
+(c) Unstructured · 40%
+72.6
+72.0
+
+64
+
+70
+
+EcoDiff
+PPCL
+
+Spatial
+
+70.53
+Wanda*
+
+54
+48
+
+33.04
+Wanda*
+
+* Wanda uses a symbolic short bar; labels give measured scores. Other bar tops follow the panel scale.
+Figure 7. Additional pruning
+budgets on B/16. (a,b) 10%/20% structured parameter pruning; (c,d) 40%/60% unstructured sparsity. Rose
+denotes L OOP P RUNE; gray dashed lines mark dense. Wanda* uses a symbolic short bar labeled with its measured score; other bar tops
+follow the panel scale.
+
+of the mean diagonal of H KK and βr = βh = 0.25. Further
+settings: Appendix D.1.
+
+Benchmarks. We assess alignment on GenEval [11],
+DPG-Bench [20], and TIIF-Bench short [49], and reasoning and spatial understanding on PRISM-Bench [8], T2ICoReBench [29], and SpatialGenEval [48]. Average is their
+unweighted mean. Coverage, prompts, judges, and generation settings: Appendix C.2.
+
+5.2
+
+Main Results
+
+Comparison with State-of-the-Art Methods. L OOP P RUNE leads pruning methods in six-benchmark average
+across Table 1’s five settings, spanning three architectures
+and pruning formats. B/16 scores 67.36/66.23/70.88 at
+30% structured/2:4 semi-structured/50% unstructured prun-
+
+Implementation Details. We use 256 COCO captions [30] for calibration and recovery, with eight H20 GPUs
+and 208 recovery updates by default. Defaults are λ = 1%
+6
+
+Six-benchmark average
+
+Wanda*
+SparseGPT
+OBS-Diff
+
+68
+
+Importance-aware OBS
+2ndMatch
+
+(a) B/32 · 2:4
+
+(b) B/32 · 50% unstr.
+
+66
+
+63.25
+
+64
+62
+60
+
+Table 2. Component ablations on B/16 at 30% structured pruning. Each variant removes one component from Full. Avg. (3) averages GenEval, DPG, and PRISM; bold marks column maxima.
+
+LoopPrune
+Dense
+
+54.61
+Wanda*
+
+68.0
+67.2
+66.4
+65.6
+64.8 64.59
+64.0
+Wanda*
+
+Variant
+Full L OOP P RUNE
+w/o position variation (vj = 0)
+w/o shared reconstruction (Sec. 4.3)
+w/o loop-position loss (βr = 0)
+w/o state matching (βh = 0)
+w/o gradient recovery (Sec. 4.4)
+
+65.90
+
+Wanda has symbolic height; labels show measured scores.
+Figure 8. *Results
+on Looped-DiT
+(a) 2:4 and (b) 50%
+Other
+bar tops follow the B/32.
+panel scale.
+unstructured sparsity. Rose denotes L OOP P RUNE; dashed lines
+mark dense. Wanda* has symbolic height with its measured score
+labeled; other bar tops follow the panel scale.
+
+PyTorch
+
+84.06 83.44
+80.51 81.17
+75.05 80.31
+80.90 82.05
+81.11 81.88
+67.73 78.44
+
+vLLM
+
+(a) Peak memory
+
+60% unstr.
+2:4
+0
+
+72.54
+70.02
+66.57
+70.32
+70.17
+63.43
+
+SGLang
+
+(b) Latency
+21.36
+21.54
+21.36
+
+1.33
+1.33
+1.33
+1.12
+1.12
+1.12
+1.20
+1.20
+1.20
+
+30% struct.
+
+Results at Different Pruning Ratios. L OOP P RUNE leads
+all pruning baselines at four additional B/16 budgets (Figure 7). At 10%/20% structured pruning, 72.17/70.65 averages yield absolute gains of 0.85%/1.80% over the strongest
+baselines; at 40%/60% unstructured pruning, 71.94/67.47
+yield 0.69%/3.13%. With Table 1, these results show consistent advantages increasing at higher pruning rates.
+
+50.13
+48.39
+44.36
+48.01
+47.51
+44.11
+
+2.02
+2.02
+2.02
+
+Dense
+
+ing, with absolute gains of 9.49%/3.27%/1.68% over the
+strongest baselines (EcoDiff for structured pruning; 2ndMatch otherwise). It also leads every benchmark among
+pruning methods in these three B/16 settings.
+
+1
+
+14.31
+14.33
+14.32
+14.68
+14.61
+14.57
+12.39
+12.40
+12.39
+
+2
+
+Memory (GB)
+
+0
+
+10
+
+Time (s)
+
+20
+
+Figure 9. Measured SDXSv3 inference efficiency (lower is better). Left: peak allocated memory (GB); right: batch latency (s).
+Hatches distinguish backends.
+
+Results on Broader Model Architectures. B/32 scores
+63.25/65.90 at 2:4 semi-structured/50% unstructured pruning (Figure 8), exceeding the strongest baseline, 2ndMatch, by 0.51%/0.04%. Table 1’s SDXSv3 (50% unstructured) and Surjo (2:4) score 43.80/41.39, exceeding
+2ndMatch/Importance-aware OBS by 0.47%/3.29%. These
+absolute gains extend the B/16 results across Looped-DiT
+variants, two additional shared-block architectures, model
+sizes, and pruning formats.
+
+5.3
+
+GenEval DPG PRISM Avg. (3)
+
+5.4
+
+Ablation Studies
+
+Effectiveness of Components. Table 2 tests five ablations
+of Sections 4.2–4.4. Full averages 72.54 on GenEval, DPGBench, and PRISM. Removing position variation or shared
+reconstruction lowers this to 70.02 or 66.57. Removing
+loop-position prediction matching (βr = 0) or state matching (βh = 0) yields 70.32 or 70.17. Skipping gradient recovery gives 63.43, the largest drop. All components help;
+reconstruction and recovery separate initial weight compensation from gradient-based gains. Details: Appendix E.2.
+
+Efficiency Analyses
+
+We benchmark SDXSv3 on one H20 with PyTorch, vLLMOmni, and SGLang Diffusion (Figure 9). The 30% structured, 60% unstructured, and 2:4 semi-structured models
+use compact matrices, custom sparse CUDA kernels, and
+cuSPARSELt, respectively. They reduce peak allocated
+memory by 34.36%, 44.64%, and 40.71%, with denoising
+speedups of 1.49–1.50×, 1.46–1.47×, and 1.72–1.74× over
+each backend’s displayed Dense latency. These savings hold
+across pruning formats and backends. Settings and optimization costs: Appendix E.1.
+
+Hyperparameter Sensitivity. Figure 10 varies one coefficient across six non-default settings on B/16 at 30% structured pruning. GenEval/DPG/PRISM Avg. (3) is 69.84–
+70.81 for reconstruction damping λ, 70.49–70.57 for loopposition weight βr , and 70.08–70.17 for state-matching
+weight βh . The defaults in Section 5.1 score 72.54, the highest tested. Details: Appendix E.3.
+
+5.5
+
+Further Analysis
+
+We revisit Section 3.2’s three design questions on B/16 at
+30% structured pruning (Figure 11). Importance and prediction diagnostics use 32 COCO captions at four denoising
+times (128 inputs), with weights fixed.
+Cross-position importance. We select the lowest-scoring
+25% channels using first-position prediction effects, allposition local errors, or all-position prediction effects; each
+7
+
+0.35
+
+60
+40
+20
+0
+
+Position 1
+
+prop. 0.43×
+
+0.30
+
+First-pos.
+Cross-pos.
+1
+
+41
+
+Local
+41
+
+1
+
+4
+
+Recurrent position (1–4 per step)
+
+2
+
+3
+
+4
+
+|̂xc−̂xu|
+
+Recurrent position
+
+prop. 1.97×
+Guided error
+
+Guidance
+difference
+
+0.25
+
+Random
+
+41
+
+Position 4
+
+(d) Errors over
+128 inputs
+
+(e) Guidance error,
+48 prompts
+
+Local error
+Propagated error
+Example (c)
+
+2.5
+2.0
+1.5
+1.0
+0.5
+0.0
+
+top-25%: 70%
+
+1
+
+2
+
+3
+
+4
+
+Recurrent position
+
+Relative error: guidance / prediction
+
+0.40
+
+80
+
+(c) Spatial
+error maps
+
+Raw slicing
+First-position
+Cross-position
+
+Relative projection MSE
+
+Bottom-25% overlap (%)
+
+100
+
+t=0.15 t=0.40 t=0.65 t=0.90
+
+Error / mean over positions
+
+(b) Shared
+reconstruction
+
+(a) Channel importance
+
+30
+20
+
+20×
+
+22×
+
+14×
+14×14×
+12×
+
+10
+0
+
+t
+gle wo un lor os. ttr.
+Si n T C o C o P A
+
+Figure 11. Recurrent pruning analysis. (a) Overlap with each position’s least-important 25% channels; dashed: random. (b) Relative
+projection MSE, identical retained channels. (c) Positions 1/4 propagated errors (top, shared scale); teacher guidance difference/student
+guided-prediction error (bottom). (d) Median local/propagated errors, normalized by each input’s four-position mean; stars: (c). Local
+error compares module outputs, whereas propagated error compares complete predictions after the same remaining teacher computation.
+(e) Median relative-error ratio: guidance difference/individual predictions. COCO [30]/GenEval [11] protocols: Appendices A.1, A.2.
+Other settings
+
+(a) Damping λ
+72.54
+
+Avg. (3)
+
+73
+
+Default
+
+(b) Position weight βr
+72.54
+
+branch errors therefore do not ensure accurate predictions
+or guidance, supporting joint prediction, guidance, and feature matching (Section 4.4).
+
+(c) State matching βh
+72.54
+
+72
+70.81
+
+71
+70
+
+70.49
+
+70.57
+
+69.84
+
+0.1%
+
+1%
+
+10%
+
+0.1 0.25
+
+0.5
+
+70.08
+
+0.1 0.25
+
+70.17
+
+6
+
+0.5
+
+Conclusion
+
+L OOP P RUNE combines recurrent-aware pruning, trainingfree shared reconstruction, and gradient-based recovery for
+looped diffusion Transformers. Experiments demonstrate
+overall advantages over existing pruning methods, preserving generation quality while reducing GPU memory use and
+accelerating denoising.
+
+Figure 10. Hyperparameter sensitivity: B/16, 30% structured
+pruning. GenEval/DPG/PRISM mean versus one coefficient per
+panel; λ is relative to H KK ’s diagonal mean. Teal circles: other
+settings; rose diamonds: defaults.
+
+position’s prediction-based selection is the reference. At
+later positions, first-position and local-error selections overlap this reference by 28–32% and about 30%, near the 25%
+random baseline. Cross-position selection reaches 35–47%
+(Figure 11a). Importance varies across positions, and local errors may miss prediction effects, supporting a shared
+mask estimated across all positions (Section 4.2).
+
+AI Assistance Disclosure
+We used OpenAI Codex to assist with writing, translation,
+experimental design, implementation, result analysis, and
+figure preparation. The authors take full responsibility for
+all content and conclusions.
+
+Shared reconstruction. With identical retained channels, we fit on 32 COCO captions and evaluate projection errors against dense outputs on 32 independent captions, without gradient training. Relative projection MSE
+is 0.2546–0.2716 for all-position reconstruction, versus
+0.2766–0.3077 for raw slicing and 0.2740–0.3627 for firstposition fitting (Figure 11b). First-position fitting deteriorates later; all-position fitting remains best, showing the
+benefit of compensating shared weights for all recurrent inputs (Section 4.3).
+
+References
+[1] Yongqi An, Xu Zhao, Tao Yu, Ming Tang, and Jinqiao Wang.
+Fluctuation-based adaptive structured pruning for large language models. In AAAI Conference on Artificial Intelligence,
+2024.
+[2] Shuai Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui
+Chen, Zesen Cheng, Lianghao Deng, Wei Ding, Chang Gao,
+Chunjiang Ge, Wenbin Ge, Zhifang Guo, Qidong Huang,
+Jie Huang, Fei Huang, Binyuan Hui, Shutong Jiang, Zhaohai Li, Mingsheng Li, Mei Li, Kaixin Li, Zicheng Lin, Junyang Lin, Xuejing Liu, Jiawei Liu, Chenglong Liu, Yang Liu,
+Dayiheng Liu, Shixuan Liu, Dunjie Lu, Ruilin Luo, Chenxu
+Lv, Rui Men, Lingchen Meng, Xuancheng Ren, Xingzhang
+Ren, Sibo Song, Yuchong Sun, Jun Tang, Jianhong Tu, Jianqiang Wan, Peng Wang, Pengfei Wang, Qiuyue Wang, Yuxuan Wang, Tianbao Xie, Yiheng Xu, Haiyang Xu, Jin Xu,
+Zhibo Yang, Mingkun Yang, Jianxin Yang, An Yang, Bowen
+Yu, Fei Zhang, Hang Zhang, Xi Zhang, Bo Zheng, Humen
+Zhong, Jingren Zhou, Fan Zhou, Jing Zhou, Yuanzhi Zhu,
+and Ke Zhu. Qwen3-VL technical report. arXiv preprint
+arXiv:2511.21631, 2025.
+
+Prediction and text-guidance errors. Pruned and dense
+modules receive identical student states. We compare their
+outputs locally and complete predictions after the same
+teacher continuation. From positions 1 to 4, normalized
+median local error falls from 1.73 to 0.51, but propagated
+error rises from 0.58 to 1.64 (Figure 11d). Figure 11c illustrates larger prediction deviations and localized guidance
+errors. On 48 GenEval prompts spanning six categories,
+the conditional–unconditional difference, which determines
+text guidance, has 12×–22× the relative error of the individual predictions (Figure 11e). The dense teacher defines both
+relative-error reference values. Small local or individual8
+
+sion probabilistic models. In Advances in Neural Information
+Processing Systems, pages 6840–6851, 2020.
+[19] Arthur E. Hoerl and Robert W. Kennard. Ridge regression:
+Biased estimation for nonorthogonal problems. Technometrics, 12(1):55–67, 1970.
+[20] Xiwei Hu, Rui Wang, Yixiao Fang, Bin Fu, Pei Cheng,
+and Gang Yu.
+ELLA: equip diffusion models with
+LLM for enhanced semantic alignment. arXiv preprint
+arXiv:2403.05135, 2024.
+[21] Weizhong Huang, Yuxin Zhang, Xiawu Zheng, Fei Chao, and
+Rongrong Ji. Determining layer-wise sparsity for large language models through a theoretical perspective. In International Conference on Machine Learning, pages 26175–26201,
+2025.
+[22] Weizhong Huang, Yuxin Zhang, Xiawu Zheng, Fei Chao,
+Rongrong Ji, and Liujuan Cao. Discovering important experts
+for mixture-of-experts models pruning through a theoretical
+perspective. In Advances in Neural Information Processing
+Systems, 2025.
+[23] Weizhong Huang, Yuxin Zhang, Xiawu Zheng, Yang Liu, Jing
+Lin, Yiwu Yao, and Rongrong Ji. Dynamic low-rank sparse
+adaptation for large language models. In International Conference on Learning Representations, 2025.
+[24] Weizhong Huang, Jinchao Zhang, and Xiawu Zheng. CommitKV: Lifecycle-aware KV cache compression via commit transitions for multi-turn agents.
+arXiv preprint
+arXiv:2608.07855, 2026.
+[25] Diederik P. Kingma and Jimmy Ba. Adam: a method
+for stochastic optimization. In International Conference on
+Learning Representations, 2015.
+[26] Simon Kornblith, Mohammad Norouzi, Honglak Lee, and
+Geoffrey Hinton. Similarity of neural network representations
+revisited. In International Conference on Machine Learning,
+pages 3519–3529, 2019.
+[27] Ba-Thinh Lam, Srijan Das, and Hieu Le. Importance-aware
+OBS pruning for diffusion models. In Advances in Neural
+Information Processing Systems, 2026.
+[28] Chenliang Li, Haiyang Xu, Junfeng Tian, Wei Wang, Ming
+Yan, Bin Bi, Jiabo Ye, Hehong Chen, Guohai Xu, Zheng Cao,
+Ji Zhang, Songfang Huang, Fei Huang, Jingren Zhou, and Luo
+Si. mPLUG: effective and efficient Vision-Language learning
+by cross-modal skip-connections. In Conference on Empirical
+Methods in Natural Language Processing, 2022.
+[29] Ouxiang Li, Yuan Wang, Xinting Hu, Huijuan Huang, Rui
+Chen, Jiarong Ou, Xin Tao, Pengfei Wan, Xiaojuan Qi, and
+Fuli Feng. Easier painting than thinking: Can Text-to-Image
+models set the stage, but not direct the play? arXiv preprint
+arXiv:2509.03516, 2025.
+[30] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays,
+Pietro Perona, Deva Ramanan, Piotr Dollár, and C. Lawrence
+Zitnick. Microsoft COCO: common objects in context. In
+European Conference on Computer Vision, 2014.
+[31] Gui Ling, Ziyang Wang, Yuliang Yan, and Qingwen Liu.
+SlimGPT: layer-wise structured pruning for large language
+models. In Advances in Neural Information Processing Systems, 2024.
+[32] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching for generative modeling. In International Conference on Learning Representations, 2023.
+[33] Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight
+and fast: Learning to generate and transfer data with rectified
+
+[3] Shuai Bai, Keqin Chen, Xuejing Liu, Jialin Wang, Wenbin Ge,
+Sibo Song, Kai Dang, Peng Wang, Shijie Wang, Jun Tang,
+Humen Zhong, Yuanzhi Zhu, Mingkun Yang, Zhaohai Li,
+Jianqiang Wan, Pengfei Wang, Wei Ding, Zheren Fu, Yiheng
+Xu, Jiabo Ye, Xi Zhang, Tianbao Xie, Zesen Cheng, Hang
+Zhang, Zhibo Yang, Haiyang Xu, and Junyang Lin. Qwen2.5VL technical report. arXiv preprint arXiv:2502.13923, 2025.
+[4] Bowen Cheng, Ishan Misra, Alexander G. Schwing, Alexander Kirillov, and Rohit Girdhar. Masked-attention mask transformer for universal image segmentation. In IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2022.
+[5] Yong Xien Chng, Tianyi Chen, Wenwen Tong, Haiwen Diao,
+Zhongang Cai, Lei Yang, Ziwei Liu, Lewei Lu, Dahua Lin,
+and Gao Huang. Looped diffusion transformer. arXiv preprint
+arXiv:2609.40305, 2026.
+[6] Bradley Efron. Bootstrap methods: Another look at the jackknife. The Annals of Statistics, 7(1):1–26, 1979.
+[7] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi, Dominik Lorenz,
+Axel Sauer, Frederic Boesel, Dustin Podell, Tim Dockhorn,
+Zion English, Kyle Lacey, Alex Goodwin, Yannik Marek, and
+Robin Rombach. Scaling rectified flow transformers for HighResolution image synthesis. In International Conference on
+Machine Learning, 2024.
+[8] Rongyao Fang, Aldrich Yu, Chengqi Duan, Linjiang Huang,
+Shuai Bai, Yuxuan Cai, Kun Wang, Si Liu, Xihui Liu, and
+Hongsheng Li. FLUX-Reason-6M & PRISM-Bench: a
+Million-Scale Text-to-Image reasoning dataset and comprehensive benchmark. arXiv preprint arXiv:2509.09680, 2025.
+[9] Elias Frantar and Dan Alistarh. SparseGPT: massive language
+models can be accurately pruned in One-Shot. In International Conference on Machine Learning, 2023.
+[10] Mohsen Ghafoorian, Denis Korzhenkov, Adil Karjauv, Ioannis Lelekas, Noor Fathima, Spyridon Stasis, Hanno Ackermann, Boris van Breugel, Markus Nagel, Fatih Porikli, Animesh Karnewar, and Amirhossein Habibian. MobileWan:
+closing the quality gap for mobile video diffusion. In Advances in Neural Information Processing Systems, 2026.
+[11] Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt.
+GenEval: an Object-Focused framework for evaluating Textto-Image alignment. In Advances in Neural Information Processing Systems, 2023.
+[12] Gene H. Golub and Charles F. Van Loan. Matrix Computations. Johns Hopkins University Press, 4th edition, 2013.
+[13] Bowei Guo, Shengkun Tang, Cong Zeng, and Zhiqiang
+Shen. MosaicDiff: training-free structural pruning for diffusion model acceleration reflecting pretraining dynamics.
+In IEEE/CVF International Conference on Computer Vision,
+pages 1655–1664, 2025.
+[14] Song Han, Jeff Pool, John Tran, and William J. Dally. Learning both weights and connections for efficient neural networks. In Advances in Neural Information Processing Systems, 2015.
+[15] Babak Hassibi and David G. Stork. Second order derivatives
+for network pruning: Optimal brain surgeon. In Advances in
+Neural Information Processing Systems, 1992.
+[16] Geoffrey Hinton, Oriol Vinyals, and Jeff Dean. Distilling the knowledge in a neural network. arXiv preprint
+arXiv:1503.02531, 2015.
+[17] Jonathan Ho and Tim Salimans. Classifier-Free diffusion
+guidance. arXiv preprint arXiv:2207.12598, 2022.
+[18] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffu-
+
+9
+
+[50] Yuxin Zhang, Weizhong Huang, Yuexiao Ma, Yunshan
+Zhong, Xiawu Zheng, and Rongrong Ji. Sparsity-aware
+prompt tuning: A simple and effective way to fine-tune highsparsity LLMs. In Conference on Parsimony and Learning,
+pages 644–657, 2026.
+[51] Yang Zhang, Er Jin, Wenzhong Liang, Yanfei Dong,
+Ashkan Khakzar, Philip Torr, Johannes Stegmaier, and Kenji
+Kawaguchi. Learnable sparsity for vision generative models. In International Conference on Learning Representations,
+2026.
+[52] Caleb Zheng and Eli Shlizerman. 2ndMatch: finetuning
+pruned diffusion models via second-order jacobian matching.
+In IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 43385–43395, 2026.
+[53] Junhan Zhu, Hesong Wang, Mingluo Su, Zefang Wang, and
+Huan Wang. OBS-Diff: accurate pruning for diffusion models in One-Shot. In International Conference on Learning
+Representations, 2026.
+
+flow. In International Conference on Learning Representations, 2023.
+[34] Ilya Loshchilov and Frank Hutter. Decoupled weight decay
+regularization. In International Conference on Learning Representations, 2019.
+[35] Christos Louizos, Max Welling, and Diederik P. Kingma.
+Learning sparse neural networks through L0 regularization. In
+International Conference on Learning Representations, 2018.
+[36] Jian Ma, Qirong Peng, Xujie Zhu, Peixing Xie, Chen Chen,
+and Haonan Lu. Pluggable pruning with contiguous layer distillation for diffusion transformers. In IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, 2026.
+[37] Paul Michel, Omer Levy, and Graham Neubig. Are sixteen
+heads really better than one? In Advances in Neural Information Processing Systems, 2019.
+[38] Pavlo Molchanov, Arun Mallya, Stephen Tyree, Iuri Frosio,
+and Jan Kautz. Importance estimation for neural network
+pruning. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, 2019.
+[39] William Peebles and Saining Xie. Scalable diffusion models
+with transformers. In IEEE/CVF International Conference on
+Computer Vision, 2023.
+[40] Qwen Team. Qwen3.8-27B: Model card. Hugging Face,
+https://huggingface.co/Qwen/Qwen3.8- 27B,
+2026.
+[41] Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya
+Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry,
+Amanda Askell, Pamela Mishkin, Jack Clark, Gretchen
+Krueger, and Ilya Sutskever. Learning transferable visual
+models from natural language supervision. In International
+Conference on Machine Learning, 2021.
+[42] recoilme. SDXS-v3: A looped single-stream diffusion transformer. Hugging Face, https://huggingface.co/
+recoilme/sdxsv3, 2026.
+[43] Robin Rombach, Andreas Blattmann, Dominik Lorenz,
+Patrick Esser, and Björn Ommer. High-resolution image synthesis with latent diffusion models. In IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 10684–
+10695, 2022.
+[44] Adriana Romero, Nicolas Ballas, Samira Ebrahimi Kahou,
+Antoine Chassang, Carlo Gatta, and Yoshua Bengio. FitNets: hints for thin deep nets. In International Conference
+on Learning Representations, 2015.
+[45] Mingjie Sun, Zhuang Liu, Anna Bair, and J. Zico Kolter.
+A simple and effective pruning approach for large language
+models. In International Conference on Learning Representations, 2024.
+[46] SurjoLabs. Surjo-Image-Preview: Model card. Hugging Face,
+https : / / huggingface. co/ SurjoLabs/Surjo Image-Preview, 2026.
+[47] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, and Illia
+Polosukhin. Attention is all you need. In Advances in Neural
+Information Processing Systems, 2017.
+[48] Zengbin Wang, Xuecai Hu, Yong Wang, Feng Xiong, Man
+Zhang, and Xiangxiang Chu. Everything in its place: Benchmarking spatial intelligence of Text-to-Image models. In International Conference on Learning Representations, 2026.
+[49] Xinyu Wei, Jinrui Zhang, Zeqing Wang, Hongyang Wei, Zhen
+Guo, Bairui Li, and Lei Zhang. TIIF-Bench: how does
+your T2I model follow your instructions? arXiv preprint
+arXiv:2506.02161, 2025.
+
+10
+
+Appendix
+A
+A.1
+
+Table 3. Architecture of the evaluated denoisers. Model names
+link to their checkpoints.
+
+More Analysis
+Measurements of Figure 11
+
+The reconstruction protocol for Figures 2(b) and 11(b) is
+described in Appendix A.2.
+
+Width
+
+Heads
+
+Blocks
+
+Loops
+
+Looped-DiT B/16 [5]
+Looped-DiT B/32 [5]
+SDXSv3 [42]
+Surjo-Image-Preview [46]
+
+Pixel
+Pixel
+Latent
+Latent
+
+768
+768
+2,560
+512
+
+12
+12
+20
+8
+
+(6, 5, 6)
+(6, 5, 6)
+(2, 12, 2)
+(7, 4, 7)
+
+4
+4
+2
+2
+
+Table 4. Analytic FLOPs of Looped-DiT per network evaluation. Per-component FLOPs are for one execution in one MMDiT
+block; a head spans both streams.
+B/16
+
+B/32
+
+Tokens (image + text)
+1,024 + 256
+256 + 256
+Denoiser, 4 loops (GFLOPs)
+747.8
+264.5
+Shared stage share
+61.9%
+60.9%
+One block (GFLOPs)
+23.15
+8.05
+heads / image MLP / text MLP
+47.8 / 41.7 / 10.4% 40.0 / 30.0 / 30.0%
+One head (GFLOPs)
+0.923
+0.268
+One image / text channel (MFLOPs)
+4.72 / 1.18
+1.18 / 1.18
+
+Prediction errors (c,d). The pruned and dense modules
+take the same student state. Local error averages the image
+and text outputs’ relative squared errors. Propagated error
+compares the complete predictions after the same teacher
+continuation (Eqs. (7) and (9)). Panel (c) uses a common
+scale for positions 1 and 4. Its top-25% label gives the
+share of guided error energy in the quarter of pixels with the
+largest dense guidance differences. Panel (d) divides each
+input’s errors by their mean across the four positions before
+taking the median.
+
+C
+
+Baselines and Evaluation Settings
+
+C.1
+
+Baseline Implementations
+
+Training-free baselines. Wanda-sp [1, 45] pools calibration statistics across loops and guidance branches.
+SlimGPT [31] recalibrates pruned blocks. We match
+MosaicDiff [13] by step-weighted active parameters.
+OBS-Diff [53] combines rankings across timesteps, and
+Importance-aware OBS [27] weights tokens by the guidance
+difference. Wanda and SparseGPT [9, 45] use matched target matrices and sparsity constraints.
+
+Text guidance (e). We evaluate eight GenEval prompts
+per task at steps 40 and 65 (96 inputs across six tasks). For
+each input, we divide the relative error of the conditional–
+unconditional prediction difference by the combined relative error of the two predictions, using the dense teacher as
+the reference. Each bar shows the median of these ratios for
+one task.
+
+Training-based baselines. EcoDiff [35, 51], PPCL [36],
+MobileWan [10], and 2ndMatch [52] use matched pruning
+budgets and the same calibration and diagnostic data. 2ndMatch trains on a fixed OBS-Diff mask.
+
+Cross-Loop Transfer of Projection Reconstruction
+
+For Figure 11b, we fix the retained channels and compare
+direct slicing, reconstruction from the first loop position,
+and reconstruction from all four positions. We fit the retained weights of four shared MLP projections on 32 COCO
+captions without gradient training and evaluate on 32 separate held-out captions. At each loop position, we measure
+the relative mean squared error against the dense projection
+outputs.
+
+B
+
+Input
+space
+
+B/16 has 236.0M prunable parameters out of 258.1M.
+SDXSv3 uses loop-specific embeddings and RMSNorm.
+Surjo uses self- and cross-attention in shared blocks. Table 4 counts two FLOPs per multiply-add and counts the
+savings of a shared unit over all nℓ executions.
+
+Channel importance (a). We use the frozen Looped-DiT
+B/16 EMA teacher and its 30% structured-pruned initializer.
+Panels (a,c,d) use 32 held-out COCO captions at denoising
+steps 15, 40, 65, and 90 (128 inputs). For panel (a), we
+rank channels by mask gradients using the first position’s
+complete-prediction error, all positions’ local errors, or all
+positions’ complete-prediction errors. We sum the scores
+over the sampled steps and select the lowest-scoring 25% of
+channels in each shared MLP. The reference at each position uses that position’s complete-prediction error, and we
+average overlaps across MLPs and captions.
+
+A.2
+
+Model
+
+C.2
+
+Benchmark Settings and Judges
+
+All methods use the same prompts, judges, and scoring coverage criteria. Table 5 lists the six benchmarks. SpatialGenEval uses one judge rollout per image. We average the
+six scores with equal weight.
+
+Detailed Model Architectures
+
+Table 3 summarizes the four denoisers.
+
+11
+
+Table 5. Benchmark evaluation settings.
+Benchmark
+GenEval
+DPG-Bench
+TIIF-Bench (short)
+PRISM-Bench (en)
+T2I-CoReBench
+SpatialGenEval
+
+Images
+per prompt
+4
+1
+1
+1
+1
+1
+
+continuation, isolating the effect of replacing one shared
+stage. Equation (8) uses the same distance Et for fullmodel and position-specific prediction matching. For prediction pairs a = (ac , au ) and b = (bc , bu ), define the
+errors ec = (ac − bc )/qt , eu = (au − bu )/qt , and
+eg = [eu + s(ec − eu )]/s, where s is the guidance scale.
+For clean-image prediction, qt is the native noise scale with
+a positive lower bound. For velocity prediction, qt = 1.
+
+Judge
+Mask2Former [4] + CLIP
+mPLUG-large VQA [28]
+Qwen3.8-27B [40]
+Qwen2.5-VL-72B-Instruct [3]
+Qwen3-VL-32B-Thinking [2]
+Qwen2.5-VL-72B-Instruct [3]
+
+Et (a, b) =
+
+Evaluation Coverage. In the order listed in Table 5, the
+evaluated splits contain 553, 1,065, 2,538, 700, 1,080, and
+1,230 prompts, respectively. We check that every prompt
+has the expected number of generated images. For scoring,
+we check for 2,212 image-level records on GenEval, 1,065
+prompt-level scores on DPG-Bench, and 1,230 image-level
+records on SpatialGenEval. For TIIF-Bench, PRISMBench, and T2I-CoReBench, we account for every expected
+scoring item, including failed judgments, and check valid
+scoring coverage separately.
+
+Properties and Implementation
+
+D.1
+
+Optimization and Reproducibility Details
+
+(9)
+
+Here ⟨·⟩ averages prediction entries, and wt = 1 + 2v t . We
+get v t by averaging the absolute teacher guidance difference across channels and applying per-image min–max normalization, so regions more sensitive to text receive higher
+weight.
+For state matching, we normalize the output difference
+by the teacher’s feature energy in each native stream u ∈ U,
+with a small positive floor ϵ. In Looped-DiT, the streams are
+image and text.
+
+Generation. Looped-DiT, SDXSv3, and Surjo use 100,
+28, and 50 sampling steps at guidance scales 6.0, 4.5, and
+3.0, with output resolutions of 512 × 512, 1024 × 1024, and
+256 × 256, respectively.
+
+D
+
+⟨wt (e2c + e2u + e2g )/3⟩
+.
+⟨wt ⟩
+
+Lh =
+
+D
+S
+1 X ⟨(hr,u − hr,u )2 ⟩
+.
+2
+|U|
+max(⟨(hD
+r,u ) ⟩, ϵ)
+
+(10)
+
+u∈U
+
+Shared-mask refinement. We compare candidates on
+held-out captions. Each of four rounds uses four updates
+to propose an exchange and four updates per mask in the
+matched trial. Counting both trials and 160 fixed-mask updates gives the default total of 208 updates. Before exporting weight-sparse models, we reapply the shared mask to
+the recovered weights.
+
+Recurrent-aware pruning. In Eq. (3), the calibration
+gradient gj,n comes from a random sign projection of the
+complete prediction. Let pt ∈ Rd concatenate the dense
+model’s conditional, unconditional, and normalized guided
+predictions with the weighting in Eq. (9), where d is the
+total number of prediction components after concatenation.
+Draw ξ ∈ {−1, 1}d with each component independently
+and uniformly sampled from {−1, 1}, and compute gj,n =
+∂⟨ξ, pt ⟩/∂mj,n with all masks set to one. Budget accounting counts each shared parameter once and includes FLOPs
+from every invocation.
+
+E
+
+More Results
+
+E.1
+
+Optimization Cost and Efficiency Protocol
+
+Optimization cost. Table 6 reports costs with 256 fitting captions and batch size 32. Timing includes calibration probes, mask search, and recovery where applicable.
+Cached initializer construction for L OOP P RUNE and OBSDiff is excluded.
+
+Training-free shared reconstruction. Equation (4) averages input outer products across recurrent positions. The
+weights ω emphasize valid conditional tokens. Pooling
+across positions allows one retained projection to compensate for the removed features across all its calls. Damping
+makes H KK +λI positive definite, so Eq. (6) gives a unique
+correction. For weight-sparse masks, each output row uses
+the retained and removed indices of that row in the same
+pooled statistics.
+
+SDXSv3 inference. Figure 9 measures denoising latency
+and peak allocated GPU memory over seven post-warmup
+runs on one H20. All three backends use the same inputs
+and weights for each setting. Runs use batch size 16, 768 ×
+768 resolution, BF16, two recurrent positions, and 28 Euler
+steps at guidance scale 4.5.
+
+E.2
+
+Component Ablations
+
+Table 2 uses B/16 at 30% structured pruning. All variants
+share the fitting and validation data and generation noise.
+Variants with gradient recovery use 208 computed updates.
+
+Gradient-based recurrent recovery. The two predictions in Eq. (7) use the same student input and teacher
+
+12
+
+Table 6. Measured optimization costs. Each entry gives GPU-minutes / elapsed seconds / number of H20 GPUs.
+(a) Structured pruning
+Model
+Pruning
+
+L OOP P RUNE
+
+EcoDiff
+
+PPCL
+
+MobileWan
+
+Looped-DiT B/16 10% structured
+Looped-DiT B/16 20% structured
+Looped-DiT B/16 30% structured
+
+76.94 / 577.1 / 8
+33.32 / 249.9 / 8
+33.16 / 248.7 / 8
+
+203.49 / 1526.2 / 8
+194.63 / 1459.7 / 8
+195.51 / 1466.3 / 8
+
+56.00 / 420.0 / 8
+58.48 / 438.6 / 8
+51.10 / 383.3 / 8
+
+58.26 / 437.0 / 8
+56.87 / 426.5 / 8
+57.16 / 428.7 / 8
+
+(b) Semi-structured and unstructured pruning
+Model
+Pruning
+Looped-DiT B/16 2:4
+Looped-DiT B/16 40% unstructured
+Looped-DiT B/16 50% unstructured
+Looped-DiT B/16 60% unstructured
+Looped-DiT B/32 2:4
+Looped-DiT B/32 50% unstructured
+SDXSv3
+50% unstructured
+Surjo
+2:4
+
+L OOP P RUNE
+
+2ndMatch
+
+38.04 / 285.3 / 8
+33.59 / 251.9 / 8
+39.04 / 292.8 / 8
+34.27 / 257.0 / 8
+22.55 / 169.2 / 8
+22.66 / 170.0 / 8
+182.19 / 1366.4 / 8
+23.17 / 173.8 / 8
+
+100.26 / 1503.9 / 4
+93.42 / 1401.3 / 4
+104.27 / 782.0 / 8
+97.00 / 1455.0 / 4
+105.14 / 1577.1 / 4
+105.53 / 1582.9 / 4
+180.88 / 2713.1 / 4
+97.16 / 728.7 / 8
+
+F.1
+
+The reconstruction ablation keeps the selected mask and directly slices the dense weights.
+
+E.3
+
+SDXSv3. Table 10 covers the three configurations timed
+in Figure 9. At 30% structured, 2:4 semi-structured, and
+60% unstructured pruning, L OOP P RUNE averages 42.89,
+42.09, and 42.56. The respective gains are 0.39%, 0.49%,
+and 0.22% over OBS-Diff in the first setting and 2ndMatch
+in the other two.
+
+Hyperparameter Sensitivity
+
+Figure 10 varies one coefficient at a time. The damping
+sweep uses 0.1%, 1%, and 10% of the retained Gram matrix’s mean diagonal with the same mask. The βr and βh
+sweeps each use 0.1, 0.25, and 0.5 with the same reconstructed initializer.
+
+F
+
+Results on Additional Model Configurations
+
+Looped-DiT B/32. In Table 11, L OOP P RUNE averages
+64.87 at 30% structured pruning and 63.49 at 60% unstructured pruning. These scores exceed OBS-Diff and 2ndMatch by 3.27% and 0.43%, respectively. At 30%, it leads
+pruning methods on all six benchmarks.
+
+Pruning Results Across Ratios and
+Architectures
+
+Tables 7–12 extend Table 1 to additional pruning ratios and
+model configurations. Structured comparisons match parameter budgets and native loop counts, and sparse comparisons use the same target matrices and nonzero constraints.
+Evaluation follows Appendix C.2.
+
+Surjo-Image-Preview. In Table 12, L OOP P RUNE averages 40.11 at 30% structured pruning and 40.41 at 60%
+unstructured pruning, exceeding EcoDiff and Importanceaware OBS by 0.71% and 1.28%, respectively. At 60%, it
+leads pruning methods on all six benchmarks.
+
+Structured pruning at different ratios. In Table 7, B/16
+averages 72.17 and 70.65 at 10% and 20% structured pruning, respectively. These scores exceed EcoDiff and PPCL
+by 0.85% and 1.80% in absolute terms, respectively. At
+10%, L OOP P RUNE retains 99.79% of the dense average.
+Unstructured pruning at different ratios. Table 8 shows
+that B/16 averages 71.94 and 67.47 at 40% and 60% unstructured pruning, respectively, improving over 2ndMatch
+by 0.69% and 3.13%. At 50% on B/32, L OOP P RUNE raises
+the average from 65.86 to 65.90.
+2:4 semi-structured pruning. On B/32, L OOP P RUNE
+leads the pruning methods on all six benchmarks in Table 9.
+Its average is 63.25, an absolute gain of 0.51% over 2ndMatch.
+
+13
+
+Table 7. Looped-DiT B/16 at 10% and 20% structured parameter pruning. Average is the unweighted mean of six benchmarks; bold
+marks the best pruning score within a configuration.
+Alignment
+Method
+
+GenEval
+
+DPG
+
+Reasoning and spatial
+TIIF
+
+PRISM
+
+Overall
+
+CoRe
+
+Spatial
+
+Average
+
+53.67
+49.50
+49.88
+50.09
+51.25
+51.95
+53.24
+51.85
+52.36
+55.34
+
+64.61
+63.45
+64.42
+64.04
+64.49
+64.98
+65.43
+64.79
+65.55
+65.52
+
+72.32
+68.05
+68.90
+68.86
+69.48
+69.26
+71.32
+70.81
+70.80
+72.17
+
+48.33
+44.07
+41.37
+41.99
+40.63
+51.50
+50.59
+46.27
+52.87
+
+63.52
+62.07
+57.11
+59.76
+60.05
+64.32
+65.33
+64.04
+65.21
+
+64.84
+63.68
+56.86
+61.57
+61.29
+67.07
+68.85
+65.34
+70.65
+
+Looped-DiT B/16 (nℓ = 4) — 10% parameter pruning
+Dense
+Wanda-sp (ICLR’24)
+SlimGPT (NeurIPS’24)
+MosaicDiff (ICCV’25)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+EcoDiff (ICLR’26)
+PPCL (CVPR’26)
+MobileWan (NeurIPS’26)
+L OOP P RUNE
+
+86.06
+78.89
+83.18
+82.06
+83.75
+83.44
+86.86
+86.08
+84.69
+86.21
+
+86.98
+85.19
+85.35
+85.40
+86.03
+84.79
+86.28
+86.52
+86.44
+87.40
+
+76.14
+72.44
+72.55
+72.09
+73.26
+73.38
+75.42
+74.13
+75.13
+76.13
+
+66.49
+58.86
+57.99
+59.46
+58.09
+57.02
+60.69
+61.46
+60.64
+62.41
+
+Looped-DiT B/16 (nℓ = 4) — 20% parameter pruning
+Wanda-sp (ICLR’24)
+SlimGPT (NeurIPS’24)
+MosaicDiff (ICCV’25)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+EcoDiff (ICLR’26)
+PPCL (CVPR’26)
+MobileWan (NeurIPS’26)
+L OOP P RUNE
+
+77.86
+76.22
+62.91
+74.33
+75.08
+77.37
+83.12
+76.24
+87.51
+
+81.39
+81.92
+75.91
+79.84
+78.21
+84.86
+85.55
+84.50
+85.74
+
+70.12
+68.65
+59.22
+65.75
+66.06
+72.61
+74.04
+69.94
+74.11
+
+47.83
+49.14
+44.66
+47.79
+47.71
+51.78
+54.48
+51.08
+58.44
+
+Table 8. Unstructured pruning results for Looped-DiT B/16 and B/32. Average is the unweighted mean of six benchmarks; bold marks
+the best pruning score within a configuration.
+Alignment
+Method
+
+GenEval
+
+DPG
+
+Reasoning and spatial
+PRISM
+
+CoRe
+
+Spatial
+
+Average
+
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+
+Looped-DiT B/16 (nℓ = 4) — 40% weight sparsity
+86.06
+86.98
+76.14
+66.49
+84.52
+86.21
+74.26
+61.06
+83.06
+85.96
+74.38
+62.84
+83.18
+85.68
+74.13
+63.04
+83.46
+85.92
+74.73
+62.89
+84.33
+86.54
+75.26
+64.02
+86.77
+86.71
+75.67
+64.10
+
+53.67
+52.91
+52.04
+52.30
+51.87
+52.14
+52.92
+
+64.61
+64.19
+65.02
+64.98
+65.28
+65.19
+65.46
+
+72.32
+70.53
+70.55
+70.55
+70.69
+71.25
+71.94
+
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+
+Looped-DiT B/16 (nℓ = 4) — 60% weight sparsity
+13.29
+53.31
+42.40
+18.76
+44.39
+68.33
+56.85
+33.19
+48.26
+69.75
+58.00
+34.92
+56.54
+72.93
+62.03
+35.64
+78.74
+82.23
+68.76
+47.81
+82.71
+83.71
+72.50
+52.46
+
+26.57
+30.00
+30.69
+32.19
+45.16
+48.98
+
+43.89
+53.52
+54.03
+58.18
+63.35
+64.49
+
+33.04
+47.71
+49.27
+52.92
+64.34
+67.47
+
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+
+Looped-DiT B/32 (nℓ = 4) — 50% weight sparsity
+84.49
+85.21
+71.95
+53.53
+79.19
+82.77
+69.78
+49.98
+79.59
+83.00
+69.98
+49.33
+79.49
+83.02
+69.23
+49.79
+78.74
+82.63
+70.19
+49.69
+81.92
+83.81
+70.92
+50.11
+81.42
+83.98
+70.97
+50.10
+
+44.79
+42.94
+43.06
+42.95
+42.68
+44.34
+44.88
+
+63.80
+62.86
+63.77
+63.59
+63.19
+64.07
+64.07
+
+67.30
+64.59
+64.79
+64.68
+64.52
+65.86
+65.90
+
+14
+
+TIIF
+
+Overall
+
+Table 9. Looped-DiT B/32 at 2:4 semi-structured pruning. Average is the unweighted mean of six benchmarks; bold marks the best
+pruning score within a configuration.
+Alignment
+Method
+
+GenEval
+
+DPG
+
+Reasoning and spatial
+TIIF
+
+PRISM
+
+Overall
+
+CoRe
+
+Spatial
+
+Average
+
+44.79
+35.08
+39.04
+39.64
+38.77
+41.45
+41.58
+
+63.80
+59.88
+62.32
+61.82
+61.76
+62.46
+62.59
+
+67.30
+54.61
+60.73
+60.81
+60.46
+62.74
+63.25
+
+Looped-DiT B/32 (nℓ = 4) — 2:4 weight sparsity
+Dense
+Wanda (ICLR’24)
+SparseGPT (ICML’23)
+OBS-Diff (ICLR’26)
+Importance-aware OBS (NeurIPS’26)
+2ndMatch (CVPR’26)
+L OOP P RUNE
+
+84.49
+58.74
+73.53
+73.63
+73.23
+77.76
+79.44
+
+85.21
+74.03
+80.07
+79.53
+78.55
+81.46
+81.70
+
+71.95
+64.63
+66.96
+67.38
+66.84
+68.72
+69.26
+
+53.53
+35.29
+42.46
+42.83
+43.60
+44.61
+44.92
+
+Table 10. SDXSv3 results across three pruning formats. Average is the unweighted mean of six benchmarks; bold marks the best pruning
+score within a configuration.
+Method
+
+GenEval
+
+DPG
+
+TIIF
+
+PRISM
+
+CoRe
+
+Spatial
+
+Average
+
+Dense
+
+26.35
+
+63.57
+
+50.09
+
+40.36
+
+29.98
+
+51.71
+
+43.67
+
+34.71
+35.90
+32.92
+36.21
+35.40
+34.46
+37.22
+37.44
+37.50
+
+29.19
+29.47
+27.32
+29.97
+28.79
+29.85
+28.84
+28.15
+30.00
+
+51.33
+51.45
+48.23
+51.45
+51.27
+50.50
+50.60
+49.57
+51.91
+
+41.63
+42.44
+39.54
+42.50
+41.44
+41.12
+41.54
+41.19
+42.89
+
+Wanda-sp
+SlimGPT
+MosaicDiff
+OBS-Diff
+Importance-aware OBS
+EcoDiff
+PPCL
+MobileWan
+L OOP P RUNE
+
+23.02
+24.08
+22.91
+24.00
+23.13
+22.93
+24.63
+23.11
+25.01
+
+30% structured pruning
+64.45
+47.06
+65.54
+48.19
+60.81
+45.07
+65.66
+47.71
+63.10
+46.91
+60.34
+48.67
+60.21
+47.76
+61.28
+47.58
+63.50
+49.41
+
+Wanda
+SparseGPT
+OBS-Diff
+Importance-aware OBS
+2ndMatch
+L OOP P RUNE
+
+8.14
+20.98
+21.29
+22.22
+24.16
+24.40
+
+2:4 semi-structured pruning
+38.99
+36.80
+59.24
+47.36
+59.71
+48.02
+58.62
+47.81
+60.68
+48.65
+61.21
+49.21
+
+21.66
+35.63
+35.34
+35.34
+35.33
+37.48
+
+13.95
+26.87
+26.47
+26.40
+29.44
+28.89
+
+24.05
+49.21
+49.54
+48.99
+51.33
+51.33
+
+23.93
+39.88
+40.06
+39.90
+41.60
+42.09
+
+Wanda
+SparseGPT
+OBS-Diff
+Importance-aware OBS
+2ndMatch
+L OOP P RUNE
+
+3.02
+21.38
+21.88
+21.41
+23.61
+23.99
+
+60% unstructured pruning
+34.04
+30.89
+58.32
+47.08
+58.53
+47.37
+58.29
+47.72
+62.71
+49.07
+62.99
+49.45
+
+18.49
+34.68
+35.20
+34.21
+36.06
+37.51
+
+10.70
+24.79
+25.33
+25.53
+29.72
+28.91
+
+23.60
+48.86
+49.67
+49.20
+52.86
+52.53
+
+20.12
+39.18
+39.67
+39.39
+42.34
+42.56
+
+Table 11. Looped-DiT B/32 at 30% structured and 60% unstructured pruning. Average is the unweighted mean of six benchmarks;
+bold marks the best pruning score within a configuration.
+Method
+
+GenEval
+
+DPG
+
+TIIF
+
+PRISM
+
+CoRe
+
+Spatial
+
+Average
+
+Dense
+
+84.49
+
+85.21
+
+71.95
+
+53.53
+
+44.79
+
+63.80
+
+67.30
+
+Wanda-sp
+SlimGPT
+MosaicDiff
+OBS-Diff
+Importance-aware OBS
+EcoDiff
+PPCL
+MobileWan
+L OOP P RUNE
+
+7.66
+76.08
+61.87
+75.93
+74.95
+70.32
+61.47
+45.85
+82.70
+
+30% structured pruning
+60.61
+34.42
+81.16
+67.80
+78.58
+63.95
+80.32
+67.76
+80.21
+67.25
+80.64
+68.14
+75.87
+64.46
+75.78
+61.36
+82.04
+70.17
+
+20.03
+42.38
+37.62
+44.47
+42.44
+38.64
+35.96
+33.11
+47.84
+
+24.31
+39.14
+38.73
+38.86
+38.69
+42.00
+36.89
+34.19
+43.41
+
+50.91
+62.46
+60.67
+62.24
+62.54
+62.28
+58.79
+57.91
+63.07
+
+32.99
+61.50
+56.90
+61.60
+61.01
+60.34
+55.57
+51.37
+64.87
+
+Wanda
+SparseGPT
+OBS-Diff
+Importance-aware OBS
+2ndMatch
+L OOP P RUNE
+
+51.05
+71.88
+71.82
+71.13
+78.02
+79.23
+
+60% unstructured pruning
+76.55
+60.44
+79.24
+66.77
+79.74
+67.40
+79.71
+67.52
+81.74
+69.10
+82.03
+69.56
+
+37.76
+42.36
+42.02
+41.69
+44.44
+44.79
+
+32.67
+40.05
+39.78
+38.38
+42.34
+42.31
+
+59.33
+62.46
+61.51
+61.20
+62.69
+63.01
+
+52.96
+60.46
+60.38
+59.94
+63.06
+63.49
+
+15
+
+Table 12. Surjo-Image-Preview at 30% structured and 60% unstructured pruning. Average is the unweighted mean of six benchmarks;
+bold marks the best pruning score within a configuration.
+Method
+
+GenEval
+
+Dense
+
+32.92
+
+DPG
+
+TIIF
+
+PRISM
+
+CoRe
+
+Spatial
+
+Average
+
+73.77
+
+52.33
+
+46.09
+
+34.23
+
+52.93
+
+48.71
+
+7.43
+21.99
+24.54
+22.05
+23.35
+30.60
+30.07
+24.61
+30.81
+
+3.99
+19.63
+19.05
+17.80
+19.94
+26.56
+24.78
+22.98
+27.88
+
+5.22
+38.20
+40.57
+38.59
+42.37
+47.37
+46.34
+35.92
+47.51
+
+9.63
+31.69
+32.07
+30.97
+33.34
+39.40
+38.34
+31.92
+40.11
+
+27.88
+31.17
+31.24
+32.07
+27.27
+34.41
+
+20.92
+24.78
+24.95
+26.81
+23.03
+27.11
+
+40.45
+46.38
+46.36
+46.07
+43.33
+47.82
+
+33.43
+38.38
+38.77
+39.13
+35.61
+40.41
+
+Wanda-sp
+SlimGPT
+MosaicDiff
+OBS-Diff
+Importance-aware OBS
+EcoDiff
+PPCL
+MobileWan
+L OOP P RUNE
+
+0.83
+13.58
+12.86
+13.19
+15.22
+19.00
+19.08
+13.52
+20.58
+
+30% structured pruning
+18.20
+22.09
+56.50
+40.24
+56.19
+39.23
+55.20
+39.00
+58.18
+40.96
+65.99
+46.89
+63.03
+46.74
+54.54
+39.93
+65.96
+47.94
+
+Wanda
+SparseGPT
+OBS-Diff
+Importance-aware OBS
+2ndMatch
+L OOP P RUNE
+
+13.40
+19.23
+19.81
+19.59
+18.18
+20.46
+
+60% unstructured pruning
+55.37
+42.57
+63.86
+44.85
+64.86
+45.39
+64.83
+45.37
+59.82
+42.03
+65.95
+46.68
+
+16
+
+G
+
+Qualitative Evaluation
+
+G.1
+
+Generated Images of the Observation Controls
+Dense
+
+Initializer
+
+Output only
+
+LoopPrune
+
+(a)
+
+(b)
+
+Figure 12. Recovery restores visual details after pruning under a matched update budget. Two selected held-out prompts compare
+Dense, the pruned initializer, output-only recovery, and LoopPrune. Both recovery variants compute 208 updates, and all models use the
+same noise per prompt. LoopPrune retains two grazing sheep and the hillside village in (a), and shows distinct leaves and a clear vase in
+(b).
+
+G.2
+
+Comparison with Pruning Baselines
+Dense
+
+EcoDiff
+
+PPCL
+
+SlimGPT
+
+OBS-Diff
+
+LoopPrune
+
+(a)
+
+(b)
+
+(c)
+
+Figure 13. Qualitative comparison at 30% structured pruning on Looped-DiT B/16. Three selected DPG-Bench prompts describe (a) a
+beach frisbee scene, (b) a surfer against a city skyline, and (c) colored geometric shapes. For each prompt, all methods use the same initial
+noise and sampling settings. LoopPrune more closely preserves the subject layout and key details of the dense model in these examples.
+
+17
+
+

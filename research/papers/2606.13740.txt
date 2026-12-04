@@ -1,0 +1,2676 @@
+Efficient On-Device Diffusion LLM Inference
+with Mobile NPU
+Tuowei Wang∗
+
+Yanfan Sun∗
+
+Ju Ren†
+
+Tsinghua University
+China
+
+Beihang University
+China
+
+Tsinghua University
+China
+Llama CPU
+
+100
+
+Diffusion large language models (dLLMs) accelerate generation by denoising multiple tokens in parallel, making them
+attractive for latency-sensitive mobile inference. However,
+repeated denoising introduces substantial computation on
+smartphones. Mobile neural processing units (NPUs) offer
+high-throughput dense matrix computation, but efficiently
+exploiting them remains challenging: token commitment
+shrinks per-block effective workloads, token revision complicates KV cache reuse, and limited NPU-visible address
+space incurs costly remapping and data transfer overheads.
+In this paper, we propose llada.cpp, the first NPU-aware
+inference framework for accelerating dLLMs on smartphones.
+llada.cpp aligns block-wise dLLM inference with the execution characteristics of mobile NPUs through three techniques.
+(1) Multi-Block Speculative Decoding fills the shrinking workload in late-stage current-block decoding with speculative
+future-block tokens. (2) Dual-Path Progressive Revision keeps
+committed tokens revisable until stable and refreshes unstable tokens through a CPU-side path without stalling dense
+NPU execution. (3) Swap-Optimized Memory Runtime compacts NPU-visible address layouts and overlaps data staging
+with NPU computation to reduce remapping and transfer
+overheads. We implement llada.cpp as an end-to-end framework and evaluate it across diverse hardware platforms and
+dLLM workloads. llada.cpp reduces LLaDA-8B generation
+latency by 17×-42× over the CPU baseline with prefix KV
+cache reuse, while preserving generation quality.
+
+1
+
+Speedup(x)
+
+arXiv:2606.13740v1 [cs.LG] 11 Jun 2026
+
+Abstract
+30
+
+Llama NPU
+17x 21x
+
+19x
+
+1
+
+1x
+
+1x
+
+GSM8K
+
+BoolQ
+
+40x
+
+23x
+
+16x 20x
+
+20x
+10x
+
+10
+3
+
+llada.cpp
+
+42x
+
+38x
+13x
+
+LLaDA CPU
+
+1x
+
+ARC-C
+
+1x
+
+HellaSwag
+
+Dataset
+
+Figure 1. End-to-end generation speedup for 128-token outputs on the OnePlus Ace5 Pro with the SM8750 SoC.
+and update multiple token positions in parallel. To make
+this iterative process practical for long-sequence serving,
+existing systems often adopt block-wise decoding [4], where
+the output sequence is partitioned into consecutive blocks
+(e.g., 32 tokens). Blocks are decoded sequentially from left to
+right to enable prefix key-value (KV) cache reuse, while tokens within each block are updated in parallel through iterative denoising. This non-autoregressive formulation exposes
+sequence-level parallelism and shifts the latency bottleneck
+from output length to the number of denoising steps.
+Although dLLMs reduce token-level sequential dependencies, they introduce a new performance bottleneck: repeated
+parallel computation. A dLLM typically performs multiple
+denoising iterations, each requiring expensive transformer
+computation over the full sequence. Moreover, because dLLM
+iterations repeatedly revise token states, reusing the KV
+cache across iterations within a block becomes difficult. On
+resource-constrained mobile devices such as smartphones,
+this repeated parallel computation can impose substantial
+computational burden. As shown in Figure 1, such overhead
+can offset the benefits of dLLM over autoregressive decoding.
+In this paper, we identify a key architectural opportunity:
+the parallel decoding nature of dLLMs aligns well with the
+tensor-computation capability of modern mobile neural processing units (NPUs) [26, 34]. Mobile NPUs are designed to
+execute dense tensor operations with high throughput and
+energy efficiency. For example, Qualcomm reports that the
+Hexagon NPU in Snapdragon X Elite delivers up to 45 TOPS
+INT8 performance [29]. While autoregressive decoding exposes limited parallelism at each generation step, block-wise
+dLLM inference naturally creates large parallel workloads
+within each block and across denoising iterations. This observation creates a new opportunity for on-device acceleration:
+by rethinking dLLM inference around the execution characteristics of mobile NPUs, we can convert the repeated parallel
+computation of dLLMs from a liability into an advantage.
+
+Introduction
+
+Large language models (LLMs) are becoming a core interface
+for mobile computing, enabling applications such as personalized assistants [24, 38], multimodal interaction [10, 45],
+and context-aware automation [22, 40]. Despite their success, LLM inference remains dominated by autoregressive
+decoding [37], which generates outputs token by token and
+therefore incurs latency that scales with output length. On
+mobile devices, this latency pressure is exacerbated by limited memory bandwidth and strict power budgets, impeding
+the development of interactive LLM applications.
+Recent diffusion large language models (dLLMs) [5, 21, 27]
+offer a promising alternative. Instead of generating tokens
+one by one, dLLMs iteratively denoise a masked sequence
+∗ These authors contributed equally to this work.
+† Corresponding author: renju@tsinghua.edu.cn
+
+1
+
+However, efficiently realizing dLLM inference on smartphones requires more than naive NPU offloading. Although
+mobile NPUs are well suited for dense tensor operations, they
+favor static, regular, and shape-stable execution, whereas
+block-wise dLLM inference is inherently dynamic. This mismatch manifests at three levels: (1) At the token-commit
+level, as denoising leaves fewer masked tokens in each block,
+the effective workload shrinks, making late-stage NPU forwards poorly amortized. (2) At the token-revision level,
+committed tokens may still require revision as more context becomes available, introducing sparse and irregular KV
+cache updates. (3) At the memory-access level, the working
+set of dLLM inference often exceeds the limited NPU-visible
+address space, forcing frequent data swaps with system memory and incurring costly mapping and transfer overheads.
+To address these challenges, we propose llada.cpp, the
+first NPU-aware inference framework for accelerating dLLMs
+on smartphones. The key idea of llada.cpp is to align the parallel decoding nature of dLLMs with the powerful tensor computation capabilities of mobile NPUs, translating improved
+hardware utilization into lower generation latency. Specifically, llada.cpp introduces three key components:
+(1) Multi-Block Speculative Decoding improves NPU utilization during the later stages of denoising. llada.cpp speculatively incorporates tokens from future blocks to maintain
+sufficient parallel workload, while preserving the original
+commitment order through block-wise acceptance.
+(2) Dual-Path Progressive Revision enables efficient token
+revision without disrupting dense NPU execution. llada.cpp
+uses a fine-grained algorithm to identify tokens that require
+revision and offloads the corresponding updates and logits
+computation to specialized CPU-side kernels.
+(3) Swap-Optimized Memory Runtime targets the memoryaccess bottleneck caused by the limited NPU-visible address
+space. llada.cpp uses graph-level lifetime and access-order
+information to build compact VA layouts, reducing fragmentation and remapping overhead, and pipelines data staging
+with NPU execution to hide data-movement latency.
+We implement llada.cpp as an end-to-end framework and
+evaluate it on diverse hardware platforms and dLLM workloads. llada.cpp reduces LLaDA-8B end-to-end latency by
+17×-42× over the CPU baseline with prefix KV cache reuse,
+while preserving generation quality. Notably, llada.cpp achieves
+up to 3.9× speedup for LLaDA-8B over an equal-size autoregressive model, highlighting the advantage of diffusion
+parallel generation on mobile devices.
+In summary, this paper makes the following contributions:
+
+• We identify the mismatch between static mobile NPU
+execution and dynamic block-wise dLLM inference,
+and characterize three key challenges in token commitment, token revision, and memory access.
+2
+
+prefill tokens
+
+decode tokens
+
+(a) Autoregressive LLM
+sequential decoding
+t=0
+t=1
+t=2
+
+A cat sat
++1 token
+A cat sat on
++1 token
+A cat sat on the
+
+masked tokens
+(b) Diffusion LLM
+parallel denoising
+
+t=0
+t=1
+t=2
+
+A cat sat ? ? ? ?
++2 tokens
+A cat sat on ? mat ?
++2 tokens
+A cat sat on the mat .
+
+latency grows with output length latency grows with denoising steps
+(c) Block-wise Diffusion LLM
+sequential decoding across blocks, parallel denoising within blocks
+…
+t = 0 A cat sat on the mat
+? ? ?
+? ? ?
+current
+future
+completed
+block
+block
+block
+(reused as KV cache)
++1 token
+…
+? It ?
+? ? ?
+t = 1 A cat sat on the mat
++2 tokens
+…
+. It was
+? ? ?
+t = 2 A cat sat on the mat
+trade-off between KV cache reuse and generation efficiency
+
+Figure 2. Comparison of decoding paradigms: (a) autoregressive, (b) diffusion, and (c) block-wise diffusion LLM decoding.
+• We propose llada.cpp, the first NPU-aware inference framework for accelerating dLLMs on smartphones, combining algorithmic and system-level optimizations across the NPU, CPU, and system memory.
+• We evaluate llada.cpp across diverse hardware platforms and dLLM workloads, showing that it effectively
+translates dLLM parallelism into lower smartphone
+latency than autoregressive and CPU-only baselines.
+
+2
+
+Background and Motivation
+
+2.1
+
+Diffusion Large Language Model
+
+Autoregressive large language models (LLMs) generate text
+in a strictly left-to-right manner, where each decoding step
+predicts only the next token conditioned on previously generated tokens. This paradigm has become the dominant generation approach in current LLMs and naturally supports
+incremental decoding with KV cache reuse. However, its sequential dependency exposes limited token-level parallelism.
+As a result, even with token-level optimizations, generation
+latency remains fundamentally tied to the output length.
+Diffusion large language models (dLLMs) provide an alternative to autoregressive generation. As shown in Figure 2(b),
+they generate text by iteratively denoising masked token
+sequences rather than producing tokens one at a time. At
+each step, the model predicts unresolved positions in parallel
+and updates a confidence-selected subset, gradually refining the sequence into the final output. This shifts latency
+from output length to the number of denoising steps, while
+converting token-wise decoding into sequence-wise matrix
+workloads that better utilize accelerators and reduce generation overhead. These properties make dLLMs particularly
+attractive for latency-sensitive scenarios on mobile devices.
+Block-Wise Decoding. A key limitation of vanilla dLLM
+decoding is the lack of effective KV cache reuse. Since the
+
+Table 1. Accuracy impact of block-wise decoding. The baseline follows vanilla dLLM decoding, which repeatedly denoises the entire growing sequence, while block-wise decoding reuses the prefix KV cache from completed blocks.
+
+GSM8K
+BoolQ
+ARC-C
+HellaSwag
+
+78 / 200 (39.0%)
+165 / 200 (82.5%)
+168 / 200 (84.0%)
+102 / 200 (51.0%)
+
+65 / 200 (32.5%)
+157 / 200 (78.5%)
+161 / 200 (80.5%)
+93 / 200 (46.5%)
+
+10
+7
+
+-6.5
+-4.0
+-3.5
+-4.5
+
+CPU latency
+
+NPU latency
+
+Speedup
+
+32
+64
+128
+
+4239.6 ms
+7728.4 ms
+14758.7 ms
+
+478.1 ms
+861.6 ms
+1531.6 ms
+
+8.87×
+8.97×
+9.64×
+
+NPU
+
+20
+
+3
+4
+
+32
+
+64
+96
+Tokens
+
+128
+
+0
+
+1
+
+2
+
+4
+8
+16
+Group size
+
+32
+
+Figure 3. Single FFN down projection matrix multiplication
+latency on the SM8750 SoC. (a) Measured latency with 4 to
+128 tokens on the CPU, GPU, and NPU. (b) Measured latency
+for processing the same 32 active tokens as sparse groups of
+different sizes on the CPU and NPU.
+employ dedicated datapaths to execute dense tensor operations efficiently [7]. As shown in Table 2, NPUs exhibit
+clear performance advantages over CPUs on regular LLaDA
+denoising workloads such as matrix multiplication.
+Key Insight. In this work, we observe that block-wise dLLM
+decoding naturally exposes a computation unit that aligns
+well with the execution model of mobile NPUs. Autoregressive decoding typically advances only one token per step,
+leading to small matrix shapes and low NPU utilization. In
+contrast, a dLLM block contains multiple token positions
+that are denoised together and can be viewed as a small token batch. This allows block-wise denoising to be mapped to
+dense matrix workloads on the NPU. Since mobile NPUs are
+often idle during conventional LLM inference, such mapping
+enables dLLM generation to exploit near-free additional compute capacity, improving generation efficiency while largely
+hiding the extra computation of parallel denoising.
+Despite this opportunity, effectively exploiting mobile
+NPUs requires understanding their computation and memory characteristics. Through comprehensive evaluations, our
+analysis identifies the following four key properties:
+(1) Stage Matrix Performance. On the computation side,
+mobile NPUs derive most of their throughput from fixed-size
+tiled matrix engines, such as systolic arrays, which operate
+on hardware-preferred tile shapes. When tensor dimensions
+are smaller than the tile size or not divisible by it, the NPU
+compiler inserts internal padding to form aligned tiles, and
+these padded elements still consume matrix-engine cycles.
+Consequently, matrix-multiplication latency exhibits a stagelike pattern rather than scaling smoothly with tensor size.
+As shown in Figure 3(a), latency remains nearly constant
+within the same tile-aligned range, but increases abruptly
+once the tensor shape crosses a tile boundary.
+(2) Weak Vector Support. Beyond tiled matrix computation,
+mobile NPUs provide much weaker support for irregular or
+vector-style operations. While NPUs excel at matrix multiplication through dedicated matrix engines, their generalpurpose vector units typically offer much lower compute
+
+model repeatedly denoises a sequence whose token states
+may change across iterations, cached KV states can quickly
+become stale, forcing the runtime to recompute attention
+states over a large portion of the sequence. Block-wise decoding addresses this issue and makes dLLM generation more
+practical for long sequences. As illustrated in Figure 2(c),
+instead of repeatedly denoising the entire growing sequence,
+the output is divided into consecutive blocks. Blocks are
+decoded from left to right, while tokens within the current
+block are denoised in parallel over multiple steps. This structure localizes repeated computation and enables KV cache
+reuse across block boundaries. Therefore, block-wise decoding retains intra-block diffusion parallelism while imposing
+a structured left-to-right workflow across blocks.
+KV Cache Refresh. While block-wise decoding enables
+KV cache reuse across completed blocks, KV states within
+the current block remain inherently dynamic. Unlike autoregressive decoding, where generated tokens become fixed
+once appended to the prefix, dLLM decoding repeatedly refines masked tokens over multiple denoising steps. As token
+identities change, the corresponding KV states computed in
+earlier steps may become stale. Table 1 shows that reusing
+such stale KV cache entries can make attention operate on
+outdated representations, causing the model to condition
+on inconsistent context and degrading generation quality.
+Therefore, determining when and how to refresh KV cache
+becomes a key design problem for practical dLLM systems.
+2.2
+
+CPU
+
+5
+1
+
+Table 2. Latency of one LLaDA-8B denoising step pass with
+32-128 active tokens on the CPU and NPU.
+Token work
+
+(b) Sparse grouping
+50
+40
+
+Δ
+
+Vanilla dLLM decoding Block-Wise Decoding
+
+(a) Dense FFN latency
+CPU GPU NPU
+
+50
+
+Latency (ms)
+
+Dataset
+
+100
+
+Opportunity: Mobile Neural Processing Unit
+
+Modern mobile devices increasingly integrate neural processing units (NPUs) as first-class compute engines for ondevice deep learning inference. Unlike CPUs, which provide
+lightweight and flexible computation for control-intensive
+tasks, and GPUs, which are primarily optimized for graphics
+rendering and often incur high-cost synchronization, NPUs
+3
+
+…
+…
+
+CPU
+CPU VA
+MMU
+
+NPU
+NPU VA
+MMU
+NPU PA
+SystemMMU
+System PA
+System PA
+Bus
+System PA
+External Memory
+…
+buf 1
+buf 2
+buf N
+
+40
+19.4
+
+20
+
+34.5
+
+31.5
+
+80
+
+1
+
+2
+3
+4
+5
+6
+7
+Remaining masked-token threshold
+
+8
+
+(b) Commitment reliability
+Conf. < 0.9
+Tokens/step
+
+40
+
+Case 1
+Case 2
+
+0.50
+
+0.60
+
+0.65 0.75 0.80 0.85
+Commit threshold
+
+(c) Redundant decisions
+used
+skipped
+
+0.90
+
+0
+
+55
+
+Case 4
+
+39
+
+Case 5
+
+38
+
+0
+
+0.95
+
+71
+
+42
+
+40
+
+10
+
+5
+
+Case 3
+
+Latency (ms)
+
+37.1
+
+4.8
+
+0
+
+throughput and memory bandwidth. As shown in Figure 3(b),
+vector-style and irregular operations achieve much lower
+efficiency on the NPU than dense tiled matrix kernels. This
+motivates a computation split that offloads dense matrix
+operations to the NPU while leaving irregular control and
+vector-heavy operations to the CPU.
+(3) Specialized Memory Layout. On the memory side, mobile NPUs rely on specialized data layouts to sustain high
+matrix throughput. Their matrix engines consume activations and weights in hardware-specific tiled formats. As
+shown in Figure 4, the FP16 path uses 32×32 matrix tiles with
+hardware-expected internal ordering, including tile-level
+inner-product order and row shuffling. Since CPU-oriented
+tensor layouts are incompatible with the formats directly
+consumed by NPU matrix engines, additional layout conversion is required, introducing non-trivial runtime overhead.
+(4) Limited Virtual Address. In addition to layout constraints, mobile NPUs access shared buffers with the CPU
+through a constrained virtual memory mechanism. Before a
+buffer can be consumed by an NPU kernel, it must be registered and mapped into the NPU virtual address space. This
+address space is limited by session-level address windows,
+mapper entries, alignment requirements, and fragmentation.
+As a result, frequent buffer allocation or remapping can introduce noticeable latency and may even cause mapping
+failures under memory pressure. Efficient NPU-backed execution therefore requires stable buffer reuse and careful
+management of the limited NPU virtual address space.
+
+28.6
+
+11.3
+
+0
+
+Figure 4. NPU memory characteristics: (a) FP16 HMX tile
+layout and (b) CPU-NPU system with shared memory.
+
+25.4
+
+tokens/step
+
+32 34 36 38 … 56 58 60 62
+33 35 37 39 57 59 61 63
+
+(a) Tail windows
+Tail steps (%)
+
+0 2 4 6 … 24 26 28 30
+1 3 5 7
+25 27 29 31
+
+(b) Virtual Address
+4GB space
+0x0000_0000
+0xFFFF_FFFF
+workspace buf 1 buf 2 … buf N
+
+Conf. < 0.9 (%)
+
+32 rows
+
+2 rows
+
+(a) Memory Layout
+32x32 tile
+32 cols
+
+50
+Decision share (%)
+
+100
+
+(d) Mapping spikes
+
+20
+mmap triggered
+
+10
+5
+2
+1
+0
+
+4
+
+8
+
+12
+
+16
+Layer
+
+20
+
+24
+
+28
+
+31
+
+Challenges: Static NPUs Meet Dynamic dLLMs
+
+Figure 5. Dynamic behavior of block-wise dLLM inference
+on mobile NPUs. (a) Share of denoising steps in which the
+current block has only a small number of remaining masked
+tokens. (b) For different commit thresholds, the number of
+tokens committed per step and the fraction of committed
+tokens whose confidence remains below 0.9 after all tokens
+in the block are committed. (c) Share of output decisions that
+are still evaluated and the share that can be skipped after
+positions become stable. (d) Per-layer FFN operator latency,
+showing spikes when buffer mappings are triggered to make
+weights visible in the NPU address space.
+
+Despite the natural alignment between parallel decoding
+of dLLMs and the tensor computation capability of mobile
+NPUs, efficient dLLM inference requires more than simply
+mapping parallel tensor computation onto the hardware. The
+core challenge of llada.cpp lies in the mismatch between
+the static execution model of mobile NPUs and the dynamic
+behavior of dLLM inference. Mobile NPUs are optimized for
+regular, dense, and shape-stable tensor computation, whose
+efficiency relies on fixed tile granularity, contiguous data layouts, and predictable memory access. In contrast, block-wise
+
+dLLM inference continuously changes the active token set,
+reusable KV states, and accessed data regions across denoising steps. This mismatch manifests in three dimensions:
+(1) Token-Commit Level. In block-wise decoding, tokens in
+the current block are progressively committed as denoising
+proceeds. Early in decoding, many masked tokens remain active, providing sufficient parallel workload for each NPU forward pass. Later, however, the number of remaining masked
+tokens decreases, reducing the effective computation per
+
+2.3
+
+4
+
+dLLM block-wise decoding
+
+forward pass and leaving the NPU underutilized. Figure 5(a)
+shows that this low-workload tail appears across many denoising steps, exposing little useful token work while still
+occupying NPU execution slots.
+(2) Token-Revision Level. Block-wise decoding must decide when a predicted token can be exposed to later computation, but an early decision made under incomplete intrablock context is not necessarily reliable. Figure 5(b) quantifies
+this tension with a single commit threshold: lowering the
+threshold commits more tokens per step, improving decoding progress, but after the whole block is committed, a larger
+fraction of those tokens still have confidence below 0.9. This
+means that treating every committed token as final prefix
+context can carry uncertain token states into later computation; the runtime should keep such low-confidence committed tokens revisable. At the same time, revision should not
+force the system to repeatedly recompute output decisions
+for positions that are already reliable. Figure 5(c) shows that
+many such decisions can be skipped, motivating a revision
+path that tracks uncertain tokens while avoiding redundant
+output projection and decision logic for stable positions.
+(3) Memory-Access Level. Mobile NPUs expose limited
+device-visible address space, which must accommodate model
+weights, the KV cache, activations, and temporary workspaces.
+dLLM inference repeatedly accesses and swaps among these
+data across denoising steps, amplifying the overhead of
+buffer mapping, data transfer, and replacement. As shown in
+Figure 5(d), a representative FFN operator becomes a latency
+spike when a buffer mapping is triggered, even though the
+same operator is short when the required buffers are already
+visible. Across one forward pass, only a small fraction of
+NPU operators trigger mapping, but their cumulative mapping time is large enough to enter the critical path. Such
+recurring memory-access overheads can substantially offset
+the latency reduction from NPU acceleration.
+
+3
+
+System Design
+
+3.1
+
+Overview of llada.cpp
+
+a
+
+completed
+b
+
+c
+
+?
+
+current
+?
+
+?
+
+?
+
+future
+?
+
+?
+
+1 Multi-Block Speculative Decoding
+2 Dual-Path NPU
+CPU
+Progressive Revision S1: Sliding
+S2: Lookahead
+d ? ? g ? ? + d e ? g ? i
+d e f g ? ?
+update
+DRAM 3 Swap-Optimized Memory Runtime
+d e f g ? ?
+
+compute logits
+
+Computational Graph
+A B C D
+long-lived short-lived
+
+prepare
+overlap
+transfer
+computation
+
+Figure 6. Overview of llada.cpp.
+
+NPU forward pass to maintain high hardware utilization.
+❷ Dual-Path Progressive Revision handles the dynamic
+token-revision process in the prefix context: it first identifies
+revisable tokens through fine-grained state tracking and then
+offloads their sparse KV cache refreshes and logits computation to a CPU-side path, keeping the NPU dedicated to dense
+denoising. ❸ Swap-Optimized Memory Runtime targets
+the dynamic memory-access process within the limited NPU
+address space: It uses graph-guided buffer mapping to compact fragmented tensors and reduce avoidable VA swaps,
+while pipelining mapping preparation, data transfer, and
+NPU execution to hide the latency of unavoidable swaps.
+3.2
+
+Multi-Block Speculative Decoding
+
+In standard block-wise decoding, although each forward
+pass performs global attention over the block, the number of
+masked tokens gradually decreases as denoising progresses.
+As a result, later decoding steps provide insufficient effective workload to fully utilize the NPU compute capacity. As
+depicted in Figure 7, llada.cpp dynamically incorporates a
+subset of tokens from subsequent blocks into current block
+decoding. By using future tokens as speculative work, this
+design increases the effective workload of each NPU forward
+pass while preserving the original decoding semantics.
+llada.cpp introduces a decoding window as the basic execution unit, defined as the token range included in each NPU
+forward pass. Unlike a block, which serves as the semantic
+unit for left-to-right commitment, a decoding window may
+extend beyond the current block to include tokens from future blocks. These future-block tokens are marked as draft:
+they record early denoising progress but neither update the
+prefix KV cache nor affect the commitment order. When a future block later becomes current, llada.cpp re-evaluates its
+draft tokens and accepts them only if they satisfy the commitment criterion. By decoupling execution from commitment,
+llada.cpp adapts the executed token range while preserving decoding semantics. Specifically, llada.cpp adapts the
+decoding window through two complementary strategies:
+Strategy #1: Continuous Sliding. llada.cpp first exploits
+a key property of block-wise diffusion decoding: token commitment within a block follows a left-to-right frontier rather
+
+We propose llada.cpp, the first NPU-aware inference framework for dLLMs on smartphones. llada.cpp follows a blockwise decoding workflow: it partitions the sequence into consecutive blocks and decodes them from left to right. Completed blocks are reused through the KV cache, while tokens
+in the current block are updated in parallel across denoising
+steps. Figure 6 presents the system overview.
+As analyzed in Section 2.3, efficient dLLM inference cannot be achieved by simply mapping tensor computation onto
+NPUs. To address the challenges, llada.cpp designs three
+key components: ❶ Multi-Block Speculative Decoding addresses the dynamic token-commit process within the current
+block: as the block approaches completion and the number
+of remaining masked tokens decreases, llada.cpp speculatively includes tokens from future blocks into the same
+5
+
+prefill tokens
+decode tokens
+inputs
+current !!
+t=0 a b c d
+? ? ? ?
+
+draft tokens
+future !!"#
+? ? ? ?
+
+masked tokens
+future !!"$
+? ? ? ?
+
+t=1 a
+
+b
+
+c
+
+d
+
+t=2 a
+
+b
+
+c
+
+d
+
+(a) Continuous Sliding
+decoding window
+? ? ?
+? ? ? ?
+?
+draft token
+e f g ?
+i ? ? ?
+?
+
+t=3 a
+
+b
+
+c
+
+d
+
+e
+
+t=4 a
+
+b
+
+c
+
+d
+
+e
+
+t=1 a
+
+b
+
+t=2 a
+
+b
+
+(b) Adaptive Lookahead low effective workload
+c d
+e f g h
+i j k ?
+? ? ? ?
+increase window size
+g
+c d
+e f
+h
+i j k ?
+m ? ? ?
+
+t=3 a
+
+b
+
+c
+
+d
+
+e
+
+f
+
+g
+
+h
+
+i
+
+t=4 a
+
+b
+
+c
+
+d
+
+e
+
+f
+
+g
+
+h
+
+i
+
+e
+
+g h
+accepted
+f g h
+f
+
+i
+
+?
+
+j
+
+i
+
+j
+
+k
+
+?
+?
+fixed
+?
+?
+
+j
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+?
+
+k l
+m n
+accepted
+j k l
+m n
+
+o
+
+?
+
+o
+
+?
+
+discussed in Section 2.2, NPU forward latency grows stepwise rather than linearly with the number of participating
+tokens. Particularly, larger token batches better amortize
+fixed overheads from data transfers, kernel launches, and
+buffer allocation, allowing extra future-block tokens to improve NPU utilization with limited marginal latency.
+Based on this observation, llada.cpp converts otherwise
+wasted compute capacity in late-stage decoding into useful
+speculative work for future blocks. When only a few masked
+tokens remain in the current block, each forward pass still
+pays fixed scheduling, data movement, and kernel execution
+costs, but exposes too little effective parallel work. llada.cpp
+therefore expands the decoding window to include the next
+block and, when resources allow, additional future blocks
+in the same forward pass. These future-block tokens reuse
+the already paid NPU execution overhead for early denoising, increasing the effective workload per forward pass and
+making the available computation more productive.
+llada.cpp uses an adaptive policy to determine when to
+expand the decoding window and how many future tokens
+to include. At each denoising step, it counts the remaining
+masked tokens in the current block. When this count drops
+below a threshold, the block is considered to have entered the
+late decoding stage, triggering lookahead. llada.cpp then
+greedily appends future-block tokens according to an offlineprofiled NPU latency table, which captures the stepwise NPU
+latency buckets. This allows the runtime to estimate how
+many extra tokens can be added before crossing into the
+next bucket and incurring noticeable marginal latency. A
+candidate expansion is accepted only if it remains within the
+profiled latency allowance and its additional memory usage
+fits the available budget. Otherwise, expansion stops, and
+the resulting window is used for the next forward pass.
+
+First commit step
+
+Figure 7. Multi-block speculative decoding. llada.cpp uses
+two complementary strategies to expand decoding window.
+
+5
+
+Commit frontier
+
+4
+3
+2
+1
+
+1
+
+8
+
+16
+24
+Token position in block
+
+32
+
+Figure 8. Average first commitment step by token position
+across 32-token blocks in LLaDA-8B on GSM8K.
+than completing uniformly across all positions. As shown in
+Figure 8, positions closer to the confirmed prefix tend to commit earlier, while later positions require more denoising because they depend on still-uncertain preceding context. This
+means the useful active region of a block naturally moves
+rightward as decoding proceeds, creating an opportunity to
+move the execution window with the commit frontier.
+Based on this observation, llada.cpp slides the decoding
+window along the token-commit frontier to focus computation on tokens that remain actively denoised. At the beginning of decoding, the window covers the current block.
+After each denoising step, llada.cpp commits tokens in the
+window that satisfy the confidence criterion. Once tokens
+on the left side of the window are committed, the window
+slides to the right while keeping its size unchanged, gradually extending into the next block. These future positions
+then participate in subsequent denoising forward passes and
+produce tentative predictions and confidence states.
+Strategy #2: Adaptive Lookahead. Continuous sliding advances future blocks only as committed tokens release space
+in the window. To better exploit late-stage compute capacity,
+llada.cpp introduces adaptive lookahead, which proactively
+extends the window to include additional future-block tokens in the same NPU forward pass. This strategy is motivated by the non-linear latency behavior of mobile NPUs. As
+
+3.3
+
+Dual-Path Progressive Revision
+
+Block-wise decoding enables dLLMs to generate tokens in
+parallel within each block and reuse previous blocks through
+the prefix KV cache. However, a token reused as a prefix context may still become suboptimal as subsequent tokens are
+denoised and completed. Conversely, repeatedly denoising
+such tokens within the current block can be wasteful, as insufficient context limits meaningful refinement. To address
+this issue, llada.cpp introduces a staged token stabilization mechanism that identifies tokens requiring revision and
+applies the corresponding updates through a dedicated CPUside path, allowing the NPU to focus on dense denoising.
+Staged Token Stabilization. llada.cpp first introduces a
+three-state transition mechanism to manage the lifecycle of
+each generated token. The key insight is that a token becoming available for subsequent denoising does not necessarily
+make it reliable enough to be permanently merged into the
+prefix KV cache. As shown in Figure 9(a), llada.cpp therefore separates short-term visibility from long-term stability.
+6
+
+prefill tokens
+"$%&%'() = 0.5
+a
+"&*+'() = 0.8
+
+decode tokens
+draft tokens
+current !!
+inputs
+b
+c
+?
+?
+?
+
+masked tokens
+future !!"#
+?
+?
+?
+
+t=1
+confidence
+state
+
+a
+S
+
+(a) Staged Token Stabilization
+b
+c
+d
+?
+?
+0.9 0.2 0.3
+S
+S
+S
+IV
+IV
+
+?
+M
+
+?
+M
+
+?
+M
+
+t=2
+confidence
+state
+
+a
+S
+
+b
+S
+
+c
+S
+
+d
+S
+
+?
+0.3
+IV
+
+e
+0.5
+V
+
+?
+M
+
+?
+M
+
+?
+M
+
+t=3
+confidence
+state
+
+a
+S
+
+b
+S
+
+c
+S
+
+d
+S
+
+e
+0.8
+S
+
+f
+0.6
+V
+
+?
+M
+
+?
+M
+
+t=4
+confidence
+state
+
+a
+S
+
+b
+S
+
+c
+S
+
+d
+S
+
+e
+S
+
+f
+0.9
+S
+
+?
+M
+g
+0.8
+S
+
+h
+0.9
+S
+
+?
+0.4
+IV
+
+shared HMX layout (b) Sparse Cache Refresh
+NPU-Path
+a
+b
+c
+d
+e
+f
+CPU-Path
+
+a
+
+b
+
+c
+
+d
+
+e
+
+f
+
+dense computation
+?
+?
+?
+sparse update
+
+KV Cache
+
+a
+
+b
+
+c
+
+d
+
+e
+
+f
+
+delayed merge
+g
+h
+?
+
+would disrupt current-block denoising and add data movement and synchronization overheads.
+To avoid this inefficiency, llada.cpp separates sparse token maintenance from dense NPU decoding. As shown in
+Figure 9(b), llada.cpp introduces a CPU-side path that asynchronously recomputes token confidence, refreshes token
+identities, and updates their KV states. This division matches
+the hardware characteristics of the two processors: the NPU
+handles high-throughput dense computation, while the CPU
+handles sparse updates with lower scheduling overhead.
+llada.cpp enables the CPU path with two techniques.
+First, the CPU refresh path reuses the same HMX-specialized
+weights as the main NPU model. Because these weights are
+stored in NPU-specific tiled and quantized layouts, standard
+CPU matrix multiplication cannot directly interpret them under the original row-column semantics. llada.cpp therefore
+implements specialized CPU kernels that explicitly decode
+the HMX tile permutation and quantized storage order, ensuring that CPU-side recomputation preserves the shared
+memory layout and avoids inconsistent computation.
+Second, llada.cpp adopts a delayed-merge policy to keep
+CPU refreshes off the critical path. At the beginning of each
+denoising step, the NPU reads the current prefix KV cache
+and proceeds with current-block decoding. In parallel, the
+CPU refreshes selected KV entries based on the latest token
+states. These refreshed entries are not consumed by the NPU
+within the same step; instead, they are merged back into the
+prefix KV cache only at step boundaries. This step-boundary
+merge avoids fine-grained CPU-NPU synchronization while
+making refreshed context available to later denoising steps.
+Selective Logits Skipping. In addition to sparse cache refreshes, llada.cpp offloads logits computation to the CPU
+path to relieve NPU memory pressure from vocabulary-sized
+output projection weights. Since naively computing logits
+for all tokens on the CPU would incur substantial overhead,
+llada.cpp performs selective logits skipping to keep CPU
+computation manageable. The key observation is that logits
+are needed only for positions whose token identities may
+still change or whose confidence must be evaluated for future decisions. For stable tokens whose identities no longer
+affect commit decisions, llada.cpp skips output projection,
+confidence estimation, and sampling logic.
+
+Figure 9. (a) Example of the staged token stabilization algorithm. (b) llada.cpp offloads unstable-token revision to a
+CPU path and merges the revised cache in a delayed manner.
+
+Specifically, each generated position is assigned one of
+three logical states: invisible (IV), visible (V), or stable (S). An
+invisible token is either masked or has a candidate prediction
+with insufficient confidence and thus is not used as context.
+A visible token has a concrete prediction and can participate
+in subsequent denoising steps, enabling decoding to progress
+in parallel. However, visible tokens are not yet treated as
+complete: their token identities and KV states may still be
+revised as the surrounding context becomes more complete.
+A stable token has passed a stronger stability criterion and
+is considered reliable enough for long-term reuse.
+llada.cpp uses two thresholds to control token state transitions. At each denoising step, tokens that satisfy the visibility threshold 𝜃 visible are promoted to the visible state, while
+tokens that further satisfy the stability threshold 𝜃 stable are
+promoted to the stable state. Both visible and stable tokens
+can be exposed for parallel decoding, but only stable tokens
+are permanently reused as prefix context. If no token satisfies the 𝜃 visible , llada.cpp promotes the most confident token
+to visible to ensure continuous progress. Importantly, early
+visibility does not imply permanent commitment: visible
+tokens remain tracked, even after their blocks have been
+reused as prefix context, until they satisfy the 𝜃 stable and are
+safely merged into the long-term prefix KV cache.
+Sparse Cache Refresh. The next challenge is to efficiently
+track and refresh visible tokens once they enter the prefix
+context. These revisions are sparse, irregular, and positiondependent, often involving only a few tokens scattered across
+previous blocks. Since such computation poorly matches
+the NPU dense execution model, performing it on the NPU
+
+3.4
+
+Swap-Optimized Memory Runtime
+
+Mobile NPUs access system memory through specific buffers
+(e.g., RPCMEM [31] or DMABUF [35]), which must be mapped
+into the NPU virtual address (VA) space before kernel execution. However, this space is limited and often cannot simultaneously hold model weights, the KV cache, and workspaces,
+forcing frequent data swapping with extra mapping and
+transfer overheads. As shown in Figure 10, llada.cpp builds
+a swap-optimized memory runtime that minimizes avoidable
+VA swaps and makes unavoidable swaps more efficient by
+hiding their latency behind NPU execution.
+7
+
+(a) Graph-Guided Buffer Mapping
+Computational Graph Operator
+A
+B
+C
+D
+E
+Size (!: MB)
+30 10 30 30 10
+E
+A
+B
+C
+Compute (": ms) 2
+1
+2
+5
+1
+D
+Transfer (#: ms) 3
+1
+2
+3
+1
+Buffer Budget = 30MB:
+resident
+temporary
+· Step1 (Resident): !(A)=30 <= !(buf) < !(A)+!(B)=40
+A
+· Step2 (Temporary): #(B)=1 < "(A) < #(B)+#(C)=3
+B
+· Step3 (Resident): !(C)=30 <= !(buf) < !(C)+!(D)=60
+C
+· Step4 (Temporary): #(D)=3 > "(C); #(E)=1 < "(C)
+E
+· Step5 (Resident): !(E)=10 < !(buf)
+D
+(b) Pipeline-Based Data Transfer
+data prepare
+data transfer
+NPU compute
+Naïve: NPU
+C(A)
+C(B)
+waste
+long-lived T(A)
+T(C)
+short-lived
+P(B)
+T(B)
+llada.cpp: NPU
+C(A)
+C(B)
+C(C) C(E)
+long-lived T(A) pre-prepare
+T(C)
+T(D)
+double-buffer overlap
+short-lived 1
+P(B)
+T(B)
+short-lived 2
+P(E)
+T(E)
+
+graph-derived consumption order. Particularly, tensors used
+by consecutive NPU operators are placed close to each other
+and accessed through a small number of large buffer mappings. For short-lived data, including naturally temporary
+tensors and long-lived data demoted by the classification
+algorithm, llada.cpp uses compact scratch or staging regions and reuses offsets based on graph-derived lifetimes.
+Tensors with non-overlapping live ranges share the same VA
+range, while operator-local workspaces are released immediately after use. This organization consolidates fragmented
+tensors into fewer mappings, reduces avoidable VA swaps,
+and lowers the bookkeeping cost of VA management.
+Pipeline-Based Data Transfer. After compacting buffer
+mappings, llada.cpp reduces unavoidable VA-swap overhead by prefetching mapping metadata and staging data.
+Guided by the computational graph, the runtime prepares
+buffer handles, offsets, sizes, and target staging slots while
+the NPU executes preceding operators. For short-lived data
+that must be staged before use, especially long-lived data
+demoted by the placement algorithm, this prefetch step also
+identifies the target staging slot and starts preparing the
+data before its consumer operator is reached. This preserves
+tensor layout and computation semantics while moving mapping preparation and data staging off the critical path.
+llada.cpp uses double-buffered staging to hide transfer
+latency. The runtime allocates two reusable staging slots
+within the NPU-visible VA space. While the NPU consumes
+data from one slot, the host prepares the next required data
+object in the other slot by preparing its buffer descriptor
+and validating its VA mapping. Once the current operator
+finishes, the two slots exchange roles: the prepared slot becomes the input to the next NPU kernel, and the released
+slot is reused for the following transfer. Following the graphderived access sequence, the runtime prefetches data ahead
+of its consumer operators, overlapping transfer and mapping
+costs with resident NPU computation whenever possible.
+
+Timeline
+C(C)
+P(E)
+C(D)
+
+Figure 10. (a) llada.cpp uses the computational graph and
+profiled metrics to determine which tensors remain resident
+in NPU-visible memory. (b) llada.cpp uses double buffering
+to hide data transfer latency for short-lived tensors.
+
+Graph-Guided Buffer Mapping. llada.cpp first reduces
+unnecessary VA swaps by organizing buffer mappings according to the computational graph, which provides the execution order of NPU operators and the producer-consumer
+relationships of tensors. Using this information, the runtime
+classifies tensors as either long-lived or short-lived under the
+available VA budget. Tensors that must remain visible across
+denoising steps, such as the model weights and KV cache,
+are treated as long-lived by default. In contrast, activations
+and temporary tensors are classified as short-lived because
+their live ranges are bounded by local graph dependencies.
+When the VA budget cannot keep all long-lived data resident, llada.cpp uses a profile-guided placement algorithm
+to determine which objects remain resident and which are
+mapped temporarily. Figure 10(a) illustrates this procedure.
+During initialization, llada.cpp profiles representative operators to collect three types of information: (1) the size of
+associated long-lived tensors, (2) NPU execution time, and (3)
+the transfer time required to prepare inputs on the host and
+make them visible in the NPU VA space. Using this profile,
+llada.cpp constructs alternating resident data and temporary data. Guided by the execution order, llada.cpp traverses
+all operators and classifies their associated tensors. Given
+the buffer budget, llada.cpp first fills it with as much resident data as possible and then selects temporary data whose
+transfers can be maximally overlapped with computation on
+resident data. In particular, dependency-free operators can
+be reordered to better satisfy the overlap criterion.
+For long-lived data that remain resident, llada.cpp assigns stable VA regions that stay mapped across denoising
+steps. These tensors are further packed according to their
+
+4
+
+Implementation
+
+We implement llada.cpp as an end-to-end framework built
+on llama.cpp [19], extending it with over 12K lines of code.
+Our implementation targets Qualcomm Hexagon NPUs due
+to their relatively open software ecosystem, while the core
+design can be adapted to other mobile platforms with similar
+execution paradigms. llada.cpp consists of two modules:
+The first module is a Qualcomm Hexagon NPU operator
+library, compiled as a Hexagon DSP shared object using the
+Hexagon SDK [32]. It targets the DSP-coupled HMX [33]
+and HVX [30] engines, and implements FP16 matrix multiplication, Q4_0 matrix multiplication for 4-bit quantized
+weights, FlashAttention over FP16 KV states, RMSNorm, elementwise operators, shared-memory mapping, and a deviceside worker pool. The model converter extends the GGUF
+pipeline [2] with a layout pass that rearranges FP16 weights
+8
+
+Table 4. Evaluation datasets and task types.
+
+Table 3. Smartphone configurations.
+Device
+
+SoC
+
+Memory
+
+OnePlus 12
+SM8650 16 GB LPDDR5X
+OnePlus Ace5 Pro SM8750 16 GB LPDDR5X
+OnePlus 15
+SM8850 16 GB LPDDR5X
+
+NPU INT8 TOPS
+45 [15]
+65.25 [16]
+89.4 [17]
+
+into 32-by-32 HMX tiles and packs quantized weights for
+HVX-based dequantization kernels.
+The second module is an Android host runtime, which
+adds a GGML Hexagon backend [1], a dLLM model path, and
+a block-wise diffusion driver. It invokes the device library
+through FastRPC and uses RPCMEM shared memory [31],
+backed by Linux DMABUF [35], as the tensor buffer type,
+allowing the CPU and NPU to access the same physical pages
+without copies. Before dispatching each operator, the backend validates NPU-visible mappings and passes tensors as
+file-descriptor/offset pairs. Supported operators are executed
+on the NPU, while the host manages block-wise denoising,
+KV cache views, token-state transitions, refresh candidates,
+lookahead positions, and output decisions.
+
+5
+
+Evaluation
+
+5.1
+
+Experimental Setup
+
+Dataset
+
+Task
+
+GSM8K [13]
+BoolQ [11]
+ARC-C [12]
+HellaSwag [44]
+
+Grade-school math problem dataset
+Boolean question answering dataset
+Science question answering dataset
+Commonsense completion dataset
+
+Baselines and settings. We compare llada.cpp with three
+baselines. The CPU baseline follows vanilla dLLM decoding
+and repeatedly denoises the full sequence on the smartphone
+CPU. The CPU with prefix KV cache reuse baseline keeps computation on the CPU but applies prefix KV cache reuse across
+completed blocks. The NPU baseline keeps the vanilla denoising schedule but offloads dense Transformer computation,
+mainly large matrix multiplications, to the NPU. Their denoising step count is set to the number of target generated
+tokens by default. Unless otherwise stated, dual-path progressive revision uses visibility and stability thresholds of
+0.7 and 0.9. For performance breakdown and sensitivity analysis, our implementation can enable or disable prefix KV
+cache reuse, NPU offloading, and each proposed component
+independently while keeping the other settings fixed.
+Metrics. We report end-to-end latency, generation quality,
+average power, and energy per request. Latency is measured
+as wall-clock request time, including prompt processing
+and generation. For each dataset, we measure five cases,
+repeat each run three times, and report exact generatedtoken latency for 32, 64, or 128 target tokens. Since the default dLLM block size is 32 tokens, this range covers both
+single-block and multi-block generation cases. All generations run with temperature 0. Generation quality follows the
+task-specific scoring logic in lm-evaluation-harness [18]. We
+map each model output to the corresponding task answer
+format and report accuracy. Power is sampled from battery
+sysfs traces [36], and energy per request is computed by
+integrating idle-subtracted power over the request window.
+
+Platform. We evaluate llada.cpp on three Qualcomm smartphones (Table 3). The OnePlus Ace5 Pro with the Snapdragon
+8 Elite (SM8750) SoC is the primary platform used for all
+end-to-end, ablation, and energy experiments. The OnePlus
+12 with the Snapdragon 8 Gen3 (SM8650) and the OnePlus 15
+with the Snapdragon 8 Elite Gen5 (SM8850) are used in the
+cross-device study to test portability across SoC generations.
+They represent three successive SoC generations with progressively higher NPU compute capability. All three phones
+run Android and execute the same llada.cpp binary on the
+Hexagon NPU. We enable the NPU FlashAttention [14] operator on SM8650 and SM8750, while SM8850 uses the CPU
+FlashAttention operator due to runtime support limitations.
+Models. LLaDA-8B-Instruct [27] is the primary workload, as
+it is a mainstream dLLM model in recent studies. We also include Llama-3-8B-Instruct [3] as an autoregressive reference
+in the end-to-end generation, quality, and energy studies.
+All models use Q4_0 low-bit weight quantization to enable
+LLaDA and Llama inference on smartphones. In addition,
+we adapt Dream-7B [43], another dLLM whose most notable
+architectural difference from LLaDA is its grouped-query
+attention with fewer KV heads, which changes attention
+computation. This cross-model experiment tests whether
+llada.cpp benefits extend beyond one dLLM architecture.
+Tasks. We evaluate generation quality on 200-sample subsets
+from each of four datasets (Table 4). These tasks are used both
+for model-level comparison between LLaDA and Llama and
+for isolating the quality impact of llada.cpp components.
+
+5.2
+
+End-to-End dLLM Generation
+
+Figure 11 compares the time needed to generate 32, 64, and
+128 tokens. We report latency across four datasets because
+dLLM decoding speed depends on token predictability, and
+different tasks can produce different confidence patterns and
+effective denoising steps. This effect is evident under the
+same setup, and the end-to-end latency differs noticeably
+across datasets. As NPU compute capability increases from
+SM8650 to newer SoCs, the absolute latency of llada.cpp
+generally decreases. However, the relative speedup does not
+grow monotonically, because the baselines also benefit from
+newer platforms and the optimized execution starts to expose
+scheduling, token-state management, and CPU-side work.
+The comparison also shows that only NPU offloading is insufficient. The NPU baseline accelerates dense Transformer
+9
+
+llada.cpp
+
+Llama NPU
+
+128
+
+32
+
+32
+
+38.7
+49.6
+
+30.3
+
+16.4
+
+37.2
+
+49.1
+
+37.4
+
+50.1
+
+26.3
+
+445
+
+300
+
+467
+
+15.4
+
+341
+
+125
+11.6
+
+64
+
+36
+
+16.1
+
+432
+445
+
+2178
+2085
+2509
+
+8.8
+98.7
+
+200
+206
+
+18.7
+
+687
+833
+
+5.4
+36.4
+45.4
+
+9.6
+
+128
+
+304
+
+8.9
+100
+
+726
+
+202
+
+4.1
+39.4
+
+273
+248
+
+6.0
+
+99.4
+
+326
+16.3
+
+96.8
+
+39
+
+31.8
+
+64
+
+32.2
+
+27.4
+356
+
+128
+
+97.6
+
+38.8
+
+31.8
+
+16
+630
+
+313
+
+653
+
+64
+
+333
+
+2388
+122
+
+846
+204
+
+45.9
+
+331
+
+99.7
+
+48.4
+
+31.6
+
+16.1
+671
+
+319
+
+2631
+2605
+2921
+
+17
+11.6
+
+131
+
+302
+
+1145
+
+50.2
+
+424
+44.2
+
+141
+
+1994
+
+128
+
+607
+
+7.9
+107
+8.2
+104
+
+893
+
+282
+
+5.1
+40.7
+
+334
+
+158
+
+109
+118
+
+42.7
+
+86.7
+90.8
+
+1731
+3189
+
+990
+
+7564
+15494
+
+9.1
+
+64
+
+341
+
+2996
+128
+
+1060
+
+299
+291
+
+1195
+
+3.9
+42.2
+
+419
+
+142
+
+40.6
+
+30.9
+
+28.9
+
+15.4
+278
+48.9
+608
+55.1
+
+5.5
+
+32
+
+Llama CPU
+
+SM8850
+
+50.7
+
+432
+
+143
+
+45.7
+
+43.3
+
+65.2
+
+1803
+1716
+
+556
+
+3772
+189
+
+1263
+
+555
+668
+1208
+
+23.1
+
+193
+
+4700
+
+15k
+3k
+1k
+300
+100
+30
+10
+3
+
+1365
+
+3837
+34.8
+
+522
+
+1270
+
+493
+
+271
+85.7
+11
+2185
+
+85.8
+
+20.7
+
+456
+
+188
+
+7k
+2k
+1k
+300
+100
+30
+10
+3
+
+NPU
+
+SM8750
+
+22.4
+
+179
+
+464
+492
+
+3k
+2k
+1k
+300
+100
+30
+10
+3
+
+184
+
+2k
+1k
+300
+100
+30
+10
+3
+
+CPU + cache
+
+SM8650
+
+1519
+
+GSM8K
+
+5k
+
+489
+
+Latency (s)
+
+BoolQ
+ARC-C
+
+Latency (s)
+Latency (s)
+
+HellaSwag
+
+Latency (s)
+
+CPU
+
+128
+
+128
+
+Generated tokens
+
+Figure 11. End-to-end generation latency on different smartphones. LLaDA groups report 32-, 64-, and 128-token outputs
+under CPU, CPU with prefix KV cache reuse, NPU, and full llada.cpp execution; Llama is a 128-token autoregressive reference.
+
+5.3
+
+Latency (s)
+
+computation, but it still follows the vanilla denoising schedule and repeatedly pays for full sequence forwards. As a
+result, it does not separate clearly from the CPU baseline
+on some settings. llada.cpp reduces this gap by increasing
+useful token work in each NPU forward pass and avoiding unnecessary output decisions for stable tokens, making
+NPU-backed dLLM generation practical on recent SoCs. For
+128-token generation, llada.cpp is still slower than Llama
+on SM8650, where NPU compute is more limited, but becomes faster than Llama on SM8750 and SM8850. The result
+of Llama shows a smaller and less consistent NPU benefit, because autoregressive decoding exposes much less token-level
+parallelism to the NPU than block-wise dLLM decoding.
+We adapt Dream-7B and measure its performance on the
+SM8750 device. Figure 12 shows acceleration trends similar
+to LLaDA-8B, demonstrating the scalability of our method.
+
+4k
+2k
+
+CPU
+
+CPU + cache
+
+NPU
+
+llada.cpp
+
+500
+100
+20
+5
+32
+
+64
+Generated tokens
+
+128
+
+Figure 12. End-to-end generation latency on Dream-7B with
+different generated-token lengths, comparing CPU, CPU
+with prefix KV cache reuse, NPU, and llada.cpp.
+components. Moving dense computation to the NPU does
+not introduce a systematic accuracy drop, while multi-block
+speculative decoding alone can reduce accuracy because
+future-block work is used before the surrounding context is
+fully stable. Dual-path progressive revision brings quality
+back close to the CPU path by keeping early visible tokens
+revisable and refreshing unstable prefix states.
+
+Quality Preservation
+
+Table 5 first compares LLaDA with the Llama autoregressive
+reference. LLaDA remains competitive across the four tasks,
+which supports using it as a usable dLLM on smartphones.
+The lower block then isolates the quality impact of llada.cpp
+
+5.4
+
+Performance Breakdown
+
+Table 6 reports the 128-token latency breakdown on the
+SM8750 device using the GSM8K cases as the main latency
+10
+
+Table 5. Generation quality on four 200-sample datasets.
+The upper block compares LLaDA and Llama under CPU
+and NPU-backed settings, while the lower block reports
+the LLaDA component ablation with multi-block speculative
+decoding (MBSD) and dual-path progressive revision (DPPR).
+
+Latency (s)
+
+24
+22
+
+20.93s
+
+GSM8K BoolQ ARC-C HellaSwag
+0
+
+39.0
+43.5
+30.0
+31.0
+
+LLaDA component ablation
+CPU
+39.0
+NPU
+41.5
+NPU + MBSD
+37.5
+NPU + MBSD + DPPR
+43.5
+
+82.5
+80.5
+83.5
+77.5
+
+82.5
+82.0
+79.5
+80.5
+
+84.0
+85.0
+71.0
+78.5
+
+84.0
+83.5
+82.0
+85.0
+
+2
+3
+4
+5
+6
+7
+Remaining masked-token threshold
+(b) DPPR low-confidence tokens
+
+51.0
+49.5
+67.0
+60.0
+
+Visibility threshold
+
+Model-level quality
+LLaDA CPU
+LLaDA llada.cpp
+Llama CPU
+Llama NPU
+
+51.0
+50.0
+46.0
+49.5
+
+Staging time (ms)
+
+Setting
+
+(a) Future-token admission threshold
+26
+
+Table 6. 128-token generation performance breakdown of
+llada.cpp using GSM8K on SM8750, where the rows gradually add prefix KV cache reuse, swap-optimized memory
+runtime (SOMR), multi-block speculative decoding (MBSD),
+staged token stabilization (STS), selective logits skipping
+(SLS), and sparse cache refresh (SCR).
+Method
+
+Latency
+
+Rel. Gain
+
+Tot. Gain
+
+CPU
+CPU + prefix KV cache
+NPU
+NPU + prefix KV cache
++ SOMR
++ MBSD
++ STS
++ SLS
++ SCR
+
+2996.2 s
+607.0 s
+341.2 s
+87.0 s
+71.6 s
+59.8 s
+16.4 s
+15.8 s
+16.1 s
+
+1.00×
+4.94×
+1.78×
+3.92×
+1.22×
+1.20×
+3.65×
+1.04×
+0.98×
+
+1.00×
+4.94×
+8.78×
+34.44×
+41.87×
+50.08×
+182.55×
+189.38×
+186.34×
+
+1
+
+0.6
+
+3.2
+
+8.8
+
+0.8
+
+1.4
+
+4.8
+
+13.7
+
+0.90
+0.80
+
+8
+
+0.70
+
+1.2
+
+5.1
+
+5.7
+
+7.9
+
+17.2
+
+0.60
+
+4.6
+
+8.1
+
+11.2
+
+11.9
+
+21.8
+
+0.50
+
+2.6
+
+8.9
+
+11.6
+
+15.1
+
+27.0
+
+0.75
+
+0.85
+
+0.90
+0.95
+Stability threshold
+(c) Resident budget
+
+0.99
+
+1600
+1200
+800
+400
+3072
+
+2560
+
+2048
+1536
+1024
+Resident budget (MB)
+
+512
+
+0
+
+Figure 13. Sensitivity analysis for llada.cpp components.
+(a) Latency as future-block tokens are admitted at different
+remaining masked-token thresholds in multi-block speculative decoding (MBSD). (b) Tokens that remain below the
+stability threshold when the current block finishes, under
+different dual-path progressive revision (DPPR) visibility
+and stability thresholds. (c) Synchronous staging time under different NPU-visible weight budgets in swap-optimized
+memory runtime (SOMR).
+
+5.5
+experiment. Prefix KV cache reuse reduces repeated prefix
+computation in both CPU and NPU baselines, while moving
+dense denoising to the NPU provides a larger system-level
+reduction. Swap-optimized memory runtime further lowers
+latency by reducing recurrent NPU buffer remapping, but
+its isolated gain is smaller because dense denoising forward
+passes still dominate the NPU baseline. The largest additional
+reductions come from the decoding components. Multi-block
+speculative decoding fills late-stage forwards with futureblock work, and Staged Token Stabilization accelerates decoding by separating early visibility from long-term stability.
+Selective Logits Skipping removes redundant output decisions for stable tokens. Its benefit varies by input, since early
+denoising steps may stabilize many tokens while later steps
+only decide a few tokens, allowing stable-position logits to
+be skipped and reducing latency by more than 10% in some
+cases. Sparse Cache Refresh adds the quality-preserving CPUside refresh step with small latency overhead.
+
+Sensitivity Analysis
+
+Figure 13 focuses on the runtime-level control parameters
+that directly correspond to llada.cpp components. Figure 13(a)
+shows that the threshold for admitting future-block tokens
+has a clear operating point on the device. Triggering at four
+remaining tokens gives the lowest latency, while triggering
+too early adds unnecessary future-block work and triggering
+too late misses useful NPU work. Figure 13(b) reports how
+many tokens still fail the stability threshold when the current
+block finishes under different visibility and stability thresholds. This result guides the threshold choice in dual-path
+progressive revision. A lower visibility threshold exposes
+more tokens earlier and improves decoding progress, but
+it also leaves more visible tokens that may still need revision. A higher stability threshold protects quality by keeping uncertain tokens out of the long-term prefix KV cache,
+but it increases the amount of additional CPU-side refresh
+work. Figure 13(c) fixes the temporary staging budget at
+256 MB and reduces the NPU-visible weight budget. The
+11
+
+CPU
+
+Method
+
+Token Budget
+
+Target
+
+256
+256
+512
+512
+512
+
+256
+256
+512
+512
+512
+
+Power (W)
+
+6
+4.6
+
+4
+
+failed
+224
+failed
+failed
+401
+
+LLaDA
+
+Llama
+
+581
+
+400
+200
+0
+
+158 145
+25
+
+LLaDA
+
+Llama
+
+Figure 14. Comparison of average power and energy consumption on SM8750 under fixed 128-token workloads.
+
+Related Works
+
+On-Device LLM Inference. Recent work has explored quantization, heterogeneous execution, and mobile NPU specialization for LLM inference. llm.npu [42] maps autoregressive LLMs to NPUs using INT8 NPU kernels, CPU-side outlier compensation, chunk-sharing graphs, and out-of-order
+subgraph scheduling. llama.cpp-npu [20] reverse-engineers
+Hexagon HMX execution and builds a mobile-NPU path
+for test-time scaling with hardware-aware tile quantization
+and LUT-based vector kernels. HeteroLLM [7] characterizes
+mobile SoC execution and improves heterogeneous LLM
+inference through GPU-NPU tensor partitioning, fast synchronization, and reusable memory pools. These systems
+show that mobile acceleration depends on layout, scheduling, synchronization, and memory organization, rather than
+peak TOPS alone. However, they primarily target autoregressive decoding or static dense inference graphs, where
+each decoding step exposes limited matrix parallelism on
+the NPU. In contrast, llada.cpp targets block-wise dLLM
+inference, whose parallel denoising naturally forms dense
+NPU forwards and converts into lower latency.
+dLLM Inference Optimization. Prior work [5, 21, 27] reduces the cost of iterative denoising over masked sequences.
+Block-wise decoding [4] makes long generation practical
+by combining intra-block parallel updates with left-to-right
+block progression. Fast-dLLM [41] enables KV cache reuse
+and confidence-aware parallel decoding for dLLMs, while
+cache-oriented methods such as dKV-Cache [25], dLLMCache [23], and FlashBlock [8] exploit step-to-step stability
+in KV states or attention outputs. Other techniques improve
+decoding through remasking or token editing [6, 39], distillation and parallel decoding [9, 28], or early skipping [46].
+These methods primarily optimize decoding algorithms or
+reusable model states. llada.cpp focuses on algorithm-system
+co-design, aligning the parallel decoding nature of dLLMs
+with the tensor-computation capabilities of mobile NPUs.
+
+model remains runnable even when no weights are kept visible across steps, but synchronous staging time increases as
+more weights must be streamed through staging buffers.
+Memory Boundary and Long-Output Runs
+
+Memory boundary. Repeated denoising revisits the same
+weights, prefix KV states, activations, and temporary buffers
+across many steps. This makes NPU-visible address-space
+management part of the dLLM critical path rather than a
+one-time initialization cost. Table 7 reports the measured
+boundary runs under the same SM8750 device configuration.
+Without swap-optimized memory runtime, the NPU baseline
+fails before producing tokens at microbatch sizes 256 and 512.
+With graph-guided buffer mapping and pipelined staging,
+llada.cpp completes both boundary settings.
+Long-output runs. A longer generation makes the prefix
+KV cache grow and keeps more model states active across
+denoising steps, which increases pressure on the NPU-visible
+address space. Swap-optimized memory runtime keeps these
+larger execution points runnable by combining graph-guided
+buffer mapping with pipelined staging. This allows llada.cpp
+to support longer-context dLLM generation on smartphones,
+improving its practical usability beyond short requests.
+5.7
+
+2.9
+
+600
+
+Output
+
+6
+
+5.6
+
+3.8
+
+2
+0
+
+No SOMR
+llada.cpp with SOMR
+No SOMR
+Paging only
+llada.cpp with SOMR
+
+llada.cpp
+
+5.3
+
+Energy (J)
+
+Table 7. Memory-boundary runs on SM8750. The table
+varies the maximum generated-token budget and compares
+the full swap-optimized memory runtime (SOMR) with a
+paging-only setting that keeps replacement but disables
+graph-guided buffer mapping and pipelined staging.
+
+Energy Behavior
+
+We measure battery power on SM8750 using a fixed 128token workload. Figure 14 reports average power and idlesubtracted energy. For LLaDA, llada.cpp reduces both power
+and per-request energy by giving the NPU sufficient parallel
+work to finish quickly. In contrast, NPU-accelerated Llama
+shows higher average power than its CPU setting: autoregressive decoding repeatedly issues small NPU workloads,
+incurring accelerator scheduling overhead without enough
+token-level parallelism to amortize it. As a result, its limited
+latency reduction largely cancels the energy benefit. This
+contrast shows that mobile NPU energy efficiency depends
+on exposing sufficient parallel token work, not merely on
+offloading an LLM to the NPU.
+
+7
+
+Conclusion
+
+We presented llada.cpp, the first NPU-aware inference framework for accelerating dLLMs on smartphones. We hope
+llada.cpp paves the way for low-latency, privacy-preserving,
+and widely accessible AI capabilities on mobile devices.
+12
+
+References
+
+Le Noac’h, Haonan Li, Kyle McDonell, Niklas Muennighoff, Chris
+Ociepa, Jason Phang, Laria Reynolds, Hailey Schoelkopf, Aviya
+Skowron, Lintang Sutawika, Eric Tang, Anish Thite, Ben Wang, Kevin
+Wang, and Andy Zou. 2024. A framework for few-shot language model
+evaluation. https://github.com/EleutherAI/lm-evaluation-harness. Accessed: 2026-06-10.
+[19] ggml-org. 2026. llama.cpp: LLM inference in C/C++. https://github.
+com/ggml-org/llama.cpp. Accessed: 2026-06-08.
+[20] Zixu Hao, Jianyu Wei, Tuowei Wang, Minxing Huang, Huiqiang Jiang,
+Shiqi Jiang, Ting Cao, and Ju Ren. 2026. Scaling LLM Test-Time
+Compute with Mobile NPU on Smartphones. In Proceedings of the 21st
+European Conference on Computer Systems. Association for Computing
+Machinery, 2157–2172. doi:10.1145/3767295.3769382 arXiv:2509.23324.
+[21] Samar Khanna, Siddhant Kharbanda, Shufan Li, Harshit Varma, Eric
+Wang, Sawyer Birnbaum, Ziyang Luo, Yanis Miraoui, Akash Palrecha,
+Stefano Ermon, et al. 2025. Mercury: Ultra-fast language models based
+on diffusion. arXiv e-prints (2025), arXiv–2506.
+[22] Sunjae Lee, Junyoung Choi, Jungjae Lee, Munim Hasan Wasi, Hojun Choi, Steve Ko, Sangeun Oh, and Insik Shin. 2024. MobileGPT:
+Augmenting LLM with Human-like App Memory for Mobile Task
+Automation. In Proceedings of the 30th Annual International Conference
+on Mobile Computing and Networking. Association for Computing
+Machinery, 1119–1133. doi:10.1145/3636534.3690682
+[23] Zhiyuan Liu, Yicun Yang, Yaojie Zhang, Junjie Chen, Chang Zou,
+Qingyan Wei, Shaobo Wang, Yichen Zhu, and Linfeng Zhang. 2025.
+dLLM-Cache: Accelerating Diffusion Large Language Models with
+Adaptive Caching. CoRR abs/2506.06295 (2025). doi:10.48550/arXiv.
+2506.06295
+[24] Zechun Liu, Changsheng Zhao, Forrest Iandola, Chen Lai, Yuandong Tian, Igor Fedorov, Yunyang Xiong, Ernie Chang, Yangyang
+Shi, Raghuraman Krishnamoorthi, Liangzhen Lai, and Vikas Chandra.
+2024. MobileLLM: Optimizing Sub-billion Parameter Language Models for On-Device Use Cases. In Proceedings of the 41st International
+Conference on Machine Learning (Proceedings of Machine Learning
+Research, Vol. 235). PMLR, 32431–32454.
+[25] Xinyin Ma, Runpeng Yu, Gongfan Fang, and Xinchao Wang. 2025.
+dKV-Cache: The Cache for Diffusion Language Models. CoRR
+abs/2505.15781 (2025). doi:10.48550/arXiv.2505.15781
+[26] Eric Mahurin. 2023. Qualcomm® Hexagon™ NPU. In 2023 IEEE
+Hot Chips 35 Symposium (HCS). 1–19. doi:10.1109/HCS59251.2023.
+10254715
+[27] Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu,
+Jun Zhou, Yankai Lin, Ji-Rong Wen, and Chongxuan Li. 2026. Large
+language diffusion models. Advances in Neural Information Processing
+Systems 38 (2026), 50608–50646.
+[28] Yu-Yang Qian, Junda Su, Lanxiang Hu, Peiyuan Zhang, et al. 2026.
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation.
+CoRR abs/2601.07568 (2026). doi:10.48550/arXiv.2601.07568
+[29] Qualcomm Technologies, Inc. 2023. Snapdragon X Elite Product
+Brief. https://www.qualcomm.com/content/dam/qcomm-martech/
+dm-assets/documents/Product-Brief-Snapdragon-X-Elite.pdf. Accessed: 2026-06-09.
+[30] Qualcomm Technologies, Inc. 2026.
+Bringing XNNPACK to
+Qualcomm Hexagon NPU: Accelerating ML inference on HVX.
+https://www.qualcomm.com/developer/blog/2026/03/bringingxnnpack-hexagon-npu. Accessed: 2026-06-08.
+[31] Qualcomm Technologies, Inc. 2026. FastRPC: Qualcomm’s userspace
+library for remote procedure calls between CPU and DSP. https:
+//github.com/qualcomm/fastrpc. Accessed: 2026-06-08.
+[32] Qualcomm Technologies, Inc. 2026. Hexagon NPU SDK. https://www.
+qualcomm.com/developer/software/hexagon-npu-sdk. Accessed:
+2026-06-08.
+[33] Qualcomm Technologies, Inc. 2026. Qualcomm Hexagon V81 HMX
+Programmer’s Reference Manual. Document 80-N2040-62 Rev. AA.
+
+[1] 2026. GGML: Tensor library for machine learning. https://github.com/
+ggml-org/ggml. Accessed: 2026-06-09.
+[2] 2026. GGUF: GGML Universal File Format. https://github.com/ggmlorg/ggml/blob/master/docs/gguf.md. Accessed: 2026-06-09.
+[3] AI at Meta. 2024. Llama 3 Model Card. https://github.com/metallama/llama3/blob/main/MODEL_CARD.md. Accessed: 2026-06-10.
+[4] Marianne Arriola, Aaron Gokaslan, Justin Chiu, Zhihan Yang, Zhixuan Qi, Jiaqi Han, Subham Sahoo, and Volodymyr Kuleshov. 2025.
+Block diffusion: Interpolating between autoregressive and diffusion
+language models. In International Conference on Learning Representations, Vol. 2025. 50726–50753.
+[5] Jacob Austin, Daniel D Johnson, Jonathan Ho, Daniel Tarlow, and
+Rianne Van Den Berg. 2021. Structured denoising diffusion models
+in discrete state-spaces. Advances in neural information processing
+systems 34 (2021), 17981–17993.
+[6] Tiwei Bie, Maosong Cao, Xiang Cao, Bingsen Chen, et al. 2026.
+LLaDA2.1: Speeding Up Text Diffusion via Token Editing. CoRR
+abs/2602.08676 (2026). doi:10.48550/arXiv.2602.08676
+[7] Le Chen, Dahu Feng, Erhu Feng, Yingrui Wang, Rong Zhao, Yubin
+Xia, Pinjie Xu, and Haibo Chen. 2025. Characterizing Mobile SoC for
+Accelerating Heterogeneous LLM Inference. In Proceedings of the ACM
+SIGOPS 31st Symposium on Operating Systems Principles. Association
+for Computing Machinery, 359–374. doi:10.1145/3731569.3764808
+[8] Zhuokun Chen, Jianfei Cai, and Bohan Zhuang. 2026. FlashBlock:
+Attention Caching for Efficient Long-Context Block Diffusion. CoRR
+abs/2602.05305 (2026). doi:10.48550/arXiv.2602.05305
+[9] Zigeng Chen, Gongfan Fang, Xinyin Ma, Ruonan Yu, and Xinchao
+Wang. 2025. dParallel: Learnable Parallel Decoding for dLLMs. CoRR
+abs/2509.26488 (2025). doi:10.48550/arXiv.2509.26488
+[10] Xiangxiang Chu, Limeng Qiao, Xinyang Lin, Shuang Xu, Yang Yang,
+Yiming Hu, Fei Wei, Xinyu Zhang, Bo Zhang, Xiaolin Wei, et al. 2023.
+Mobilevlm: A fast, strong and open vision language assistant for
+mobile devices. arXiv preprint arXiv:2312.16886 (2023).
+[11] Christopher Clark, Kenton Lee, Ming-Wei Chang, Tom Kwiatkowski,
+Michael Collins, and Kristina Toutanova. 2019. BoolQ: Exploring the
+Surprising Difficulty of Natural Yes/No Questions. In Proceedings of the
+2019 Conference of the North American Chapter of the Association for
+Computational Linguistics: Human Language Technologies. 2924–2936.
+[12] Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and Oyvind Tafjord. 2018. Think you have
+Solved Question Answering? Try ARC, the AI2 Reasoning Challenge.
+arXiv preprint arXiv:1803.05457 (2018).
+[13] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen,
+Heewoo Jun, Lukasz Kaiser, Matthias Plappert, Jerry Tworek, Jacob
+Hilton, Reiichiro Nakano, Christopher Hesse, and John Schulman.
+2021. Training Verifiers to Solve Math Word Problems. arXiv preprint
+arXiv:2110.14168 (2021).
+[14] Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré.
+2022. FlashAttention: Fast and Memory-Efficient Exact Attention with
+IO-Awareness. In Advances in Neural Information Processing Systems,
+Vol. 35. 16344–16359.
+[15] GadgetVersus. 2026. Qualcomm SM8650-AB Snapdragon 8 Gen 3 Processor Specifications. https://gadgetversus.com/processor/qualcommsm8650-ab-snapdragon-8-gen-3-specs/. Accessed: 2026-06-10.
+[16] GadgetVersus. 2026. Qualcomm SM8750-AB Snapdragon 8 Elite Processor Specifications. https://gadgetversus.com/processor/qualcommsm8750-ab-snapdragon-8-elite-specs/. Accessed: 2026-06-10.
+[17] GadgetVersus. 2026. Qualcomm SM8850-AC Snapdragon 8 Elite
+Gen 5 Processor Specifications. https://gadgetversus.com/processor/
+qualcomm-sm8850-ac-snapdragon-8-elite-gen-5-specs/. Accessed:
+2026-06-10.
+[18] Leo Gao, Jonathan Tow, Baber Abbasi, Stella Biderman, Sid Black,
+Anthony DiPofi, Charles Foster, Laurence Golding, Jeffrey Hsu, Alain
+13
+
+Computing and Networking. Association for Computing Machinery,
+543–557. doi:10.1145/3636534.3649379
+[41] Chengyue Wu, Hao Zhang, Shuchen Xue, Zhijian Liu, Shizhe Diao,
+Ligeng Zhu, Ping Luo, Song Han, and Enze Xie. 2025. Fast-dLLM:
+Training-free Acceleration of Diffusion LLM by Enabling KV Cache
+and Parallel Decoding. CoRR abs/2505.22618 (2025). doi:10.48550/
+arXiv.2505.22618
+[42] Daliang Xu, Hao Zhang, Liming Yang, Ruiqi Liu, Gang Huang, Mengwei Xu, and Xuanzhe Liu. 2025. Fast On-device LLM Inference
+with NPUs. In Proceedings of the 30th ACM International Conference
+on Architectural Support for Programming Languages and Operating
+Systems, Volume 1. Association for Computing Machinery, 445–462.
+doi:10.1145/3669940.3707239
+[43] Jiacheng Ye, Zhihui Xie, Lin Zheng, Jiahui Gao, Zirui Wu, Xin Jiang,
+Zhenguo Li, and Lingpeng Kong. 2025. Dream 7B: Diffusion Large
+Language Models. CoRR abs/2508.15487 (2025). doi:10.48550/arXiv.
+2508.15487
+[44] Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin
+Choi. 2019. HellaSwag: Can a Machine Really Finish Your Sentence?.
+In Proceedings of the 57th Annual Meeting of the Association for Computational Linguistics. 4791–4800.
+[45] Chi Zhang, Zhao Yang, Jiaxuan Liu, Yanda Li, Yucheng Han, Xin Chen,
+Zebiao Huang, Bin Fu, and Gang Yu. 2025. AppAgent: Multimodal
+Agents as Smartphone Users. In Proceedings of the 2025 CHI Conference
+on Human Factors in Computing Systems. Association for Computing
+Machinery, Article 70, 20 pages. doi:10.1145/3706598.3713600
+[46] Zijian Zhu, Fei Ren, Zhanhong Tan, and Kaisheng Ma. 2026. ES-dLLM:
+Efficient Inference for Diffusion Large Language Models by EarlySkipping. CoRR abs/2603.10088 (2026). doi:10.48550/arXiv.2603.10088
+
+[34] Alejandro Rico, Satyaprakash Pareek, Javier Cabezas, David Clarke,
+Baris Ozgul, Francisco Barat, Yao Fu, Stephan Munz, Dylan Stuart,
+Patrick Schlangen, Pedro Duarte, Sneha Date, Indrani Paul, Jian Weng,
+Sonal Santan, Vinod Kathail, Ashish Sirasao, and Juanjo Noguera. 2024.
+AMD XDNA NPU in Ryzen AI Processors. IEEE Micro 44, 6 (2024),
+73–82. doi:10.1109/MM.2024.3423692
+[35] The Linux Kernel Developers. 2026. Buffer Sharing and Synchronization (dma-buf). https://docs.kernel.org/driver-api/dma-buf.html.
+Accessed: 2026-06-08.
+[36] The Linux Kernel Developers. 2026. Linux Power Supply Class. The
+Linux Kernel Documentation. https://docs.kernel.org/power/power_
+supply_class.html Accessed: 2026-06-10.
+[37] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion
+Jones, Aidan N. Gomez, Lukasz Kaiser, and Illia Polosukhin. 2017.
+Attention Is All You Need. In Advances in Neural Information Processing
+Systems.
+[38] Bryan Wang, Gang Li, and Yang Li. 2023. Enabling Conversational
+Interaction with Mobile UI using Large Language Models. In Proceedings of the 2023 CHI Conference on Human Factors in Computing
+Systems. Association for Computing Machinery, Article 432, 17 pages.
+doi:10.1145/3544548.3580895
+[39] Guanghan Wang, Yair Schiff, Subham Sekhar Sahoo, and Volodymyr
+Kuleshov. 2025. Remasking Discrete Diffusion Models with InferenceTime Scaling. CoRR abs/2503.00307 (2025). doi:10.48550/arXiv.2503.
+00307
+[40] Hao Wen, Yuanchun Li, Guohong Liu, Shanhui Zhao, Tao Yu, Toby
+Jia-Jun Li, Shiqi Jiang, Yunhao Liu, Yaqin Zhang, and Yunxin Liu.
+2024. AutoDroid: LLM-powered Task Automation in Android. In
+Proceedings of the 30th Annual International Conference on Mobile
+
+14
+
+

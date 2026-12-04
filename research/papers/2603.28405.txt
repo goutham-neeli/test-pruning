@@ -1,0 +1,642 @@
+EdgeDiT: Hardware-Aware Diffusion Transformers for Efficient On-Device
+Image Generation
+
+arXiv:2603.28405v1 [cs.CV] 30 Mar 2026
+
+Sravanth Kodavanti* Manjunath Arveti* Sowmya Vajrala Srinivas Miriyala
+Samsung Research Institute Bangalore, India
+
+Abstract
+
+Vikram N R
+
+based image synthesis.
+Recent advances have shifted toward transformer-based
+generative architectures. Diffusion Transformers (DiT)
+[9] replace convolutional U-Nets with Vision Transformer
+backbones, enabling improved scalability and better utilization of large-scale training data. Building on this paradigm,
+several works have explored architectural improvements
+and training strategies for transformer-based diffusion models. Masked Diffusion Transformer (MDT) [3] introduced masked modeling objectives that significantly improve synthesis quality. Scalable Interpolant Transformers
+(SiT) [7] further unified diffusion and flow-based generative modeling under a transformer-based framework. More
+recently, representation alignment techniques [13] have
+demonstrated that training DiTs can be simplified and stabilized through improved feature alignment strategies.
+Parallel efforts have also investigated alternative backbones for diffusion models. For instance, state-space models have recently been explored as efficient sequence modeling alternatives to transformers, leading to architectures
+such as diffusion models with state-space backbones [2].
+These approaches aim to improve scalability and computational efficiency while preserving generative quality.
+Despite these advances, the deployment of diffusion
+transformers on edge devices remains challenging. Stateof-the-art DiT architectures require substantial computational resources, large memory footprints, and high inference latency, making them impractical for mobile and embedded platforms. While cloud-based inference mitigates
+these limitations, it introduces privacy concerns, network
+dependency, and increased energy consumption.
+In this work, we address the challenge of bringing
+transformer-based diffusion models to resource-constrained
+hardware. We introduce EdgeDiT, a family of lightweight
+diffusion transformers specifically optimized for mobile
+Neural Processing Units (NPUs) such as Qualcomm NPUs
+and Apple Neural Engine (ANE). Our approach identifies
+the computationally expensive and redundant operations in
+the pretrained DiT model and applies hardware-aware architectural optimization to improve on-device inference efficiency, while preserving generative capacity.
+
+Diffusion Transformers (DiT) have established a new stateof-the-art in high-fidelity image synthesis; however, their
+massive computational complexity and memory requirements hinder local deployment on resource-constrained
+edge devices. In this paper, we introduce EdgeDiT, a family
+of hardware-efficient generative transformers specifically
+engineered for mobile Neural Processing Units (NPUs),
+such as the Qualcomm Hexagon and Apple Neural Engine (ANE). By leveraging a hardware-aware optimization
+framework, we systematically identify and prune structural
+redundancies within the DiT backbone that are particularly
+taxing for mobile data-flows. Our approach yields a series
+of lightweight models that achieve a 20–30% reduction in
+parameters, a 36-46% decrease in FLOPs, and a 1.65-fold
+reduction in on-device latency without sacrificing the scaling advantages or the expressive capacity of the original
+transformer architecture. Extensive benchmarking demonstrates that EdgeDiT offers a superior Pareto-optimal tradeoff between Fréchet Inception Distance (FID) and inference latency compared to both optimized mobile U-Nets and
+vanilla DiT variants. By enabling responsive, private, and
+offline generative AI directly on-device, EdgeDiT provides a
+scalable blueprint for transitioning large-scale foundation
+models from high-end GPUs to the palm of the user.
+
+1. Introduction
+Diffusion models have recently emerged as a dominant
+paradigm for high-fidelity image generation. Early approaches such as Denoising Diffusion Probabilistic Models (DDPM) [6] and Denoising Diffusion Implicit Models (DDIM) [12] demonstrated that iterative denoising processes can generate high-quality images by gradually transforming Gaussian noise into structured samples. These
+models were initially built upon convolutional U-Net backbones, which became the de facto architecture for diffusion* Equal contribution.
+
+Email: {k.sravanth, at.manjunath}@samsung.com
+
+1
+
+Through systematic model redesign and pruning strategies, EdgeDiT achieves a 20–30% reduction in parameters, a 36–46% decrease in FLOPs, and 1.65× speedup in
+on-device latency compared to baseline DiT architectures.
+Extensive experiments demonstrate that EdgeDiT achieves
+competitive Fréchet Inception Distance (FID) while significantly reducing inference latency on edge hardware.
+Our contributions are summarized as follows:
+• We propose EdgeDiT, a hardware-aware diffusion transformer architecture designed for efficient on-device generation.
+• We introduce structural simplifications and pruning
+strategies tailored for mobile NPUs.
+• We demonstrate improved Pareto trade-offs between generation quality and inference efficiency compared to existing DiT variants.
+• We provide empirical evidence that transformer-based
+diffusion models can be effectively scaled down for realworld edge deployment.
+
+model based diffusion architectures replace attention mechanisms with structured state-space layers to improve scalability and reduce computational complexity. These approaches highlight ongoing efforts to improve both the scalability and efficiency of transformer-based diffusion models.
+
+2.3. Efficient and Lightweight Diffusion Models
+
+2. Related Work
+
+The growing computational cost of diffusion models has
+motivated research into lightweight diffusion architectures.
+MobileDiffusion [14] proposes architectural simplifications
+designed for mobile hardware to enable efficient on-device
+diffusion inference. Other works explore structured pruning
+and token sparsification techniques to reduce redundancy in
+diffusion transformers.
+In addition, efficient training strategies have been explored to reduce the cost of training large diffusion models.
+For example, masked training strategies and representation
+alignment approaches have been shown to significantly simplify the diffusion transformer training process while maintaining strong generative performance [13].
+
+2.1. Diffusion Models
+
+2.4. Model Compression and Architecture Search
+
+Diffusion models have achieved remarkable success in generative modeling across a variety of visual tasks. Denoising Diffusion Probabilistic Models (DDPM) [6] introduced
+a probabilistic formulation for image generation based on
+iterative denoising of Gaussian noise. Subsequent improvements such as Improved DDPM [8] enhanced sampling efficiency and training stability. Latent Diffusion Models
+(LDM) [10] further improved scalability by performing diffusion in a compressed latent space, significantly reducing
+computational requirements while maintaining high visual
+fidelity.
+
+Model compression techniques such as pruning, knowledge
+distillation, and neural architecture search have been widely
+used to obtain compact neural networks suitable for deployment on edge hardware. Knowledge distillation [5]
+allows smaller student networks to mimic the behavior of
+larger teacher models while preserving performance. Automated architecture search methods such as Bayesian optimization [11] enable systematic exploration of large architecture spaces under hardware constraints.
+In contrast to prior work that primarily focuses on manual architecture design or pruning strategies, our work introduces a surrogate-based architecture search framework that
+combines feature-wise knowledge distillation and multiobjective Bayesian optimization to discover efficient diffusion transformer architectures optimized for edge deployment.
+
+2.2. Diffusion Transformers
+Transformer architectures have recently been adopted as
+powerful backbones for diffusion models. Diffusion Transformers (DiT) [9] replace convolutional U-Net architectures
+with transformer blocks operating on latent tokens, demonstrating strong scaling properties for generative modeling.
+Several works have further explored architectural improvements to diffusion transformers. Masked Diffusion Transformer (MDT) [3] and its improved variant MDTv2 [4]
+introduce masked latent modeling strategies that improve
+contextual reasoning and accelerate training.
+Scalable Interpolant Transformers (SiT) [7] extend diffusion transformers to a broader generative modeling framework that unifies diffusion and flow-based models through
+stochastic interpolants, enabling flexible training objectives
+and improved performance across model scales.
+Other recent work investigates alternative architectural
+backbones for diffusion models. For instance, state-space
+
+3. Method
+Our goal is to design edge-efficient variants of Diffusion
+Transformers based on the DiT-XL/2 [9] baseline, that preserve generative performance while reducing the computational and memory overhead for edge deployment. Moreover, theoretical compute metrics (FLOPs/GMACs) may
+not always reliably predict pragmatic latency, since NPUs
+are optimized for specific operations such as GEMM. So,
+reducing the arithmetic compute may not always guarantee
+proportional edge latency improvements. To address this
+gap, we construct a structured architecture search space of
+lightweight surrogate transformer blocks, which are aligned
+with edge hardware.
+2
+
+Figure 1. Flowsheet depicting the proposed method
+
+hidden representations introduce significant computational
+and memory overhead. To address this challenge, we
+decompose the DiT architecture into smaller hardwarefriendly building blocks and construct a structured architecture search space.
+Our hardware-aware search space consists of the following surrogates.
+1. Block removal: Every two consecutive DiT layers are
+selected for removal to reduce the network depth.
+2. MLP ratio modification: The expansion ratio of the
+FFN block in DiT layers is varied (expansion factor =
+r ∈ {2, 4}) to reduce parameter count and FLOPs.
+3. Hidden dimension reduction: The internal projection
+dimension (d ∈ {512, 1152}) of the transformer blocks
+in the DiT layers are reduced to construct low-rank representations.
+The above three types of surrogates are built in two stages.
+• Stage 1 consists of choosing among the options in Block
+removal, which results in replacing two consecutive DiT
+layers with a single DiT layer, resulting in a search space
+of (2 × 2 × ...(14 times) × 2 = 214 )
+• Stage 2 consists of choosing either the MLP modified
+layer or the Hidden dimension reduced layer, so per each
+layer we have 2 + 2 = 4 options, resulting in a search
+space of (4 × 4 × ...(28 times) × 4 = 428 )
+These modifications result in a combined hardwareaware search space of 214 + 428 . All possible surrogate
+options are listed in Figure 2.
+
+These surrogates are trained using feature-wise knowledge distillation and these locally distilled surrogates are
+combined to form candidate architectures, which are then
+fully trained end-to-end for accuracy improvements. We
+employ multi-objective Bayesian optimization to identify
+these Pareto-optimal candidate models in the hardwareperformance search space. From this set, we select the
+most balanced architecture and fix it as our base architecture EdgeDiT. An overview of the proposed framework is
+illustrated in Figure 1.
+
+3.1. Hardware-aware surgery of DiTs
+Diffusion Transformers (DiT) [9] operate on latent image
+representations by treating them as sequences of tokens processed by transformer blocks. Given an input image x, it is
+first encoded into a latent representation using a variational
+autoencoder. The latent representation is then divided into
+non-overlapping patches of size p×p, producing a sequence
+of tokens that form the input to the transformer backbone.
+A DiT model consists of a stack of L (L = 28 for DiT-XL/2
+[9]) transformer blocks. Each block contains two primary
+components:
+• Multi-head self-attention (MHSA)
+• A feed-forward network (FFN) with an expansion ratio r
+Formally, a transformer block can be expressed as
+hl+1 = hl + MHSA(LN(hl )) + FFN(LN(hl )),
+
+(1)
+
+where hl denotes the hidden representation at layer l and
+LN denotes layer normalization.
+While DiT models provide strong generative performance, their large number of layers and high-dimensional
+
+3.2. Feature-wise Knowledge Distillation
+Training every candidate architecture in 214 + 428 from
+scratch would be computationally expensive and infeasible.
+3
+
+Figure 2. hardware-aware surrogates search space design
+
+3.3. Assembling Candidate Architectures
+
+To enable efficient training, we adopt a feature-wise knowledge distillation strategy, which is a divide-and-conquer
+strategy, where each surrogate block learns to mimic the
+behavior of the corresponding block in the teacher network.
+Let Tl (x) denote the output feature of the l-th block in
+the teacher model and Sl (x) denote the output of the corresponding surrogate block for a given input features x. The
+feature-wise distillation loss is defined as
+LlKD = ||Tl (x) − Sl (x)||22 ,
+
+Once the surrogate blocks are trained, we construct candidate diffusion transformer architectures by combining different configurations of surrogate components.
+Each candidate architecture is represented by a configuration vector
+a = (b1 , b2 , . . . , bL ),
+
+(2)
+
+(3)
+
+where bi denotes the block type selected for layer i. The
+block type can correspond to the original DiT block or one
+of the surrogate variants.
+Given a configuration a, the corresponding network is
+assembled by selecting the appropriate surrogate blocks
+for each layer. Because surrogate blocks are pre-trained
+through distillation, candidate architectures can be evaluated efficiently without requiring exhaustive retraining.
+
+We perform surrogate training in two stages as mentioned above as well:
+Stage 1: Block removal. Each pair of two consecutive
+DiT layers are treated as the teacher model and their information is distilled into single student DiT layer.
+Stage 2: Structural Simplification. In the second stage,
+the DiT layers act as teacher blocks and DiT layers with
+varying MLP ratio, reduced hidden dimensions act as students.
+Since all blocks are distilled independently, this process
+is highly parallelizable and computationally lightweight.
+We obtain 14 surrogates in stage 1, and 2 × 28 = 56 surrogates in stage 2. This progressive training strategy allows us
+to efficiently learn lightweight surrogate components, preserving DiT-XL/2’s local behavior. This modular decomposition enables the design of the full candidate architecture
+by assembling the surrogates to approximate the DiT-XL/2
+without full architecture training.
+
+3.4. Optimization in Hardware-Aligned Space
+To identify efficient architectures within the search space,
+we formulate model selection as a multi-objective optimization problem. Specifically, we aim to simultaneously optimize generative performance and hardware efficiency.
+Let f (a) denote the performance metric (e.g., FID or Inception Score) of architecture a, and let g(a) denote a hardware cost metric such as peak memory usage or edge latency. Our objective is to identify architectures that lie on
+the Pareto frontier, for any architecture a we aim to:
+4
+
+max f (a)
+a∈A
+
+and
+
+min g(a)
+a∈A
+
+(4)
+
+To efficiently explore the architecture space, we employ multi-objective Bayesian optimization [11] (MOBO).
+A Gaussian model is trained to predict the objective values of candidate architectures based on previously evaluated
+configurations. New architectures are then selected using an
+acquisition function that balances exploration and exploitation.
+This process enables efficient discovery of architectures
+that achieve favorable trade-offs between generative quality and hardware efficiency. For our experiments, we constructed a set of images from each of the candidate architectures and we took f (a) as the resultant FID score and g(a)
+as the edge latency of the particular candidate architecture.
+Since the FID calculation process also remains costly
+even without training, we adapt MOBO whereby relaxing
+a to a continuous representation x ∈ [0, 1]28 and map it
+to the nearest feasible architecture via a deterministic mapping. Candidate architectures are selected by maximizing
+Expected Hyper-volume Improvement (EHVI).
+
+Figure 3. image quality when Block Removal Surrogates are replacing 2 DiT Blocks vs 3 DiT Blocks
+
+3.5. End-to-End Training
+After identifying Pareto-optimal candidate architectures
+from the search process, the selected models are trained
+end-to-end to fully adapt the network parameters. During
+this stage, all model components are jointly optimized using the standard diffusion training objective.
+Given a noisy latent representation zt at timestep t, the
+model predicts the corresponding noise ϵθ (zt , t). The diffusion training loss is defined as
+
+
+Ldiff = Ez0 ,ϵ,t ||ϵ − ϵθ (zt , t)||22 ,
+
+Figure 4. image quality vs MLP ratio surrogates
+
+(5)
+
+where z0 is the clean latent representation and ϵ is Gaussian noise.
+This final training stage allows the selected architecture
+to fully adapt to the diffusion task, resulting in compact
+models that maintain strong generative performance while
+satisfying hardware constraints.
+
+4. Experimental Results
+4.1. Sensitivity Analysis and Surrogate choice
+
+Figure 5. image quality vs Hidden dimension surrogates
+
+We analyze the structural importance of each surrogate in
+the DiT architecture. We show analysis on why we chose
+particular surrogate instead of the other options. To validate our choices, we replace some of DiT blocks with
+surrogate weights learned through feature-wise-knowledge
+distillation approach. We have experimented with replacing 3 DIT Blocks with a Block removal surrogate, Figure
+3 shows that image quality drastically deteriorates when 3
+DiT blocks are replaced. Due to drop in image quality, we
+
+do not include 3 DiT replacement option to our hardwareaware search space. This brought the search space from 314
+to 214 in Stage 1.
+We evaluated this by replacing the MLP ratio in DiT
+Blocks from 4 to 1,2,3. Figure 4 shows that image quality
+drastically decreases when the MLP ratio is set to 1, while
+MLP ratios 2, 3 produce similar results. So, we select sur5
+
+Figure 6. Results of visual image quality comparison
+Table 1. Benchmarking class-conditional image generation on ImageNet 256 × 256
+
+Model
+DiT - XL/2 [9]
+EdgeDiT 1
+EdgeDiT 6
+
+Class Conditioned ImageNet 256 × 256
+Params (M) CFG FID - 50K ↓ SFID ↓
+IS ↑
+675
+4
+16.23
+11.06
+80.91
+471
+4
+12.3
+13.97
+75.72
+530
+4
+12.4
+14.96
+78
+
+Precision ↑
+0.93
+0.92
+0.91
+
+Recall ↑
+0.26
+0.24
+0.25
+
+rogates with MLP ratio 2 in the search space.
+
+4.2. Pareto Analysis and Model Selection
+
+We have also experimented by replacing the hidden dimension in DiT blocks to 768 instead of 1152. Figure 5
+shows that image quality is very similar to that generated
+by the surrogate having hidden dimension as 512. Due to
+similar image quality, we include surrogates with hidden
+dimension 512 to the search space. These combined efforts
+brought down the search space from 628 to 428 in Stage 2.
+
+To jointly evaluate generative quality and deployment efficiency, we formulate model selection as a bi-objective optimization problem with two competing objectives: (i) minimizing the Fréchet Inception Distance (FID), which measures the fidelity of generated images, and (ii) minimizing the on-device latency loss, which captures the inference
+overhead on the target edge hardware.
+Since improvements in generative quality often come at
+the cost of increased computational complexity and run6
+
+tecture, it was able to outperform the baseline architecture
+with minimal training, this demonstrates efficient surrogate
+selection while preserving both quality and efficiency.
+Visual results are shown in Figure 6, Figure 6 shows that
+the quality of generated images from EdgeDiT is comparable or even better than DiT-XL/2 [9] in some cases of classconditioned image generation.
+
+4.4. Performance Comparisons
+• Server Benchmarking: We have calculated the parameters, GFLOPs, GMACs of the DiT family of models (S,
+B, L, XL) and our EdgeDiT for both (256, 256) and (512,
+512) image generation. Results have been reported in Table 2
+• Edge Device Benchmarking: We have profiled the DiT
+family of models (S, B, L, XL) and our EdgeDiT on Apple A18 Pro ANE (iPhone 16 Pro Max) and Qualcomm
+8850 NPU (Samsung Galaxy S25 Ultra). Results are presented in Table 3.
+
+Figure 7. Ablation: image quality of EdgeDiT with and without
+FwKD
+
+Tables 2 and 3 show that EdgeDiT models had around
+20 − 30% fewer parameters, 28 − 40% fewer GMACs,
+and 36 − 46% reduced GFLOPs than the DiT-XL/2 [9]
+baselines. While on the edge device latency, EdgeDiT models are 1.65× faster on Samsung Galaxy S25 Ultra, and
+1.45× faster on iPhone 16 Pro Max than the DiT-XL/2 [9]
+baselines.
+
+time, these objectives naturally exhibit a trade-off. We
+therefore analyze the resulting candidate models using the
+Pareto front, which represents the set of non-dominated solutions where no model can improve one objective without
+degrading the other. Models lying on this front provide optimal trade-offs between visual quality and inference efficiency.
+From the resulting Pareto set, we select two representative architectures for full training and evaluation: EdgeDiT1 and EdgeDiT-6. These models correspond to the smallest and largest architectures within the EdgeDiT family in
+terms of parameter count, thereby capturing the spectrum
+of efficiency–capacity trade-offs discovered by the search.
+Due to limited computational resources, it was not feasible
+to train every candidate architecture identified during the
+search. Instead, we employ a 400K iteration checkpoint of
+DiT-XL/2 [9] as the teacher model for surrogate guidance
+and also treat it as the baseline architecture, as it is the only
+publicly available checkpoint within the DiT family.
+The selected EdgeDiT-1 and EdgeDiT-6 models are then
+trained end-to-end with an additional 100K iterations for
+class conditioned image generation task on ImageNet [1]
+dataset to obtain their final weights. All training experiments were conducted using 4 NVIDIA A100 GPUs.
+
+4.5. Ablation Analysis
+Impact of feature-wise Knowledge Distillation: FwKD is
+central to our EdgeDiT design. It reduces the computational
+cost required for end-to-end training of candidate architectures. To validate its contribution, we perform an ablation
+in which EdgeDiT architectures are initialized with random
+weights and then trained with progressive learning. We observed that image quality degraded significantly more than
+the corresponding EdgeDiT models with FwKD. Refer to
+Figure 7. These results confirm that FwKD is necessary to
+achieve the desired accuracy, and it also reduces the computational cost required for training.
+
+5. Conclusion
+EdgeDiT demonstrates that the scalability of Diffusion
+Transformers is not inherently at odds with edge deployment. By leveraging layer-wise distillation and Bayesianoptimized architecture search, we successfully compressed
+the state-of-the-art DiT-XL/2 by 30%, and improved edge
+latency by 1.65×. Our approach provides a robust framework for bringing large-scale generative models to mobile
+NPUs, ensuring privacy, speed, and efficiency for the next
+generation of mobile AI.
+
+4.3. Accuracy and Visual Comparisons
+We compared the EdgeDiT 1, 6 models with baseline DiTXL/2 [9] architecture both qualitatively and quantitatively.
+Quantitative comparisons are reported in Table 1. Table 1
+shows that with minimal training of the EdgeDiT candidate architectures, We were able to outperform the baseline
+DiT-XL/2 [9] architecture. Although EdgeDiT has around
+20 − 30% reduction in parameters than the baseline archi7
+
+Table 2. Complexity Analysis: Parameters, GMACs, and GFLOPS for varying image resolutions.
+
+Model
+DiT S/2
+DiT B/2
+DiT L/2
+DiT XL /2
+EdgeDiT 1
+EdgeDiT 2
+EdgeDiT 3
+EdgeDiT 4
+EdgeDiT 5
+EdgeDiT 6
+
+Image Size: 1 × 4 × 256 × 256
+Params (M) GMACs GFlops
+32.96
+6.06
+12.13
+130.51
+23.01
+46.04
+458.10
+80.70
+161.47
+675.13
+118.62
+237.34
+470.65
+71.94
+143.96
+480.01
+74.02
+148.12
+491.88
+76.62
+153.32
+501.32
+78.70
+157.49
+510.76
+80.78
+161.65
+529.64
+84.94
+169.97
+
+Image Size: 1 × 4 × 512 × 512
+Params (M) GMACs GFlops
+33.26
+31.44
+62.93
+131.10
+106.38
+212.88
+458.89
+360.98
+722.27
+676.01
+524.54 1050.00
+470.76
+311.29
+560.01
+480.97
+336.74
+605.93
+492.77
+342.11
+684.55
+502.21
+346.41
+693.15
+511.75
+350.70
+711.65
+529.69
+372.86
+762.83
+
+Table 3. Inference Latency (ms) comparison on mobile devices across different resolutions.
+
+Model
+DiT S/2
+DiT B/2
+DiT L/2
+DiT XL /2
+EdgeDiT 1
+EdgeDiT 2
+EdgeDiT 3
+EdgeDiT 4
+EdgeDiT 5
+EdgeDiT 6
+
+Image Size: 1 × 4 × 256 × 256
+iPhone Latency Samsung Latency
+6.63
+8.35
+19.55
+24.45
+68.99
+85.00
+118.56
+129.00
+70.86
+86.13
+70.89
+86.55
+71.35
+88.19
+72.36
+87.81
+71.22
+88.74
+72.53
+89.22
+
+6. Limitations and Future Work
+
+Image Size: 1 × 4 × 512 × 512
+iPhone Latency Samsung Latency
+93.31
+52
+286.58
+115.95
+790.26
+376.08
+1098.92
+553.13
+804.81
+379.22
+808.67
+381.5
+810.17
+383.69
+816.59
+385.42
+811.29
+381.56
+820.37
+389.37
+
+model family. Integrating this framework with newer
+transformer-based diffusion models could further improve
+performance–efficiency trade-offs.
+
+While EdgeDiT demonstrates promising results for enabling diffusion transformers on mobile hardware, several
+limitations remain. First, our experiments are primarily
+based on the DiT-XL/2[9] architecture as the teacher model.
+Although the proposed surrogate-based search framework is
+model-agnostic, extending it to other diffusion transformer
+families such as SiT[7] or MDT[3] remains future work.
+
+Third, although we evaluate latency on representative
+mobile NPUs such as Qualcomm Hexagon and Apple Neural Engine, the search space can be further specialized for
+different hardware accelerators such as TPUs and other
+edge devices such as AR/VR/XR.
+Finally, due to the high cost of diffusion training, only
+a subset of candidate architectures is trained end-to-end.
+Larger compute budgets could enable broader exploration
+of the architecture space and potentially yield even more
+efficient designs.
+
+Second, the objective of this work is not to design the
+most parameter-efficient diffusion model, but to introduce
+a general hardware-aware optimization framework capable of discovering efficient architectures within a given
+8
+
+References
+[1] Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li,
+and Li Fei-Fei. Imagenet: A large-scale hierarchical image
+database. In 2009 IEEE conference on computer vision and
+pattern recognition, pages 248–255. Ieee, 2009. 7
+[2] Z Fei, M Fan, C Yu, and J Huang. Scalable diffusion models with state space backbone. arxiv 2024. arXiv preprint
+arXiv:2402.05608, 2024. 1
+[3] Shanghua Gao, Pan Zhou, Ming-Ming Cheng, and
+Shuicheng Yan. Masked diffusion transformer is a strong
+image synthesizer. In Proceedings of the IEEE/CVF international conference on computer vision, pages 23164–23173,
+2023. 1, 2, 8
+[4] Shanghua Gao, Pan Zhou, Ming-Ming Cheng, and
+Shuicheng Yan. Mdtv2: Masked diffusion transformer is a
+strong image synthesizer. arXiv preprint arXiv:2303.14389,
+2023. 2
+[5] Geoffrey Hinton, Oriol Vinyals, and Jeff Dean. Distilling the knowledge in a neural network. arXiv preprint
+arXiv:1503.02531, 2015. 2
+[6] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. In NeurIPS, 2020. 1, 2
+[7] Nanye Ma, Mark Goldstein, Michael S Albergo, Nicholas M
+Boffi, Eric Vanden-Eijnden, and Saining Xie. Sit: Exploring flow and diffusion-based generative models with scalable
+interpolant transformers. In European Conference on Computer Vision, pages 23–40. Springer, 2024. 1, 2, 8
+[8] Alex Nichol and Prafulla Dhariwal. Improved denoising diffusion probabilistic models. In ICML, 2021. 2
+[9] William Peebles and Saining Xie. Scalable diffusion models
+with transformers. In ICCV, 2023. 1, 2, 3, 6, 7, 8
+[10] Robin Rombach, Andreas Blattmann, Dominik Lorenz,
+Patrick Esser, and Bjorn Ommer. High-resolution image synthesis with latent diffusion models. In CVPR, 2022. 2
+[11] Jasper Snoek, Hugo Larochelle, and Ryan P Adams. Practical bayesian optimization of machine learning algorithms.
+Advances in neural information processing systems, 25,
+2012. 2, 5
+[12] Jiaming Song, Chenlin Meng, and Stefano Ermon.
+Denoising diffusion implicit models.
+arXiv preprint
+arXiv:2010.02502, 2020. 1
+[13] Sihyun Yu, Sangkyung Kwak, Huiwon Jang, Jongheon
+Jeong, Jonathan Huang, Jinwoo Shin, and Saining Xie.
+Representation alignment for generation: Training diffusion transformers is easier than you think. arXiv preprint
+arXiv:2410.06940, 2024. 1, 2
+[14] Yang Zhao, Yanwu Xu, Zhisheng Xiao, Haolin Jia, and
+Tingbo Hou. Mobilediffusion: Instant text-to-image generation on mobile devices. In European Conference on Computer Vision, pages 225–242. Springer, 2024. 2
+
+9
+
+

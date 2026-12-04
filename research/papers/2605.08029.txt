@@ -1,0 +1,1581 @@
+STARFlow2:
+Bridging Language Models and Normalizing
+Flows for Unified Multimodal Generation
+arXiv:2605.08029v1 [cs.CV] 8 May 2026
+
+Ying Shen2 , Tianrong Chen1 , Yuan Gao1 , Yizhe Zhang1 , Yuyang Wang1 , Miguel Angel Bautista1 , Shuangfei
+Zhai1 , Josh Susskind1 , Jiatao Gu1
+1
+
+Apple, 2 UIUC
+
+Unified multimodal models that understand, reason over, and generate interleaved text–image sequences remain structurally fragmented: existing approaches either sacrifice visual fidelity through discrete tokenization, impose structural
+asymmetry by combining causal text generation with iterative diffusion-based denoising, or degrade pretrained understanding when adapting vision-language models for generation. We observe that autoregressive normalizing flows are autoregressive Transformers—sharing the same causal mask, KV-cache mechanism, and left-to-right structure as LLMs—
+making them the most natural paradigm for truly unified multimodal generation that is continuous, single-pass, and purely
+causal. We present STARFlow2, built on the Pretzel architecture that vertically interleaves a frozen pretrained VLM stream
+with a TARFlow stream via residual skip connections, both operating under the same causal mask. This design simultaneously preserves pretrained multimodal understanding, enables high-fidelity continuous image generation, and achieves
+structural unification under a single causal mechanism. Combined with a deep-shallow flow design and a unified FAE latent space, STARFlow2 supports cache-friendly interleaved generation where both text and visual outputs directly enter
+the KV-cache without re-encoding. Experiments demonstrate strong performance across image generation and multimodal understanding benchmarks, validating autoregressive flows as a viable foundation for unified multimodal modeling.
+
+Code: https://github.com/apple/ml-starflow
+Correspondence: ying22@illinois.edu; jgu32@apple.com
+Date: May 11, 2026
+
+1
+
+Introduction
+
+Unified multimodal models that perceive, reason over, and generate interleaved text–image sequences have
+emerged as a key goal toward general-purpose AI (Zhou et al., 2024; Wang et al., 2024; Deng et al., 2025; Xie
+et al., 2025). By treating images and text as interleaved steps in a shared generation sequence, such models
+can support interactive multi-turn editing (Ge et al., 2024; Zhou et al., 2025) and problem solving with visual
+thoughts (Hu et al., 2024b; Chern et al., 2025).
+Despite growing interest, existing “unified” multimodal models are not truly unified in their generation mechanisms. One line of work discretizes images into tokens and trains a single language model over the joint
+text-image sequence (Wang et al., 2024; Li et al., 2025b; Chen et al., 2025c,a). While architecturally elegant,
+this approach sacrifices the continuous nature of visual data—quantization introduces information loss and
+limits generation fidelity (Luo et al., 2024; Wang et al., 2025b). A more popular paradigm combines autoregressive language modeling for text with diffusion-based denoising for images within a single backbone (Zhou
+et al., 2024; Xie et al., 2024, 2025; Shi et al., 2024; Liu et al., 2025; Deng et al., 2025). However, these two generation mechanisms are structurally different: text tokens are generated causally under a left-to-right mask,
+while images require iterative denoising often with different attention patterns. Generated images cannot
+directly enter the causal KV-cache as reusable context—a separate re-encoding step is needed for interleaved
+
+1
+
+User
+
+User
+
+User
+
+How many dogs are there
+in the image?
+Turn te scene into sunset lighting with
+warm golden tones and soft shadows.
+
+User
+Look carefully at the three glasses on
+the table. Which glass appears to
+contain gummy candies?
+A. The glass on the left
+B. The glass in the back
+C. The glass on the right
+D. None of the glasses
+
+There are two dogs in the
+image.
+
+User
+Agent
+
+Image Understanding
+
+Agent
+
+STARFlow 2
+Image Editing
+Convert the image into a cartoon illustration
+with bold outlines and vibrant colors.
+
+Agent
+
+User
+
+<think>
+Upon closer inspection,
+the glass on the left
+contains gummy candies
+
+Image Reasoning
+Image Generation
+
+User
+
+Agent
+Generate an image about "A tiny astronaut
+explores a garden of oversized glowing
+mushrooms under a star- filled purple sky,
+whimsical fantasy illustration."
+
+Agent
+
+User
+
+</think>
+Final Answer: A
+
+Agent
+Agent
+
+Figure 1 STARFlow2 as a unified multimodal architecture. A single model supports image generation, editing,
+
+understanding, and reasoning across diverse image-centric tasks.
+
+generation. Mixture-of-Transformers (MoT) (Liang et al., 2024), adopted in BAGEL (Deng et al., 2025),
+routes different modalities to modality-specific feed-forward parameters while sharing attention. Though this
+appears unified, it remains two specialized sub-networks sharing only attention within a single Transformer
+backbone. Moreover, as we show empirically (§ 5.3), MoT faces an inherent dilemma when combined with
+TARFlow: freezing the VLM leads to poor generation quality, while finetuning the VLM degrades multimodal
+understanding.
+We argue that a truly unified architecture must simultaneously satisfy three desiderata:
+(D1) Preserve pretrained VLM understanding—retain the strong multimodal perception and reasoning capabilities of a pretrained vision-language model without degradation from generation training.
+(D2) High-fidelity continuous image generation—generate images in continuous latent space without
+quantization loss, maintaining visual quality comparable to dedicated generative models.
+(D3) Structurally unified causal generation—generate both text and images under the same causal
+mechanism (same mask, same KV-cache, single-pass decoding), without diffusion’s iterative denoising
+or re-encoding overhead.
+Discrete tokenization violates (D2); diffusion hybrids violate (D3); and MoT, depending on training strategy,
+violates either (D1) or (D2).
+Recently, STARFlows (Zhai et al., 2025; Gu et al., 2025a,b) have shown that normalizing flows, when parameterized by causal Transformers, can generate continuous visual data with quality matching or exceeding
+diffusion models. Crucially, these models generate token-by-token from left to right—using the same causal
+mask, the same KV-cache mechanism, and the same autoregressive structure as LLMs. The only difference is
+the output head: instead of predicting discrete token logits, the flow predicts affine transformation parameters
+for continuous latents. In other words, there is no structural gap between autoregressive flows and language
+models—making flows a natural paradigm to satisfy (D2) and (D3) simultaneously: continuous, single-pass,
+and purely causal.
+2
+
+𝓛𝐍𝐋𝐋 = 𝓛𝑵𝑭 + 𝓛𝑵𝑻𝑷
+
+TARFlow (→)
+VLM (→)
+Visual Adapter
+
+Text Emb
+A corgi
+
+is
+
+chasing a
+
+tennis
+
+Shallow TARFlows ( ←
+→)
+
+ball
+
+FAE Encoder
+
+Figure 2 Overview of the Pretzel architecture in STARFlow2. A VLM stream and a TARFlow stream are
+vertically interleaved via crossing skip connections, operating on the same multimodal sequence under a shared causal
+mask. Shallow TARFlows refine visual latents locally. The model is trained with a unified NLL objective.
+
+Building on this insight, we introduce STARFlow2, a unified multimodal model built on the Pretzel architecture—named for the characteristic shape formed by its two streams crossing through vertical skip
+connections (figure 2). Pretzel vertically interleaves a pretrained VLM stream (for language modeling and
+multimodal understanding) with a TARFlow stream (for continuous visual generation) via residual skip
+connections, satisfying (D1) by keeping the VLM frozen while enabling rich cross-modal interaction. Both
+streams process the same interleaved multimodal sequence under the same causal mask, achieving true architectural unification (D3). Unlike MoT’s horizontal separation—where different tokens route to different
+parameters—Pretzel interleaves the two streams vertically, allowing both to attend over all tokens and exchange information through skip connections at every position. Combined with a deep-shallow flow design (Gu
+et al., 2025a) and a unified FAE latent space (Gao et al., 2025), STARFlow2 supports cache-friendly interleaved text-image generation without visual re-encoding, while maintaining the fidelity of continuous-space
+generation (D2) and exact likelihood training.
+Our contributions are as follows:
+• We present STARFlow2, the first unified multimodal framework where both text and image generation
+employ the same autoregressive Transformer mechanism under the same causal mask, enabling cachefriendly interleaved generation without quantization, iteration, or visual re-encoding (D2, D3).
+• We propose the Pretzel architecture that vertically interleaves a frozen pretrained VLM with a TARFlow
+backbone via residual skip connections—in contrast to MoT’s horizontal modality separation—preserving
+pretrained understanding while enabling rich cross-modal interaction within a single causal sequence
+model (D1).
+• Experiments on multimodal understanding and image generation benchmarks demonstrate that STARFlow2
+simultaneously achieves strong performance across all three desiderata, validating autoregressive flows as
+a foundation for unified multimodal generation.
+
+2
+
+Preliminaries
+
+Unified Multimodal Generation A unified multimodal model processes interleaved text–image sequences C =
+(c1 , . . . , cT ), where each element ct is either a discrete text token or a continuous visual latent. The goal
+is to support both multimodal understanding (image-conditioned text generation) and visual generation
+(text-conditioned image synthesis) within a single model. Most current approaches build on pretrained
+vision-language models (VLMs) that already achieve strong multimodal understanding (Liu et al., 2024a;
+Bai et al., 2025), and augment them with image generation capabilities. The central challenge is how to
+
+3
+
+integrate visual generation without degrading the VLM’s pretrained understanding or introducing structural
+asymmetry between modalities.
+STARFlow2 operates in the latent space of a Feature Auto-Encoder (FAE) (Gao
+et al., 2025), which provides a compact continuous representation serving both understanding and generation.
+We train FAE on DINOv2-g/14 (Oquab et al., 2023) features, which we find better suited for generation than
+SIGLIP-based representations while retaining strong understanding performance. Given an image, the FAE
+encoder produces visual latents x ∈ RN ×D , where N is the number of visual tokens and D is the latent
+dimensionality. This shared latent space enables a single representation to serve as both the conditioning
+input for multimodal understanding and the generation target for normalizing flows.
+Feature Auto-Encoder (FAE)
+
+Normalizing flows (NFs) (Dinh et al., 2014; Rezende and Mohamed, 2015;
+Dinh et al., 2016; Kingma and Dhariwal, 2018; Ho et al., 2019) are likelihood-based generative models
+that learn an invertible mapping between a simple distribution (e.g., a standard Gaussian) and a complex
+data distribution. In particular, given a continuous input x ∼ pdata , x ∈ RD , an NF learns a bijection
+fθ : RD → RD that maps data x to latents z = fθ (x). Derived from the change-of-variables formula, NFs
+can be trained end-to-end via a tractable maximum-likelihood objective:
+Autoregressive Normalizing Flows
+
+LNF (θ) = −Ex [log p0 (fθ (x)) + log |det(Jfθ (x))|] ,
+
+(2.1)
+
+where the first term encourages mapping data to high-density regions of a simple prior p0 , and the Jacobian term Jf accounts for the local volume change induced by fθ , preventing the model from collapsing. Once trained, one automatically obtains a generative model by inverting fθ , with a sampling process:
+z ∼ p0 (z), x = fθ−1 (z).
+Recently, TARFlow-style models (Zhai et al., 2025; Gu et al., 2025a,b) have revived normalizing flows for
+generative modeling by parameterizing them with causal Transformers. Specifically, they instantiate Autoregressive Flows (AFs) (Kingma et al., 2016; Papamakarios et al., 2017) by stacking multiple invertible
+autoregressive flow (AF) blocks with alternating orderings. Given an input presented in the form of a sequence x ∈ RN ×D , where N is the sequence length and D is the dimension, each AF block applies an affine
+transform whose parameters are predicted by a causal Transformer under a self-exclusive causal mask for
+both forward (x → z) and sampling (z → x) process:
+zn = (xn − µθ (x<n )) /σθ (x<n ),
+
+xn = µθ (x<n ) + σθ (x<n ) · zn ,
+
+(2.2)
+
+where x, z are the input and output of each block. This can be viewed as "next-token prediction" with affine
+transformation. STARFlow (Gu et al., 2025a) introduces a deep-shallow architecture, where a deep AF block
+captures most of the model’s capacity, followed by a few shallow AF blocks that further refine the image
+generation. Note that if we have the deep AF block to follow the left-to-right causal order, it inherits the
+same causal structure as language models, making them a natural candidate for unifying continuous visual
+generation with discrete text modeling in an autoregressive manner.
+
+3
+
+STARFlow2
+
+This section details the three components of STARFlow2: the Pretzel architecture that vertically interleaves a
+pretrained VLM with a TARFlow stream (§ 3.1); the deep-shallow flow design that factorizes visual generation
+into global multimodal modeling and local refinement (§ 3.2); and the multi-stage training pipeline that
+progressively activates components (§ 3.3).
+
+3.1
+
+The Pretzel Architecture
+
+The core of STARFlow2 is the Pretzel architecture, which vertically interleaves two autoregressive streams—a
+pretrained VLM and a TARFlow stream—connected by residual skip connections. Both streams process the
+same interleaved multimodal sequence C = (c1 , . . . , cT ) under a single left-to-right causal mask, where each
+element ct is either a text token or a visual latent.
+4
+
+Stage I: Text-to-Image Generation
+𝓛𝑵𝑭
+
+Stage III: Interleaved Training
+
+𝓛𝐍𝐓𝐏
+
+𝓛𝐍𝐓𝐏
+
+𝓛𝐍𝐅
+
+𝓛𝐍𝐅
+
+TARFlow (→)
+TARFlow (→)
+VLM
+
+Shallow TARFlows (←
+→)
+
+Emb
+
+Img
+
+𝓛𝐍𝐓𝐏
+
+VLM
+
+Text
+
+Emb
+
+VLM
+
+Adapter
+
+Adapter
+
+Emb
+
+Shallow (←)
+Shallow (→)
+
+Emb
+Text
+
+Text
+
+Img
+
+Adapter
+Shallow (←)
+Shallow (→)
+
+Text
+
+Img
+
+Stage II: Multimodal Understanding
+Figure 3 Multi-Stage Training Pipeline of STARFlow2. Stage 1 : Train the TARFlow stream and shallow blocks
+
+on text-image pairs for text-to-image generation (VLM frozen). Stage 2 : Align the visual representation with the
+VLM by training the adapter on image-to-text tasks (shallow blocks and VLM frozen). Stage 3 : Activate the vertical
+skip connections of the Pretzel architecture and jointly optimize on a mixture of understanding, generation, editing,
+and interleaved tasks.
+
+The VLM stream is initialized from a pretrained vision-language model (Qwen2.5-VL-7B) and
+provides high-level semantic representations for language modeling and multimodal understanding. For text
+positions t ∈ M, the token is mapped to an embedding via the pretrained text embedding layer. For visual
+positions t ∈ N , the intermediate visual latents u (produced by the shallow flow blocks, described in § 3.2)
+are projected by a lightweight adapter into the VLM representation space. The VLM processes the full
+interleaved sequence and produces contextual hidden states yvlm .
+VLM Stream.
+
+The TARFlow stream is an autoregressive flow block that operates on the same multimodal
+sequence under the same causal mask. For each visual latent ut , where t ∈ N , it applies the autoregressive affine transformation defined in Eq. (2.2), predicting location and scale parameters conditioned on all
+preceding tokens in the multimodal sequence. For text positions, the TARFlow stream performs standard
+causal sequence modeling. Because both the VLM and TARFlow streams use the same left-to-right causal
+structure, they are architecturally compatible—this is what enables true unification.
+TARFlow Stream.
+
+The two streams exchange information through skip connections at every position—
+the defining feature of the Pretzel architecture (see Stage 3 in figure 3). Specifically, the TARFlow stream
+input and output head are defined per-position as:
+(
+ut + Wvlm · yvlm,t if t ∈ N (visual)
+TARFlow input: ĉt =
+(3.1)
+yvlm,t
+if t ∈ M (text)
+(
+
+2
+N µD (yD,t ), σD
+(yD,t )
+if t ∈ N (visual)
+
+Output sample: ôt =
+(3.2)
+Cat softmax LM (yvlm,t + WD · yD,t )
+if t ∈ M (text)
+Vertical Skip Connections.
+
+where Wvlm and WD are zero-initialized linear projections, yvlm,t and yD,t denote the VLM and TARFlow
+stream output at position t. The visual skip connection at the TARFlow input preserves the low-level visual
+information in ut while injecting high-level semantic information from the VLM into the TARFlow stream.
+For visual position at the output, the last-layer Deep TARFlow hidden state is projected to predict the affine
+5
+
+2
+parameters (µD , σD ) to induce the Gaussian distribution of N (µD , σD
+) over the intermediate visual latent.
+For text position, the language modeling head LM(·) maps the fused text representation to vocabulary logits,
+which define a categorical distribution (Cat(·)) over the next token. The text skip connection preserves the
+pretrained language modeling behavior of the VLM while allowing the Deep TARFlow to learn multimodal
+corrections. Both projections are zero-initialized so that STARFlow2 starts from the pretrained VLM and
+flow behaviors, gradually learning cross-modal corrections during training.
+
+3.2
+
+Deep-Shallow Flow Design
+
+A single autoregressive pass cannot fully capture the distribution of FAE latents, which exhibit strong local spatial correlations that a purely left-to-right model would need excessive depth to absorb. Following
+STARFlow (Gu et al., 2025a), STARFlow2 addresses this with a deep-shallow flow design that factorizes the
+generative process into two stages. A stack of visual-only shallow AF blocks (fS ) with alternating scan directions first transforms FAE latents into simpler intermediate representations u = fS (x) that can be effectively
+modeled by a single autoregressive pass. The TARFlow stream (fD ), within the Pretzel architecture, then
+models u conditioned on the full multimodal context. This factorization is essential: as shown in Gu et al.
+(2025a), the shallow blocks absorb the local complexity of the visual distribution, enabling the deep block to
+focus on global structure and cross-modal dependencies.
+The composed flow yields an exact log-likelihood objective:
+p(x) = p0 (z) |det JfD (u; C)| |det JfS (x)| ,
+
+(3.3)
+
+where z = fD (u; C) and p0 is a standard Gaussian prior. Both the shallow blocks and TARFlow stream
+contribute to the likelihood computation. Crucially, the shallow blocks operate exclusively on visual latents
+and do not interfere with the left-to-right causal structure of the Pretzel architecture, preserving cache-friendly
+interleaved generation.
+
+3.3
+
+Multi-Stage Training Pipeline
+
+We adopt a multi-stage training paradigm that progressively activates components of Pretzel.
+We first establish a strong visual generation backbone by training on
+large-scale text-image pairs for text-to-image generation. We optimize the TARFlow stream fD and the
+shallow blocks fS , while keeping the pretrained VLM frozen. The VLM encodes text captions into contextual
+representations that condition the flow, but receives no gradient updates. The training objective minimizes
+the negative log-likelihood of the composed flow:
+#
+"N 
+
+X 1
+∥zn ∥2 + log σD (u<n ; c) − log |det JfS (x)|
+LNF = Ex
+2
+n=1
+"N
+#
+X
+2
+= Ex
+− log N (un ; µD (u<n ; c), σD (u<n ; c)) − log |det JfS (x)| ,
+(3.4)
+Stage 1: Text-to-Image Generation.
+
+n=1
+
+where u = fS (x), zn = (un −µD )/σD , and c denotes the preceding multimodal context (e.g., the text caption
+in Stage 1). The second line reveals that the TARFlow stream performs Next Gaussian Prediction (NGP)
+in u-space—the continuous counterpart of next-token prediction: at each visual position, the model predicts
+the mean and scale of a Gaussian over the next latent un , conditioned on all preceding tokens, just as an
+LLM predicts a categorical distribution over the next text token. At inference, sampling from this predicted
+Gaussian yields:
+un = µD (u<n ; c) + σD (u<n ; c) · zn , zn ∼ N (0, I).
+(3.5)
+With the flow components trained, we align the intermediate visual representation u with the pretrained VLM so that it can serve as visual input for multimodal understanding. We
+train on image-to-text data including captioning and multimodal understanding tasks. We freeze the shallow
+Stage 2: Multimodal Understanding.
+
+6
+
+blocks and VLM, and optimize only the adapter that maps u into the VLM representation space using the
+next-token prediction loss:
+1 X
+LNTP = −
+log pθ (yt | C<t ) .
+(3.6)
+|M|
+t∈M
+
+Optionally, we can also distill from the frozen VLM (with its original visual encoder) to further improve
+alignment. This stage ensures the FAE latent space, originally designed for generation, also supports understanding through the VLM.
+In the final stage, we activate the vertical skip connections
+of the Pretzel architecture and jointly train on a mixture of data covering multimodal understanding, textto-image generation, image editing, and interleaved text-image generation. Since both projections Wvlm and
+WD are zero-initialized, STARFlow2 starts from the pretrained behaviors of Stages 1–2 and gradually learns
+cross-modal corrections. The joint objective combines the flow loss and next-token prediction:
+Stage 3: Interleaved Generation and Understanding.
+
+L = LNF + λ LNTP ,
+
+(3.7)
+
+where λ balances the two modality losses. This stage unifies all capabilities—understanding, generation,
+editing, and interleaved synthesis—within the Pretzel framework, with all components jointly optimized
+end-to-end.
+
+4
+
+Experimental Setup
+
+We construct a collection of text-image datasets to support the multi-stage training of STARFlow2.
+In Stage 1, we focus on establishing a strong text-to-image generation backbone using large-scale imagecaption data, including an in-house dataset along with CC12M (Changpinyo et al., 2021), and JourneyDB (Sun
+et al., 2023), totaling around 800M text–image pairs. In Stage 2, we train the visual adapter for multimodal
+understanding using a mixture of CC12M and Cambrian-7M (Tong et al., 2024a), an instruction-style visual
+question answering data. This stage is trained on approximately 200M examples for image-to-text generation.
+In Stage 3, we further train STARFlow2 on a broader mixture of datasets covering multimodal understanding,
+image generation, editing, and interleaved text-image generation datasets, including the in-house dataset in
+Stage 1, BLIP3-o-60K (Chen et al., 2025a), Cambrian-7M (Tong et al., 2024a), CoMM (Chen et al., 2025b),
+Pico-Banana (Qian et al., 2025), OmniEdit (Wei et al., 2024), and Zebra-CoT (Li et al., 2025a). This final
+stage is trained on approximately 80M examples.
+Datasets
+
+Evaluation We evaluate STARFlow2 on several multimodal understanding benchmarks: MME (Fu et al.,
+2025), SEED-Bench (Li et al., 2023), MMBench (Liu et al., 2024b), MMMU (Yue et al., 2024) to assess
+general multimodal perception and reasoning capability, and GQA (Hudson and Manning, 2019) for realworld visual reasoning and AI2D (Kembhavi et al., 2016) for scientific diagram comprehension. For visual
+generation, we evaluate our model on two widely used benchmarks: GenEval (Ghosh et al., 2023) and DPGBench (Hu et al., 2024a).
+
+We employ Qwen2.5-VL-7B-Instruct (Bai et al., 2025) as the pretrained VLM
+and FAE (Gao et al., 2025) trained on DINOv2-g/14 (Oquab et al., 2023) features as the image encoder.
+The pretrained VLM and the FAE encoder are kept frozen throughout all training stages. We follow the
+STARFlow (Gu et al., 2025a) design for the causal Deep TARFlow stream and the two visual-only shallow
+TARFlow blocks. To align flow-based visual latents with the VLM representation space, we introduce a
+FiLM-style (Perez et al., 2018) adapter, which first projects visual latents through a lightweight MLP stack
+and then applies adaptive LayerNorm modulation conditioned on the noise level. In addition, we adopt the
+multi-noise training strategy from iTARFlow (Chen et al., 2026) for visual generation. These altogether
+result in a total of 3.6B trainable parameters. All models are trained at 256 × 256 resolution with a global
+batch size of 1024. More details can be found in § C.
+Model and Training Details
+
+7
+
+Types
+
+Models
+
+# Params.
+
+MME-p↑
+
+GQA↑
+
+SEED↑
+
+MMB(en)↑
+
+MMMU(val)↑
+
+AI2D↑
+
+Und. Only
+
+LLaVA-v1.5 (Liu et al., 2024a)
+Qwen-VL-Chat (Bai et al., 2023)
+Qwen-2.5-VL-Instruct (Bai et al., 2025)
+
+7B
+7B
+7B
+
+1510.7
+1487.6
+1677.9
+
+62.0
+57.5
+60.7
+
+58.6
+58.2
+75.5
+
+64.3
+60.6
+83.8
+
+–
+–
+50.6
+
+–
+57.7
+82.3
+
+Composite
+Unified
+
+ILLUME (Wang et al., 2025a)
+BLIP3-o (Chen et al., 2025a)
+SEED-X (Ge et al., 2024)
+
+7B
+8B
+17B
+
+1445.3
+1682.6
+1457.0
+
+–
+–
+49.1
+
+72.9
+77.5
+66.5
+
+75.1
+75.5
+70.1
+
+38.2
+50.6
+35.6
+
+71.4
+–
+–
+
+Native Unified
+
+TUNA (Liu et al., 2025)
+Janus-Pro (Chen et al., 2025c)
+Mogao (Liao et al., 2025)
+Show-o2 (Xie et al., 2025)
+TUNA (Liu et al., 2025)
+Emu3 (Wang et al., 2024)
+BAGEL (Deng et al., 2025)
+STARFlow2 (Ours)
+
+1.5B
+7B
+7B
+7B
+7B
+8B
+14B
+10.6B
+
+1461.5
+1567.1
+1592.0
+1620.5
+1641.5
+–
+1687.0
+1528.8
+
+61.4
+62.0
+60.9
+63.1
+63.9
+60.3
+–
+55.8
+
+69.3
+72.1
+74.6
+69.8
+74.7
+68.2
+–
+71.1
+
+–
+79.2
+75.0
+79.3
+–
+58.5
+85.0
+71.5
+
+39.1
+41.0
+44.2
+48.9
+49.8
+31.6
+55.3
+44.7
+
+71.4
+–
+–
+78.6
+79.3
+70.0
+–
+67.7
+
+Table 1 Evaluation on multimodal understanding benchmarks.
+Type
+
+Method
+
+# Params.
+
+Single Obj.
+
+Two Obj.
+
+Counting
+
+Colors
+
+Position
+
+Color Attri.
+
+Overall↑
+
+Gen. Only
+
+SD3-Medium (Esser et al., 2024)
+FLUX.1 [dev]† (Batifol et al., 2025)
+Qwen-Image (Wu et al., 2025)
+
+2B
+12B
+20B
+
+0.99
+0.98
+0.99
+
+0.94
+0.93
+0.92
+
+0.72
+0.75
+0.89
+
+0.89
+0.93
+0.88
+
+0.33
+0.68
+0.76
+
+0.60
+0.65
+0.77
+
+0.74
+0.82
+0.87
+
+Composite
+Unified
+
+MetaQuery-XL (Pan et al., 2025)
+BLIP3-o (Chen et al., 2025a)
+UniWorld-V1† (Lin et al., 2025)
+SEED-X (Ge et al., 2024)
+
+7B
+8B
+12B
+17B
+
+–
+–
+0.98
+0.97
+
+–
+–
+0.93
+0.58
+
+–
+–
+0.81
+0.26
+
+–
+–
+0.89
+0.80
+
+–
+–
+0.74
+0.19
+
+–
+–
+0.71
+0.14
+
+0.80
+0.84
+0.84
+0.49
+
+Native Unified
+
+Transfusion (Zhou et al., 2024)
+Janus-Pro (Chen et al., 2025c)
+Mogao (Liao et al., 2025)
+Show-o2 (Xie et al., 2025)
+TUNA (Liu et al., 2025)
+Emu3 (Wang et al., 2024)
+BAGEL (Deng et al., 2025)
+BAGEL† (Deng et al., 2025)
+STARFlow2 (Ours)
+
+7B
+7B
+7B
+7B
+7B
+8B
+14B
+14B
+10.6B
+
+–
+0.99
+1.00
+1.00
+1.00
+–
+0.99
+0.98
+0.99
+
+–
+0.89
+0.97
+0.87
+0.97
+–
+0.94
+0.95
+0.89
+
+–
+0.59
+0.83
+0.58
+0.81
+–
+0.81
+0.84
+0.84
+
+–
+0.90
+0.93
+0.92
+0.91
+–
+0.88
+0.95
+0.80
+
+–
+0.79
+0.84
+0.52
+0.88
+–
+0.64
+0.78
+0.86
+
+–
+0.66
+0.80
+0.62
+0.83
+–
+0.63
+0.77
+0.56
+
+0.63
+0.80
+0.89
+0.76
+0.90
+0.66
+0.82
+0.88
+0.82
+
+Table 2 Evaluation of text-to-image generation on GenEval (Ghosh et al., 2023).
+
+†
+
+refers to the method
+
+using LLM rewriters.
+
+5
+
+Results
+
+5.1
+
+Quantitative Results
+
+We evaluate STARFlow2 on multiple multimodal understanding benchmarks, as
+shown in table 1. STARFlow2 achieves strong performance across standard benchmarks, including MMEP, GQA, SEED, MMBench, MMMU, and AI2D, demonstrating that the Pretzel architecture preserves the
+pretrained VLM’s multimodal perception and reasoning capabilities (D1) while simultaneously supporting
+flow-based visual generation. Note that STARFlow2 is evaluated at 256 × 256 resolution due to the current
+FAE encoder constraint. Despite this limitation, the model maintains effective understanding performance,
+confirming that integrating a TARFlow stream through vertical skip connections does not compromise the
+frozen VLM’s capabilities.
+Multimodal understanding.
+
+We further evaluate text-to-image generation on GenEval and DPG-Bench, as reported in
+tables 2 and 3. GenEval measures fine-grained instruction following across object presence, counting, colors,
+attributes, and spatial relationships, while DPG-Bench focuses on compositional text-to-image alignment at
+the global, entity, attribute, and relation levels. STARFlow2 achieves 0.82 on GenEval and 84.14 on DPGBench, demonstrating that autoregressive normalizing flows generate visually meaningful images (D2) while
+sharing the same causal decoding structure as text generation (D3).
+Image Generation.
+
+We compare the text-to-image performance of STARFlow2 after
+Stage 1 and Stage 3 on GenEval and DPG-Bench. Stage 1 trains the TARFlow stream and shallow TARFlows
+for text-to-image generation, while Stage 3 activates the vertical skip connections and jointly optimizes the
+Effect of Joint Training on Interleaved Data
+
+8
+
+Type
+
+Method
+
+# Params.
+
+Global
+
+Entity
+
+Attribute
+
+Relation
+
+Other
+
+Overall↑
+
+Gen. Only
+
+SD3-Medium (Esser et al., 2024)
+FLUX.1 [dev] (Batifol et al., 2025)
+Qwen-Image (Wu et al., 2025)
+
+2B
+12B
+20B
+
+87.90
+82.10
+91.32
+
+91.01
+89.50
+91.56
+
+88.83
+88.70
+92.02
+
+80.70
+91.10
+94.31
+
+88.68
+89.40
+92.73
+
+84.08
+84.00
+88.32
+
+Composite
+Unified
+
+OmniGen2 (Wu et al., 2026)
+BLIP3-o (Chen et al., 2025a)
+UniWorld-V1 (Lin et al., 2025)
+
+7B
+8B
+12B
+
+88.81
+–
+83.64
+
+88.83
+–
+88.39
+
+90.18
+–
+88.44
+
+89.37
+–
+89.27
+
+90.27
+–
+87.22
+
+83.57
+81.60
+81.38
+
+Native Unified
+
+Janus-Pro (Chen et al., 2025c)
+Mogao (Liao et al., 2025)
+Show-o2 (Xie et al., 2025)
+TUNA (Liu et al., 2025)
+Emu3 (Wang et al., 2024)
+BAGEL (Deng et al., 2025)
+STARFlow2 (Ours)
+
+7B
+7B
+7B
+7B
+8B
+14B
+10.6B
+
+86.90
+82.37
+89.00
+90.42
+–
+88.94
+91.45
+
+88.90
+90.03
+91.78
+91.68
+–
+90.37
+91.83
+
+89.40
+88.26
+89.96
+90.94
+–
+91.29
+88.91
+
+89.32
+93.18
+91.81
+91.87
+–
+90.82
+91.09
+
+89.48
+85.40
+91.64
+90.73
+–
+88.67
+88.61
+
+84.19
+84.33
+86.14
+86.76
+81.60
+85.07
+84.94
+
+Table 3 Evaluation of text-to-image generation on DPG-Bench (Hu et al., 2024a).
+
+Figure 4 Text-to-Image generation examples from STARFlow2 at 256 × 256 resolution.
+
+model on multimodal understanding, image generation, editing, and interleaved generation data. As shown
+in table 4, Stage 3 improves image generation performance on both benchmarks, with relative gains of 60.8%
+on GenEval and 3.6% on DPG-Bench. This indicates that joint multimodal training along with the vertical
+fusion in the Pretzel does not degrade the pretrained visual generation pathway.
+
+5.2
+
+Qualitative Results
+
+figure 4 shows representative text-to-image generation examples from STARFlow2. figure 5
+demonstrates examples in image editing and interleaved text-image generation. The qualitative results show that STARFlow2 can follow
+editing instructions, modify local attributes, and
+adjust visual content while preserving the overall scene structure, verifying it as a unified multimodal generator with cache-friendly interleaved
+generation.
+
+GenEval ↑
+
+DPG-Bench ↑
+
+Stage 1: Text-to-Image Generation
+Stage 3: Interleaved Training
+
+0.51
+0.82
+
+82.02
+84.94
+
+∆ Improvement
+
++0.31
+
++2.92
+
+Training Stage
+
+Table 4 Effect of interleaved training on text-to-image
+
+generation. We compare STARFlow2 after Stage 1 and
+Stage 3 using the overall scores on GenEval (Ghosh et al.,
+2023) and DPG-Bench (Hu et al., 2024a).
+
+9
+
+Input Image
+
+Edited Image
+
+Edited Image
+
+Edited Image
+
+Add a tiny captain’s hat
+on the cat’s head and
+keep it proportionate.
+
+Add a tropical island with
+palm trees in the distant
+background.
+
+Remove the sunglasses
+from the cat seamlessly,
+preserving details.
+
+Edited Image
+
+Edited Image
+
+Edited Image
+
+Add a small bee hovering
+near the flower cluster.
+
+Change the white petals
+to pale pink while keeping
+the yellow centers intact.
+
+Change the dark
+background into a softly
+blurred forest scene.
+
+Input Image
+
+Q: There are several catshaped figurines arranged
+in a row. If the yellow
+figurine on the far right is
+removed, how many catshaped figurines are left?
+
+A: <think> By visually
+inspecting the image,
+we can confirm the
+presence of several
+cat-shaped figurines
+
+When the yellow figurine
+on the far right is
+removed, the remaining
+cat-shaped figurines are
+as follows … </think>
+Final Answer: 6
+
+Figure 5 Image editing and interleaved text-image generation examples from STARFlow2.
+
+5.3
+
+Pretzel vs. Bagel (MoT)
+
+Mixture-of-Transformers (MoT) (Liang et al., 2024) has been
+widely adopted in unified multimodal models (Shi et al., 2024;
+Deng et al., 2025; Liao et al., 2025), including BAGEL (Deng
+et al., 2025). When applying MoT to combine a pretrained
+VLM with TARFlow, we find two failure modes: (1) Freezing the VLM and training only the TARFlow-specific branch
+leads to inferior generation (figure 6), potentially because horFigure 6 Images generated by adopting the
+izontal MoT-style fusion is ill-suited to single-pass causal auMoT-style (Liang et al., 2024) fusion.
+toregressive flows: unlike diffusion models, TARFlow cannot iteratively incorporate VLM conditioning across
+layers and instead relies mainly on same-layer attention; (2) Jointly finetuning the VLM degrades understanding (MME drops to ∼800), suggesting that naively adapting VLM parameters for flow-based generation risks
+erasing pretrained understanding ability before learning effective unified generation. These observations
+motivate Pretzel: by vertically interleaving a frozen VLM with a trainable TARFlow stream through zeroinitialized skip connections, Pretzel preserves pretrained understanding while enabling the flow to access
+rich VLM representations at every position. Empirically, Pretzel improves generation while maintaining
+substantially stronger understanding than MoT.
+
+5.4
+
+Analysis of Vertical Skip Connections
+
+The Pretzel architecture employs the vertical skip connections to allow information exchange between the
+VLM and TARFlow stream. Since these connections are activated only in Stage 3 with zero-initialized
+10
+
+(a) Visual Skip Connection
+
+(b) Text Skip Connection
+
+Figure 7 Analysis of the vertical skip connection.
+
+projections, as described in § 3.3, we therefore examine whether the later-activated connections become
+effectively used after training.
+We first focus on the visual vertical skip connection at the TARFlow input in Eq. (3.1), which injects the VLM
+representation yvlm,t into TARFlow at each visual position t ∈ N . Specifically, we measure the contribution
+ratio rtvis and directional alignment svis
+between the intermediate TARFlow visual latent and the projected
+t
+VLM feature as follows:
+rtvis =
+
+∥Wvlm yvlm,t ∥2
+,
+∥ut ∥2 + ∥Wvlm yvlm,t ∥2
+
+svis
+t = cos(ut , Wvlm yvlm,t ) ,
+
+t ∈ N.
+
+(5.1)
+
+We perform text-to-images generation from 50 randomly sampled text prompts and visualize the distributions of these two quantities in figure 7 (a). We observe that the contribution ratio has a mean of 0.472,
+indicating that the projected VLM stream accounts for a substantial fraction of the fused representation magnitude. Meanwhile, the near-zero cosine similarity suggests that the VLM stream contributes complementary
+information through the vertical skip connection.
+Similarly, for the textual vertical skip connection at the output in Eq. (3.2), we analyze how much the
+TARFlow stream contributes to the final language-modeling representation. For each text position t ∈ M,
+we define the contribution ratio rttxt and the cosine similarity stxt
+t :
+rttxt =
+
+∥WD yD,t ∥2
+,
+∥yvlm,t ∥2 + ∥WD yD,t ∥2
+
+stxt
+= cos(yvlm,t , WD yD,t ) ,
+t
+
+t ∈ M.
+
+(5.2)
+
+As shown in figure 7 (b), the textual skip connection exhibits a much smaller contribution ratio, suggesting
+that the projected TARFlow output states WD yD,t only lightly corrects the pretrained VLM representation.
+This is consistent with the design goal of preserving the pretrained language modeling capability while
+allowing TARFlow to provide modest multimodal corrections.
+
+6
+
+Related Work
+
+Generative Modeling Paradigms. Text generation is dominated by autoregressive LLMs (Achiam et al., 2023),
+while visual generation is led by diffusion and flow-matching methods (Ho et al., 2020; Rombach et al.,
+2022; Peebles and Xie, 2023; Lipman et al., 2023; Esser et al., 2024) whose iterative sampling is structurally
+distinct from single-pass autoregressive decoding. Discrete tokenization (Van Den Oord et al., 2017; Yu et al.,
+2024; Luo et al., 2024) bridges this gap but introduces quantization loss. Normalizing flows (Dinh et al.,
+2014; Rezende and Mohamed, 2015; Kingma and Dhariwal, 2018; Ho et al., 2019) offer exact likelihood and
+single-pass sampling; recent TARFlow-style models (Zhai et al., 2025; Gu et al., 2025a,b) parameterize flows
+with causal Transformers, matching diffusion quality while sharing the same left-to-right structure as LLMs.
+STARFlow2 extends autoregressive flows from vision-only generation to unified multimodal modeling for the
+first time.
+
+A prominent approach combines autoregressive language modeling with diffusion
+for images (Zhou et al., 2024; Xie et al., 2024, 2025; Shi et al., 2024; Liu et al., 2025, 2026; Deng et al., 2025;
+Liao et al., 2025), but inherits a structural asymmetry: text tokens enter the KV-cache causally while images
+Unified Multimodal Models.
+
+11
+
+require iterative denoising and re-encoding for interleaved generation. MoT (Liang et al., 2024), adopted in
+BAGEL (Deng et al., 2025), routes modalities to separate feed-forward parameters—a horizontal separation
+that maintains two sub-networks within one shell. Discrete unified approaches (Wang et al., 2024; Li et al.,
+2025b; Chen et al., 2025c,a) avoid the hybrid design but sacrifice continuous fidelity. STARFlow2 achieves
+true unification via the Pretzel architecture, which vertically interleaves TARFlow and VLM streams under
+the same causal mask with skip connections, avoiding both re-encoding overhead and routing complexity.
+Many unified models decouple understanding and generation representations (Chen
+et al., 2025c; Xie et al., 2024; Tong et al., 2024b), while recent work explores shared representations (Liu
+et al., 2025; Qu et al., 2025). STARFlow2 operates in the FAE latent space (Gao et al., 2025), which
+provides compact continuous latents serving both understanding and flow-based generation within a single
+representation.
+Visual Representations.
+
+7
+
+Conclusion
+
+We presented STARFlow2, a unified multimodal model that bridges language models and normalizing flows
+under the same causal Transformer mechanism via the Pretzel architecture. By vertically interleaving a frozen
+pretrained VLM with a TARFlow stream through residual skip connections, STARFlow2 simultaneously
+satisfies three desiderata: preserving pretrained multimodal understanding (D1), generating high-fidelity
+continuous images without quantization (D2), and unifying both modalities under a single causal mechanism
+without diffusion’s iterative denoising (D3). Together with a deep–shallow TARFlow design and a unified FAE
+latent space, the architecture supports multimodal understanding, text-to-image generation, image editing,
+and interleaved text–image generation with cache-friendly inference. Experiments show that STARFlow2
+achieves strong image generation (0.82 GenEval, 84.14 DPG-Bench) while retaining the pretrained VLM’s
+multimodal capabilities—and that joint training further improves generation by 60.8% on GenEval relative to
+the generation-only stage. These results establish autoregressive normalizing flows as a principled foundation
+for unified multimodal modeling. Scaling to higher resolutions, end-to-end training across all components,
+and improving fine-grained visual fidelity remain important directions for future work (see § A).
+
+12
+
+References
+Josh Achiam, Steven Adler, Sandhini Agarwal, Lama Ahmad, Ilge Akkaya, Florencia Leoni Aleman, Diogo Almeida,
+Janko Altenschmidt, Sam Altman, Shyamal Anadkat, et al. Gpt-4 technical report. arXiv preprint arXiv:2303.08774,
+2023.
+Jinze Bai, Shuai Bai, Shusheng Yang, Shijie Wang, Sinan Tan, Peng Wang, Junyang Lin, Chang Zhou, and Jingren
+Zhou. Qwen-vl: A frontier large vision-language model with versatile abilities. CoRR, abs/2308.12966, 2023.
+Shuai Bai, Keqin Chen, Xuejing Liu, Jialin Wang, Wenbin Ge, Sibo Song, Kai Dang, Peng Wang, Shijie Wang, Jun
+Tang, Humen Zhong, Yuanzhi Zhu, Mingkun Yang, Zhaohai Li, Jianqiang Wan, Pengfei Wang, Wei Ding, Zheren
+Fu, Yiheng Xu, Jiabo Ye, Xi Zhang, Tianbao Xie, Zesen Cheng, Hang Zhang, Zhibo Yang, Haiyang Xu, and
+Junyang Lin. Qwen2.5-vl technical report. arXiv preprint arXiv:2502.13923, 2025.
+Stephen Batifol, Andreas Blattmann, Frederic Boesel, Saksham Consul, Cyril Diagne, Tim Dockhorn, Jack English,
+Zion English, Patrick Esser, Sumith Kulal, et al. Flux. 1 kontext: Flow matching for in-context image generation
+and editing in latent space. arXiv e-prints, pages arXiv–2506, 2025.
+Soravit Changpinyo, Piyush Sharma, Nan Ding, and Radu Soricut. Conceptual 12m: Pushing web-scale image-text
+pre-training to recognize long-tail visual concepts. In Proceedings of the IEEE/CVF conference on computer vision
+and pattern recognition, pages 3558–3568, 2021.
+Jiuhai Chen, Zhiyang Xu, Xichen Pan, Yushi Hu, Can Qin, Tom Goldstein, Lifu Huang, Tianyi Zhou, Saining Xie,
+Silvio Savarese, et al. Blip3-o: A family of fully open unified multimodal models-architecture, training and dataset.
+arXiv preprint arXiv:2505.09568, 2025a.
+Tianrong Chen, Jiatao Gu, David Berthelot, Joshua Susskind, and Shuangfei Zhai. Normalizing flows with iterative
+denoising. arXiv preprint arXiv:2604.20041, 2026.
+Wei Chen, Lin Li, Yongqi Yang, Bin Wen, Fan Yang, Tingting Gao, Yu Wu, and Long Chen. Comm: A coherent
+interleaved image-text dataset for multimodal understanding and generation. In Proceedings of the Computer Vision
+and Pattern Recognition Conference, pages 8073–8082, 2025b.
+Xiaokang Chen, Zhiyu Wu, Xingchao Liu, Zizheng Pan, Wen Liu, Zhenda Xie, Xingkai Yu, and Chong Ruan. Janus-pro:
+Unified multimodal understanding and generation with data and model scaling. arXiv preprint arXiv:2501.17811,
+2025c.
+Ethan Chern, Zhulin Hu, Steffi Chern, Siqi Kou, Jiadi Su, Yan Ma, Zhijie Deng, and Pengfei Liu. Thinking with
+generated images. arXiv preprint arXiv:2505.22525, 2025.
+Chaorui Deng, Deyao Zhu, Kunchang Li, Chenhui Gou, Feng Li, Zeyu Wang, Shu Zhong, Weihao Yu, Xiaonan Nie,
+Ziang Song, et al. Emerging properties in unified multimodal pretraining. arXiv preprint arXiv:2505.14683, 2025.
+Laurent Dinh, David Krueger, and Yoshua Bengio. Nice: Non-linear independent components estimation. arXiv
+preprint arXiv:1410.8516, 2014.
+Laurent Dinh, Jascha Sohl-Dickstein, and Samy Bengio.
+arXiv:1605.08803, 2016.
+
+Density estimation using real nvp.
+
+arXiv preprint
+
+Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi, Dominik
+Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling rectified flow transformers for high-resolution image synthesis.
+In Forty-first international conference on machine learning, 2024.
+Chaoyou Fu, Peixian Chen, Yunhang Shen, Yulei Qin, Mengdan Zhang, Xu Lin, Jinrui Yang, Xiawu Zheng, Ke Li,
+Xing Sun, et al. Mme: A comprehensive evaluation benchmark for multimodal large language models. In The
+Thirty-ninth Annual Conference on Neural Information Processing Systems Datasets and Benchmarks Track, 2025.
+Yuan Gao, Chen Chen, Tianrong Chen, and Jiatao Gu. One layer is enough: Adapting pretrained visual encoders for
+image generation. arXiv preprint arXiv:2512.07829, 2025.
+Yuying Ge, Sijie Zhao, Chen Li, Yixiao Ge, and Ying Shan. Seed-data-edit technical report: A hybrid dataset for
+instructional image editing. arXiv preprint arXiv:2405.04007, 2024.
+Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt. Geneval: An object-focused framework for evaluating
+text-to-image alignment. Advances in Neural Information Processing Systems, 36:52132–52152, 2023.
+
+13
+
+Jiatao Gu, Tianrong Chen, David Berthelot, Huangjie Zheng, Yuyang Wang, Ruixiang Zhang, Laurent Dinh,
+Miguel Angel Bautista, Josh Susskind, and Shuangfei Zhai. Starflow: Scaling latent normalizing flows for highresolution image synthesis. arXiv preprint arXiv:2506.06276, 2025a.
+Jiatao Gu, Ying Shen, Tianrong Chen, Laurent Dinh, Yuyang Wang, Miguel Angel Bautista, David Berthelot, Josh
+Susskind, and Shuangfei Zhai. Starflow-v: End-to-end video generative modeling with normalizing flow. arXiv
+preprint arXiv:2511.20462, 2025b.
+Jonathan Ho, Xi Chen, Aravind Srinivas, Yan Duan, and Pieter Abbeel. Flow++: Improving flow-based generative
+models with variational dequantization and architecture design. In International conference on machine learning,
+pages 2722–2730. PMLR, 2019.
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. Advances in Neural Information
+Processing Systems, 33:6840–6851, 2020.
+Xiwei Hu, Rui Wang, Yixiao Fang, Bin Fu, Pei Cheng, and Gang Yu. Ella: Equip diffusion models with llm for
+enhanced semantic alignment. arXiv preprint arXiv:2403.05135, 2024a.
+Yushi Hu, Weijia Shi, Xingyu Fu, Dan Roth, Mari Ostendorf, Luke Zettlemoyer, Noah A Smith, and Ranjay Krishna.
+Visual sketchpad: Sketching as a visual chain of thought for multimodal language models. Advances in Neural
+Information Processing Systems, 37:139348–139379, 2024b.
+Drew A Hudson and Christopher D Manning. Gqa: A new dataset for real-world visual reasoning and compositional
+question answering. In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pages
+6700–6709, 2019.
+Aniruddha Kembhavi, Mike Salvato, Eric Kolve, Minjoon Seo, Hannaneh Hajishirzi, and Ali Farhadi. A diagram is
+worth a dozen images. In European conference on computer vision, pages 235–251. Springer, 2016.
+Durk P Kingma and Prafulla Dhariwal. Glow: Generative flow with invertible 1x1 convolutions. Advances in neural
+information processing systems, 31, 2018.
+Durk P Kingma, Tim Salimans, Rafal Jozefowicz, Xi Chen, Ilya Sutskever, and Max Welling. Improved variational
+inference with inverse autoregressive flow. Advances in neural information processing systems, 29, 2016.
+Ang Li, Charles Wang, Deqing Fu, Kaiyu Yue, Zikui Cai, Wang Bill Zhu, Ollie Liu, Peng Guo, Willie Neiswanger,
+Furong Huang, et al.
+Zebra-cot: A dataset for interleaved vision language reasoning.
+arXiv preprint
+arXiv:2507.16746, 2025a.
+Bohao Li, Rui Wang, Guangzhi Wang, Yuying Ge, Yixiao Ge, and Ying Shan. Seed-bench: Benchmarking multimodal
+llms with generative comprehension. arXiv preprint arXiv:2307.16125, 2023.
+Han Li, Xinyu Peng, Yaoming Wang, Zelin Peng, Xin Chen, Rongxiang Weng, Jingang Wang, Xunliang Cai, Wenrui
+Dai, and Hongkai Xiong. Onecat: Decoder-only auto-regressive model for unified understanding and generation.
+arXiv preprint arXiv:2509.03498, 2025b.
+Weixin Liang, Lili Yu, Liang Luo, Srinivasan Iyer, Ning Dong, Chunting Zhou, Gargi Ghosh, Mike Lewis, Wen-tau Yih,
+Luke Zettlemoyer, et al. Mixture-of-transformers: A sparse and scalable architecture for multi-modal foundation
+models. arXiv preprint arXiv:2411.04996, 2024.
+Chao Liao, Liyang Liu, Xun Wang, Zhengxiong Luo, Xinyu Zhang, Wenliang Zhao, Jie Wu, Liang Li, Zhi Tian,
+and Weilin Huang. Mogao: An omni foundation model for interleaved multi-modal generation. arXiv preprint
+arXiv:2505.05472, 2025.
+Bin Lin, Zongjian Li, Xinhua Cheng, Yuwei Niu, Yang Ye, Xianyi He, Shenghai Yuan, Wangbo Yu, Shaodong Wang,
+Yunyang Ge, et al. Uniworld-v1: High-resolution semantic encoders for unified visual understanding and generation.
+arXiv preprint arXiv:2506.03147, 2025.
+Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matthew Le. Flow matching for generative
+modeling. In The Eleventh International Conference on Learning Representations, 2023. URL https://openreview.net/
+forum?id=PqvMRDCJT9t.
+Haotian Liu, Chunyuan Li, Yuheng Li, and Yong Jae Lee. Improved baselines with visual instruction tuning. In
+Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pages 26296–26306, 2024a.
+Yuan Liu, Haodong Duan, Yuanhan Zhang, Bo Li, Songyang Zhang, Wangbo Zhao, Yike Yuan, Jiaqi Wang, Conghui
+He, Ziwei Liu, et al. Mmbench: Is your multi-modal model an all-around player? In European conference on
+computer vision, pages 216–233. Springer, 2024b.
+
+14
+
+Zhiheng Liu, Weiming Ren, Haozhe Liu, Zijian Zhou, Shoufa Chen, Haonan Qiu, Xiaoke Huang, Zhaochong An,
+Fanny Yang, Aditya Patel, et al. Tuna: Taming unified visual representations for native unified multimodal models.
+arXiv preprint arXiv:2512.02014, 2025.
+Zhiheng Liu, Weiming Ren, Xiaoke Huang, Shoufa Chen, Tianhong Li, Mengzhao Chen, Yatai Ji, Sen He, Jonas
+Schult, Belinda Zeng, et al. Tuna-2: Pixel embeddings beat vision encoders for multimodal understanding and
+generation. arXiv preprint arXiv:2604.24763, 2026.
+Zhuoyan Luo, Fengyuan Shi, Yixiao Ge, Yujiu Yang, Limin Wang, and Ying Shan. Open-magvit2: An open-source
+project toward democratizing auto-regressive visual generation. arXiv preprint arXiv:2409.04410, 2024.
+Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo, Marc Szafraniec, Vasil Khalidov, Pierre Fernandez,
+Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. Dinov2: Learning robust visual features without
+supervision. arXiv preprint arXiv:2304.07193, 2023.
+Xichen Pan, Satya Narayan Shukla, Aashu Singh, Zhuokai Zhao, Shlok Kumar Mishra, Jialiang Wang, Zhiyang Xu,
+Jiuhai Chen, Kunpeng Li, Felix Juefei-Xu, et al. Transfer between modalities with metaqueries. arXiv preprint
+arXiv:2504.06256, 2025.
+George Papamakarios, Theo Pavlakou, and Iain Murray. Masked autoregressive flow for density estimation. Advances
+in neural information processing systems, 30, 2017.
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision, pages 4195–4205, 2023.
+Ethan Perez, Florian Strub, Harm De Vries, Vincent Dumoulin, and Aaron Courville. Film: Visual reasoning with a
+general conditioning layer. In Proceedings of the AAAI conference on artificial intelligence, volume 32, 2018.
+Yusu Qian, Eli Bocek-Rivele, Liangchen Song, Jialing Tong, Yinfei Yang, Jiasen Lu, Wenze Hu, and Zhe Gan. Picobanana-400k: A large-scale dataset for text-guided image editing. arXiv preprint arXiv:2510.19808, 2025.
+Liao Qu, Huichao Zhang, Yiheng Liu, Xu Wang, Yi Jiang, Yiming Gao, Hu Ye, Daniel K Du, Zehuan Yuan, and
+Xinglong Wu. Tokenflow: Unified image tokenizer for multimodal understanding and generation. In Proceedings of
+the Computer Vision and Pattern Recognition Conference, pages 2545–2555, 2025.
+Danilo Rezende and Shakir Mohamed. Variational inference with normalizing flows. In International conference on
+machine learning, pages 1530–1538. PMLR, 2015.
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. High-resolution image
+synthesis with latent diffusion models. In Proceedings of the IEEE/CVF conference on computer vision and pattern
+recognition, pages 10684–10695, 2022.
+Weijia Shi, Xiaochuang Han, Chunting Zhou, Weixin Liang, Xi Victoria Lin, Luke Zettlemoyer, and Lili Yu. Lmfusion:
+Adapting pretrained language models for multimodal generation. arXiv preprint arXiv:2412.15188, 2024.
+Keqiang Sun, Junting Pan, Yuying Ge, Hao Li, Haodong Duan, Xiaoshi Wu, Renrui Zhang, Aojun Zhou, Zipeng Qin,
+Yi Wang, et al. Journeydb: A benchmark for generative image understanding. Advances in neural information
+processing systems, 36:49659–49678, 2023.
+Peter Tong, Ellis Brown, Penghao Wu, Sanghyun Woo, Adithya Jairam Vedagiri IYER, Sai Charitha Akula, Shusheng
+Yang, Jihan Yang, Manoj Middepogu, Ziteng Wang, et al. Cambrian-1: A fully open, vision-centric exploration of
+multimodal llms. Advances in Neural Information Processing Systems, 37:87310–87356, 2024a.
+Shengbang Tong, David Fan, Jiachen Zhu, Yunyang Xiong, Xinlei Chen, Koustuv Sinha, Michael Rabbat, Yann LeCun,
+Saining Xie, and Zhuang Liu. Metamorph: Multimodal understanding and generation via instruction tuning. arXiv
+preprint arXiv:2412.14164, 2024b.
+Aaron Van Den Oord, Oriol Vinyals, et al. Neural discrete representation learning. Advances in neural information
+processing systems, 30, 2017.
+Chunwei Wang, Guansong Lu, Junwei Yang, Runhui Huang, Jianhua Han, Lu Hou, Wei Zhang, and Hang Xu. Illume:
+Illuminating your llms to see, draw, and self-enhance. In Proceedings of the IEEE/CVF International Conference
+on Computer Vision, pages 21612–21622, 2025a.
+Xinlong Wang, Xiaosong Zhang, Zhengxiong Luo, Quan Sun, Yufeng Cui, Jinsheng Wang, Fan Zhang, Yueze Wang,
+Zhen Li, Qiying Yu, et al. Emu3: Next-token prediction is all you need. arXiv preprint arXiv:2409.18869, 2024.
+
+15
+
+Yuqing Wang, Zhijie Lin, Yao Teng, Yuanzhi Zhu, Shuhuai Ren, Jiashi Feng, and Xihui Liu. Bridging continuous and
+discrete tokens for autoregressive visual generation. arXiv preprint arXiv:2503.16430, 2025b.
+Cong Wei, Zheyang Xiong, Weiming Ren, Xeron Du, Ge Zhang, and Wenhu Chen. Omniedit: Building image
+editing generalist models through specialist supervision. In The Thirteenth International Conference on Learning
+Representations, 2024.
+Chenfei Wu, Jiahao Li, Jingren Zhou, Junyang Lin, Kaiyuan Gao, Kun Yan, Sheng-ming Yin, Shuai Bai, Xiao Xu,
+Yilei Chen, et al. Qwen-image technical report. arXiv preprint arXiv:2508.02324, 2025.
+Chenyuan Wu, Pengfei Zheng, Ruiran Yan, Shitao Xiao, Xin Luo, Yueze Wang, Wanli Li, Xiyan Jiang, Yexin Liu,
+Junjie Zhou, Ze Liu, Ziyi Xia, Chaofan Li, Haoge Deng, Jiahao Wang, Kun Luo, Bo Zhang, Defu Lian, Xinlong
+Wang, Zhongyuan Wang, Tiejun Huang, and Zheng Liu. Omnigen2: Towards instruction-aligned multimodal
+generation, 2026. URL https://arxiv.org/abs/2506.18871.
+Jinheng Xie, Weijia Mao, Zechen Bai, David Junhao Zhang, Weihao Wang, Kevin Qinghong Lin, Yuchao Gu, Zhijie
+Chen, Zhenheng Yang, and Mike Zheng Shou. Show-o: One single transformer to unify multimodal understanding
+and generation. arXiv preprint arXiv:2408.12528, 2024.
+Jinheng Xie, Zhenheng Yang, and Mike Zheng Shou. Show-o2: Improved native unified multimodal models. arXiv
+preprint arXiv:2506.15564, 2025.
+Lijun Yu, José Lezama, Nitesh Bharadwaj Gundavarapu, Luca Versari, Kihyuk Sohn, David Minnen, Yong Cheng,
+Agrim Gupta, Xiuye Gu, Alexander G Hauptmann, et al. Language model beats diffusion-tokenizer is key to visual
+generation. In ICLR, 2024.
+Xiang Yue, Yuansheng Ni, Kai Zhang, Tianyu Zheng, Ruoqi Liu, Ge Zhang, Samuel Stevens, Dongfu Jiang, Weiming
+Ren, Yuxuan Sun, et al. Mmmu: A massive multi-discipline multimodal understanding and reasoning benchmark
+for expert agi. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+9556–9567, 2024.
+Shuangfei Zhai, Ruixiang ZHANG, Preetum Nakkiran, David Berthelot, Jiatao Gu, Huangjie Zheng, Tianrong Chen,
+Miguel Ángel Bautista, Navdeep Jaitly, and Joshua M Susskind. Normalizing flows are capable generative models.
+In Forty-second International Conference on Machine Learning, 2025.
+Chunting Zhou, Lili Yu, Arun Babu, Kushal Tirumala, Michihiro Yasunaga, Leonid Shamis, Jacob Kahn, Xuezhe Ma,
+Luke Zettlemoyer, and Omer Levy. Transfusion: Predict the next token and diffuse images with one multi-modal
+model. arXiv preprint arXiv:2408.11039, 2024.
+Zijun Zhou, Yingying Deng, Xiangyu He, Weiming Dong, and Fan Tang. Multi-turn consistent image editing. arXiv
+preprint arXiv:2505.04320, 2025.
+
+A
+
+Limitations and Future Work
+
+While STARFlow2 demonstrates the potential of TARFlow-style normalizing flows for unified multimodal
+modeling, several limitations remain. First, STARFlow2 relies on a multi-stage training pipeline to stably
+integrate the pretrained VLM, FAE visual representation, adapter, and TARFlow components. Although
+effective, this staged procedure introduces additional complexity and may lead to under-optimization. A
+natural direction for future work is to optimize all components end-to-end, allowing the visual representation
+and cross-modal fusion modules to be jointly shaped by both next-token prediction and TARFlow-based
+likelihood objectives.
+Second, the current model is constrained by the pretrained FAE encoder. In particular, the image resolution
+and visual quality are limited by the FAE latent space, which can affect fine-grained visual fidelity and text
+rendering. Replacing the pretrained FAE encoder with a more native visual representation, such as pixel-level
+or patch-level embeddings, is a promising direction. This would reduce dependence on an external visual
+tokenizer or autoencoder and move STARFlow2 toward a more fully native unified multimodal model.
+Finally, although STARFlow2 supports multimodal understanding, image generation, editing, and interleaved
+text–image generation in a single causal framework, it is not yet state-of-the-art on all benchmarks. Improving
+data scale, training stability, visual representation learning, and long-context interleaved generation remains
+
+16
+
+important future work. Nevertheless, our results suggest that autoregressive normalizing flows offer a promising foundation for unified multimodal modeling, providing a new direction that combines continuous visual
+generation, exact likelihood training, and cache-friendly causal decoding within a single architecture.
+
+B
+
+Impact Statement
+
+The proposed method explores autoregressive normalizing flows as a foundation for unified multimodal understanding and generation. By enabling text and visual latents to be generated under the same causal
+framework, this work may contribute to more efficient and flexible multimodal systems, particularly for
+interleaved text-image generation, image editing, and interactive visual reasoning. More broadly, unified
+multimodal models could improve accessibility and communication by helping users express ideas across
+modalities, generate visual explanations, and interact with information in more natural ways. They may
+also support applications in domains such as media production, data visualization, simulation, and assistive
+technologies.
+
+C
+
+Implementation Details
+
+C.1
+
+Architecture Design
+Component
+
+Specification
+
+Pretrained VLM
+FAE
+Deep TARFlow fD
+Shallow TARFlows fS
+Visual adapter
+Trainable parameters
+
+Qwen2.5-VL-7B-Instruct (Bai et al., 2025) (frozen)
+FAE (Gao et al., 2025) on DINOv2-g/14 (Oquab et al., 2023) (frozen)
+24 Transformer Layers, width 3072
+2 Blocks, 4 Transformer Layers each Block, width 3072
+1 MLP, 1 FiLM Layer
+3.6B
+
+Table 5 Model specification of STARFlow2. The pretrained VLM and FAE encoder are kept frozen.
+
+C.2
+
+Training Details
+
+STARFlow2 is trained on 64 H100 GPUs. In all the experiments, we share the following training configuration
+for our proposed STARFlow2.
+training config:
+batch_size=1024
+optimizer='AdamW'
+adam_beta1=0.9
+adam_beta2=0.95
+adam_eps=1e-8
+min_learning_rate=1e-6
+learning_rate_schedule=cosine
+weight_decay=1e-4
+mixed_precision_training=bf16
+We use a learning rate of 1e − 4 for Stage 1 and Stage 2 training and a learning rate of 5e − 5 for Stage 3
+
+D
+
+Qualitative Examples
+
+figures 8 and 9 shows qualitative examples for text-to-image generation and image editing examples.
+Apple and the Apple logo are trademarks of Apple Inc., registered in the U.S. and other countries and regions.
+
+17
+
+Figure 8 Text-to-Image generation examples from STARFlow2 at 256 × 256 resolution.
+
+18
+
+Figure 9 Image editing examples from STARFlow2.
+
+19
+
+

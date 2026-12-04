@@ -1,0 +1,2762 @@
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+1
+
+A Survey on Cache Methods in Diffusion
+Models: Toward Efficient Multi-Modal Generation
+Jiacheng Liu1 , Xinyu Wang1,2 , Yuqi Lin1 , Zhikai Wang1 , Peiru Wang1 , Peiliang Cai1 ,
+Qinming Zhou1,2 , Zhengan Yan1 , Zexuan Yan1 , Zhengyi Shi1 , Chang Zou1 , Yue Ma1,3 , Linfeng Zhang1†
+1 Shanghai Jiao Tong University
+
+2 Tsinghua University
+
+3 The Hong Kong University of Science and Technology
+
+arXiv:2510.19755v3 [cs.LG] 1 Nov 2025
+
+: Cache4Diffusion
+Awesome-Diffusion-Acceleration-Cache
+
+Abstract—Diffusion Models have emerged as a cornerstone
+of contemporary generative AI, owing to their exceptional
+generation quality and controllability. However, their inherent
+“multi-step iterations” and “complex backbone networks” inference paradigm results in prohibitive computational overhead
+and significant generation latency, which has become a critical
+bottleneck hindering their deployment in real-time interactive applications. Although existing acceleration techniques have made
+some progress, they often face challenges such as limited applicability, high training costs, or a degradation in generation quality.
+Against this backdrop, Diffusion Caching presents a promising
+technical pathway as a training-free, architecture-agnostic, and
+efficient inference paradigm. Its core mechanism lies in accurately
+identifying and reusing the intrinsic computational redundancies
+within the diffusion inference process. Through feature-level
+cross-step reuse and inter-layer scheduling, it effectively reduces
+the computational load without altering the model parameters.
+This paper systematically reviews the theoretical foundations
+and technological evolution of Diffusion Caching and proposes
+a unified framework for its classification and analysis. Through
+a comparative analysis of representative methods, we indicate
+that Diffusion Caching exhibits a clear evolutionary trajectory
+from “static reuse” to “dynamic prediction”. This trend not only
+enhances the flexibility of caching mechanisms in addressing
+the computational demands of diverse generation tasks but also
+holds great potential for deep integration with other mainstream
+acceleration techniques, such as sampling optimization and model
+distillation, to jointly construct a unified and efficient inference
+framework for future multimodal and interactive applications.
+Through this systematic review and forward-looking analysis,
+this paper aims to provide researchers with a clear technological
+roadmap for Diffusion Caching. We argue that this efficient inference paradigm will become a key enabling technology, driving
+the advancement of generative AI towards real-time performance
+and widespread adoption, thereby injecting new vitality into
+the theoretical construction and practical implementation of
+“Efficient Generative Intelligence”.
+Index Terms—Diffusion Models, Cache-based Acceleration,
+Inference Acceleration, Feature Cache
+
+I. I NTRODUCTION
+A. Background
+In recent years, Diffusion Models (DMs) have achieved
+groundbreaking progress in the field of generative artificial
+intelligence , particularly in image and video generation [1],
+[2]. They have emerged as the most representative generative
+† Corresponding author. Email: zhanglinfeng@sjtu.edu.cn
+
+paradigm following GANs [3] and VAEs [4]. With the rise
+of the Diffusion Transformer (DiT) [5] architecture, newgeneration models such as FLUX [6] and Qwen-Image [7] in
+the field of image generation have shown strong generative capabilities. At the same time, in the field of video generation, a
+large amount of industrial investment has promoted the development of large-scale video diffusion models, producing several models with hundreds of billions of parameters, including
+open-source models such as Wan2.1 [2] and Hunyuan [8], and
+closed-source models such as Sora2.0 [9], Movie-Gen [10],
+and Seaweed [11]. These models have successively broken
+records in terms of generative quality, diversity, and controllability, showcasing remarkable generative potential.
+However, this leap in performance comes at the cost of
+rapidly escalating computational complexity and model scale.
+Owing to their “step-by-step denoising” generation mechanism, diffusion models require multiple iterative forward
+passes through deep neural networks during sampling, making
+them inherently computation-intensive. This issue becomes
+particularly pronounced in high-resolution image generation
+and long-sequence video synthesis, where computational demands grow exponentially. For instance, generating a single
+1328 × 1328 image with Qwen-Image [7] involves approximately 1.29 × 104 TFLOPs of computation, resulting in a
+latency of up to 127 seconds per image on NVIDIA H20
+GPU. Such substantial computational costs severely limit the
+feasibility of diffusion models in real-time creation and largescale production applications.
+Traditional acceleration efforts have primarily focused on
+optimizing numerical solvers [12] and introducing model distillation techniques [13]. While these approaches can achieve
+partial speedup, they often struggle to balance acceleration and
+generation fidelity. Excessive reduction of sampling steps may
+lead to accumulated discretization errors, thereby degrading
+image quality. On the other hand, distillation and optimizingbased methods require additional computational and annotation resources, making them less flexible and harder to
+generalize across models.
+Against this background, the high computational complexity
+and inference latency of diffusion models have become key
+bottlenecks for practical deployment. Generating a single highresolution image can take tens of seconds to minutes, while
+producing a video may take several hours. This high latency
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+2
+
+SpeCa
+
+BWCache
+OminiCache
+FoCa
+
+FastCache
+BlockDance
+
+RainFusion
+
+Paper Number
+
+TaylorSeer
+ToCa
+
+CacheQuant
+
+TeaCache
+
+DeepCache
+
+Approximate
+Caching
+FasterDiffusion
+
+∆-DiT
+
+FORA
+
+AdaCache
+
+VCUT
+
+DiTFastAttn
+
+BlockCaching
+
+Time
+Fig. 1. The development trend of Diffusion Caching The line chart illustrates the rapid growth in the number of related works from 2024 to the present.
+Representative works from each period are highlighted.
+
+not only reduces system throughput but also fails to meet
+the demands of real-time interaction and low-cost deployment.
+Therefore, achieving efficient inference without compromising
+generation quality has become a crucial challenge that must be
+addressed for diffusion models to transition from theoretical
+research to real-world applications.
+B. Challenges
+Despite the paradigmatic breakthroughs achieved by DMs in
+terms of generation quality and controllability [14], their computationally intensive generative mechanism still faces severe
+efficiency bottlenecks during inference. The most prominent
+issue is the excessively long generation latency.
+The inherent computational design of diffusion models,
+combining multi-step iterations with complex network architectures, is the primary source of latency.In generation process,
+the model need to progressively denoise high-dimensional
+noise, where each step involves extensive parameter computation and nonlinear mapping. High-fidelity synthesis typically
+requires tens of denoising steps (typically 20 to 50), and each
+step requires a full forward propagation through multi-layer
+deep networks such as U-Net or DiT. Therefore, inference
+time scales approximately linearly or even super-linearly with
+sequence length, image resolution, and network depth. For
+instance, on NVIDIA H20 GPU, generating a single 2Kresolution image often takes several minutes, while synthesizing a 720p video of around 129 frames may take several
+hours. As resolution and temporal length increase, generation
+latency grows exponentially. This problem is evident not only
+in academic benchmarks but also in practical applications.
+Firstly, in interactive generation tasks, latency directly affects user experience. Real-time applications such as virtual
+dressing, real-time game scene generation, and live background replacement are extremely sensitive to response delays. When the latency between user input and model output
+reaches several seconds, or even minutes, the naturalness and
+
+immersion of interaction deteriorate dramatically, preventing
+the model from integrating effectively into real-time systems.
+Second, when deploying diffusion models on on-device or
+edge systems, the limitation of computational resources further
+magnifies inference latency. Even with high-end consumer
+GPUs (e.g., NVIDIA RTX 4090), producing a high-resolution
+image can take tens of seconds, while mid- and low-tier
+hardware suffers from even more severe delays. Such strong
+reliance on hardware capabilities imposes a high entry threshold, hindering the scalability and accessibility of diffusion
+models in real-world applications.
+Finally, in large-scale deployment on the cloud, generation
+latency directly affects the economic efficiency and scalability
+of services. The long inference time per generation request
+reduces system throughput and concurrency, forcing service
+providers to allocate additional computational resources to
+maintain responsiveness. This not only increases energy consumption and operational costs but also undermines the commercial viability of diffusion-based services.
+Overall, high generation latency has become the primary
+bottleneck for diffusion models to move from laboratory
+research to practical applications. It not only limits the application of the model in real-time and interactive scenarios but
+also raises the economic threshold for large-scale deployment
+and hinders the popularization of the model on personal and
+edge computing devices. Therefore, how to efficiently reduce
+end-to-end generation latency—while maintaining generation
+quality and model stability, has become a central challenge in
+current research on accelerating diffusion model inference.
+C. Motivation
+To address the high inference latency of diffusion models,
+existing research primarily explores two technical directions:
+(1) reducing the number of sampling steps (Step Reduction),
+and (2) lowering the computational cost per-step (SingleStep Cost Reduction). Both directions theoretically aim to
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+reduce the overall computational load during inference, yet in
+practice they must balance trade-offs among speed, generation
+quality, and adaptability, making it difficult to achieve an ideal
+equilibrium. This limitation provides a direct motivation for
+exploring new acceleration paradigms.
+Reducing the number of sampling steps
+This type of method usually models the diffusion process as a numerical integration problem of ordinary
+differential equations (ODE) or stochastic differential
+equations (SDE), and reduces the number of sampling
+times by expanding the integration step length through
+high-order numerical solvers, such as DPM-Solver [12],
+UniPC [15]. The core idea is to simulate the denoising
+trajectory with larger time steps to achieve sampling compression. However, when the number of sampling steps is
+reduced to a certain threshold (for example, less than 10
+steps), discretization errors accumulate rapidly, leading to
+missing details, structural distortion, and visual artifacts
+in the generated results. In addition, another type of
+distillation method, such as consistency distillation, progressive distillation, approximates the multi-step behavior
+of the original model by training lightweight models,
+thus completing generation in fewer steps. Although these
+methods can achieve higher acceleration, they have high
+training costs, limited adaptability, and are sensitive to the
+target model and task conditions, which are not conducive
+to general deployment.
+• Lowering the computational cost per-step
+This direction focuses on reducing the computational burden of each forward pass through model compression or
+system-level optimization. Model compression techniques
+such as quantization [16] and pruning [17] can lower
+computation and memory costs but often sacrifice generation quality and require complex retraining procedures.
+Lightweight architecture design can reduce computation structurally, but it is constrained by limited model
+capacity and dependence on pretrained ecosystems, making it difficult to maintain both fidelity and generalization.
+Meanwhile, system-level optimization techniques, such
+as FlashAttention [18], TensorRT acceleration, improve
+operator efficiency and memory scheduling to enhance
+hardware utilization. While they can yield performance
+gains, these methods rely heavily on specific platforms
+and hardware support, which limits their portability and
+generality. Moreover, their performance is often sensitive
+to input distribution and model architecture, increasing
+the complexity of system tuning and maintenance.
+•
+
+In this context, Diffusion Caching emerges as a promising
+optimization paradigm based on a different principle. Unlike
+methods that modify model architecture or require retraining,
+caching aims to identify and eliminate computational redundancy during inference. In the iterative denoising process of
+diffusion models, many intermediate results can be reused.
+For example, under fixed text conditions, the key and value
+matrices in Cross-Attention layers remain constant across
+timesteps, while feature maps between adjacent timesteps
+often change slowly. Recomputing these redundant results
+
+3
+
+leads to substantial waste. Diffusion Caching leverages such
+temporal correlation and invariance to enable computational
+reuse and efficient inference.
+This concept has been well validated in autoregressive
+generation with large language models (LLMs), where KVCache has become a standard component, providing multifold acceleration without loss of quality. By analogy, caching
+in diffusion models offers two core advantages: (1)Trainingfree nature: Diffusion Caching operates purely at inference
+time, requiring no additional training or fine-tuning; (2) Orthogonality and composability: it can be combined with
+other acceleration techniques, such as step reduction or model
+compression, to achieve complementary benefits.
+Therefore, Diffusion Caching should not be viewed as a
+replacement for existing acceleration strategies but rather as a
+low-cost, highly compatible, and easily deployable optimization technique. It offers a new research direction and theoretical foundation for overcoming the inference bottlenecks of
+diffusion models without compromising generation quality.
+D. Contributions
+Currently, this field lacks a comprehensive survey and unified theoretical framework, and significant differences remain
+across existing studies in terms of principle interpretation,
+strategy design, and applicability. To fill this gap, the main
+contributions of this work are as follows:
+1) The first systematic summary of the theory and practice
+of diffusion caching. We explain the core idea of diffusion caching from a principled perspective: identifying and
+reusing computational redundancies in the diffusion inference process to reduce repeated computation and achieve
+acceleration. We interpret the mathematical essence, applicable conditions, and constraints of caching from the
+dual perspectives of numerical analysis and neural network
+computation graphs. By reviewing existing research, we
+clarify the unique position of diffusion caching within the
+diffusion model acceleration ecosystem, providing a unified
+theoretical framework for future studies.
+2) A unified taxonomy and analytical framework for diffusion caching. We construct the first systematic classification and analytical framework for diffusion caching
+along three dimensions: trigger condition, reuse granularity, and update strategy, revealing the intrinsic logic
+and technological evolution among different methods. We
+categorize existing approaches into two levels: Static
+and Dynamic Caching. Within the dynamic caching
+paradigm, we further identify four representative strategies:
+Timestep-Adaptive, Layer-Adaptive, Predictive, and Hybrid Caching. Through systematic comparison and analysis, we reveal the technological trajectory of diffusion
+caching from “Static Reuse” to “Dynamic Prediction.”.
+3) Evolution trends and future research directions of diffusion caching. Building upon a comprehensive review
+of existing work, we summarize common challenges and
+potential breakthroughs in diffusion caching. Existing methods still face limitations in terms of cache consistency,
+generalization, memory efficiency, and cross-platform
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+adaptability, particularly in high-resolution image and
+long-sequence video generation tasks. Looking forward, we
+anticipate multi-dimensional development trends: on one
+hand, diffusion caching mechanisms can be combined with
+other inference techniques to achieve multi-level acceleration; on the other hand, the concept of diffusion caching
+can be extended to complex generation tasks, providing new
+scalable avenues for efficient generation.
+In summary, this paper not only provides the first systematic
+overview of diffusion caching from theoretical, methodological, and application perspectives but also proposes a unified
+analytical framework and future directions. We believe that
+diffusion caching will become a cornerstone technology for
+future Efficient Generation, offering a new research paradigm
+and engineering perspective for practical deployment and
+sustainable optimization of diffusion models.
+II. R ELATED M ETHODS
+
+4
+
+In image generation, research primarily focuses on compressing U-Net and DiT architectures. SPD [34] applies structured pruning to reduce channels and attention heads. TMSD [35] and TFusion [36] merge or fuse tokens to reduce selfattention cost, while DFA [37] targets attention computation
+optimization in DiT-based models. IBTM [38] and ToMA [39]
+employ token-merging mechanisms to enhance efficiency for
+both image and video generation. DC-Gen [?] connects a
+deeply compressed autoencoder with diffusion models, reducing the redundancy in latent space.
+Studies for video emphasize reducing spatiotemporal complexity. VSA [40] introduces trainable sparse attention to
+lower inter-frame computation, and SvDiT [41] incorporates
+sparse spatiotemporal attention for efficient video synthesis.
+MegaTTS-3 [42] applies sparse alignment to strengthen latent
+DiT representations for zero-shot speech generation. DCVideoGen [?] extends DC-Gen in video generation, reducing
+the number of latent space tokens while preserving high
+reconstruction quality.
+
+A. Distillation
+Distillation methods accelerate diffusion sampling by training a student model to approximate the teacher’s denoising
+process, compressing the long iterative trajectory into only
+a few or even a single step. Progressive Distillation [19]
+reduces hundreds of sampling steps to several through iterative
+halving with minimal quality loss. Consistency Models [20]
+enforce prediction agreement across timesteps, enabling onestep or few-step high-quality sampling. GD-Distill [21] integrates classifier-free and non-classifier-free diffusion into
+the student model to reduce computation. LCM [22] performs distillation in latent space, achieving high-quality results
+within 1–4 steps. MCM [23] unifies diffusion and consistency
+frameworks, supporting flexible-step sampling with improved
+stability. RG-LCM [24] incorporates human preference signals
+during distillation, surpassing the teacher in perceptual quality
+for one-step generation.
+In video generation, ADL [25] fuses multiple teacher models to accelerate synthesis. MoCM [26] and AVDM² [27]
+enhance temporal and visual coherence through motion–appearance disentanglement and distribution-matching
+objectives. VIP [28] and DAP [29] introduce preferenceguided or adversarial optimization, enabling one-step video
+generation with improved fidelity and diversity.
+B. Pruning & Sparsification
+Pruning and sparsification reduce computational and memory cost by removing redundant parameters, sparsifying
+weights, or compressing intermediate representations. DC [30]
+performs joint compression via pruning, quantization, and coding, greatly lowering parameter and bandwidth requirements
+with minimal quality loss. PCNN [31] accelerates inference
+through channel- and filter-level pruning, while LTH [32] reveals trainable sparse subnetworks within over-parameterized
+models, inspiring structured and unstructured compression in
+later diffusion architectures. RTL [33] improves sparse network trainability through reset-and-retrain strategies, providing
+a foundation for modern sparse diffusion designs.
+
+C. Parallel Sampling & Hardware Acceleration
+Parallel acceleration methods improve efficiency by introducing concurrency at the operator, timestep, or task level,
+minimizing redundant memory access and transforming the
+inherently sequential sampling process into parallel execution.
+This greatly reduces latency and increases throughput. FA [44]
+minimizes memory I/O overhead through I/O-aware on-chip
+tiling, while FA2 [45] further optimizes workload partitioning
+and scheduling, approaching the theoretical efficiency limit of
+matrix multiplication.
+In parallel sampling, SpecDiff [46] performs draft–verify
+generation by producing multiple candidates simultaneously,
+avoiding strictly sequential sampling. SpecSampling [47] extends this idea to continuous diffusion, enabling fully parallelized inference without auxiliary draft models. APD [48]
+dynamically allocates parallel computation during decoding, effectively lowering latency and improving efficiency.
+STADI [49] introduces step–block partitioning and scheduling in heterogeneous GPU environments to achieve balanced
+workload distribution.
+At the hardware and system level, DF [50] achieves
+near-linear multi-GPU scaling for high-resolution generation
+through image partitioning and asynchronous communication.
+PF [51] combines inter-layer pipelining with block-level parallelism to enable efficient inference in Diffusion Transformers.
+RAIN [52] introduces frame-level parallel attention and crosstemporal noise-layer updates, efficiently supporting continuous
+and long-duration video generation.
+D. Sampler Optimization
+Sampler optimization methods aim to reduce the number
+of iterations during the reverse inference phase of diffusion
+models through improved numerical integration and timestep
+scheduling. DDPM [53] establishes the foundational denoising
+framework using variational inference to model the reverse
+Markov chain. DDIM [54] introduces deterministic sampling
+by reformulating the process into a non-Markovian form,
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+enabling faster high-quality generation. SDE [55] unifies diffusion under stochastic differential equations, and IDDPM [56]
+further incorporates learnable variance and refined timestep
+scheduling to enhance stability in few-step sampling.
+Building on these foundations, PNDM [57] applies pseudonumerical integration to maintain stability with limited steps,
+while DPM-Solver [12] and DPM-Solver++ [58] employ highorder ODE solvers to achieve high-quality results within
+about ten iterations. UniPC [59] unifies prediction–correction
+and multi-step solvers into a general framework for accurate
+few-step generation. Recent works such as RAPID³ [60]
+and S4S [61] introduce learning-based and reinforcementdriven optimization, jointly tuning step size, solver order,
+and scheduling to enable end-to-end adaptive sampling with
+minimal steps.
+E. Cache Acceleration
+Although methods such as distillation, pruning and sparsification, parallel acceleration, and sampler optimization have
+substantially reduced the inference cost of diffusion models,
+each still faces intrinsic limitations. Distillation requires extensive retraining on teacher-generated trajectories, demanding high computational cost and often leading to quality
+degradation under extremely few-step sampling due to insufficient distribution coverage. Pruning and sparsification
+mainly reduce per-step computation, but the iterative denoising
+process remains unchanged, leaving overall latency largely
+unimproved. Moreover, structured pruning and token sparsification can weaken representational capacity, causing semantic
+misalignment or loss of fine details under high compression
+ratios. Parallel and hardware-based acceleration methods
+depend heavily on specific architectures, kernel implementations, and communication strategies. While they achieve nearlinear scaling on multi-GPU systems, their benefits diminish
+under limited hardware, and large-scale parallelism often
+introduces synchronization overhead and consistency issues
+across timesteps or regions. Sampler optimization reduces
+the number of steps through advanced numerical solvers and
+scheduling, yet still fundamentally relies on iterative integration, making computational cost scale linearly with sequence
+length or resolution. These approaches also tend to be sensitive
+to guidance strength, error accumulation, and distribution
+shifts, limiting their robustness and general applicability.
+To overcome these constraints, Diffusion Caching introduces a complementary perspective by explicitly storing and
+reusing intermediate activations or tokens during inference.
+Without additional training or architectural modification, it directly avoids redundant computations across timesteps, thereby
+mitigating the inherent inefficiency of stepwise iteration.
+III. TAXONOMY OF C ACHE ACCELERATION
+A. Diffusion Theory
+Diffusion models have emerged as one of the most influential generative models in recent years, with their core
+concepts rooted in the physical diffusion process. These models simulate the random diffusion phenomenon of particles in
+thermodynamics, constructing a forward diffusion and reverse
+
+5
+
+generation paradigm that achieves exceptional performance in
+multimodal content generation tasks including images [62],
+videos, and audio. To understand the mechanisms of subsequent caching acceleration techniques, this section elucidates
+the theoretical foundations of diffusion models.
+The core idea of diffusion models can be summarized as a
+bidirectional stochastic process consisting of the forward diffusion process and the reverse generation process. In the forward diffusion process, given a real data distribution q(x0 ),
+data samples x0 are transformed into pure noise xT through
+the gradual addition of Gaussian noise. This process can be
+understood as gradually converting complex data distributions
+into simple standard Gaussian distributions until the structural
+information of the original data is completely masked by noise.
+The reverse generation process is the temporal inversion of
+the forward process, which learns a neural network to progressively recover meaningful data structure from pure noise. This
+process learns how to remove noise, achieving a mapping from
+simple distributions to complex data distributions. This design
+offers key advantages. The forward process provides a clear
+training objective through noise prediction. Meanwhile, the
+reverse process uses learnable neural networks to approximate
+the denoising distribution, avoiding the complexity of adversarial training [3] or variational inference [4] in traditional
+generative models.
+In mathematical formalization, the forward diffusion process is modeled as a fixed Markov chain, where each step
+adds a small amount of Gaussian noise to the data. Given a
+data point x0 ∼ q(x0 ), the forward process is defined as
+q(x1:T |x0 ) :=
+
+T
+Y
+
+q(xt |xt−1 ),
+
+(1)
+
+p
+1 − βt xt−1 , βt I).
+
+(2)
+
+t=1
+
+where the transition kernel is
+q(xt |xt−1 ) = N (xt ;
+
+Here βt ∈ (0, 1) is a predefined noise schedule parameter
+controlling the noise strength added at each step. Through the
+reparameterization trick [4], we can directly sample xt at any
+time t fromQx0 without iterative steps. Defining αt := 1 − βt
+t
+and ᾱt := s=1 αs , we have
+√
+(3)
+q(xt |x0 ) = N (xt ; ᾱt x0 , (1 − ᾱt )I),
+i.e.,
+xt =
+
+√
+
+ᾱt x0 +
+
+√
+
+1 − ᾱt ϵ,
+
+(4)
+
+where ϵ ∼ N (0, I). When T is sufficiently large and the noise
+schedule is reasonable, ᾱT ≈ 0, making q(xT |x0 ) ≈ N (0, I),
+i.e., the final state approximates a Gaussian distribution [53].
+The reverse process aims to learn the temporal inversion of
+the forward process, i.e., starting from the noise distribution
+p(xT ) = N (0, I) and progressively denoising to recover the
+data distribution. The reverse process is also modeled as a
+Markov chain
+pθ (x0:T ) := p(xT )
+
+T
+Y
+t=1
+
+pθ (xt−1 |xt ),
+
+(5)
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+6
+
+TABLE I
+C OMPARISON OF D IFFUSION M ODEL ACCELERATION T ECHNIQUES .
+Category
+
+Core Mechanism /
+Technique
+
+Representative
+Work
+
+Advantages
+
+Limitations
+
+Distillation
+
+Student model learns teacher’s
+denoising mapping to compress long
+sampling trajectories.
+
+GD-Distill [21], LCM [22], MCM [23],
+RG-LCM [24], DAP [29].
+
+Reduces sampling steps
+dramatically while maintaining
+quality; flexible for
+image/video generation.
+
+Requires costly retraining; quality drops
+at extreme few-step generation; weak
+cross-domain generalization.
+
+Pruning &
+Sparsification
+
+Remove redundant parameters or
+weights; structured/unstructured
+sparsity in U-Net or DiT.
+
+SPD [34], TM-SD [35], [36], VSA [40],
+DFA [37], ToMA [39].
+
+Reduce redundant parameters
+and computation with minimal
+quality loss; compatible with
+existing architectures.
+
+Limited real speedup due to hardware
+sparsity support; potential loss of fine
+details or temporal stability;
+task-specific robustness; incompatible
+with efficient attention variants; cannot
+mitigate iterative sampling latency.
+
+Parallel
+Acceleration
+
+Introduce concurrency at
+operator/timestep/task level;
+multi-GPU and pipelined execution.
+
+FA2 [45], SpecDiff [46],
+SpecSampling [47], APD [48],
+STADI [49].
+
+Significantly reduce inference
+latency through kernel
+optimization, distributed
+scheduling, and speculative
+decoding; achieve real-time
+generation on high-end GPUs.
+
+Strong hardware dependency and poor
+portability; communication overhead
+scales poorly with multi-GPU setups;
+limited benefit on single-GPU systems;
+parallelization may break
+temporal/spatial consistency and cause
+quality instability.
+
+Sampler
+Optimization
+
+Optimize numerical integration and
+timestep scheduling to reduce
+diffusion iterations.
+
+PNDM [57], DPM-Solver [12],
+UniPC [59], RAPID³ [60], S4S [61].
+
+Greatly reduce sampling steps
+while preserving quality;
+broadly applicable to existing
+diffusion models.
+
+Limited by iterative nature; sensitive to
+score and guidance variations; may lose
+details or stability under few steps;
+weak cross-model robustness.
+
+where each reverse transition kernel is parameterized as
+pθ (xt−1 |xt ) = N (xt−1 ; µθ (xt , t), Σθ (xt , t)).
+
+(6)
+
+In practice, the covariance matrix Σθ (xt , t) is set to fixed
+values or time-dependent functions [56], while the mean
+µθ (xt , t) is modeled through neural networks. A key insight of
+DDPM [53] is reparameterizing the mean as noise prediction:
+
+
+1
+βt
+µθ (xt , t) = √
+ϵθ (xt , t) ,
+(7)
+xt − √
+αt
+1 − ᾱt
+where ϵθ (xt , t) is a neural network that predicts the noise ϵ
+added to x0 at time t. This parameterization transforms the
+complex distribution modeling problem into a relatively simple
+noise regression problem [53].
+Based on the above definitions of forward and reverse
+processes, the training objective of diffusion models can be
+clearly constructed. The core is to minimize the KL divergence
+between the reverse process and the true posterior distribution.
+Through variational lower bound (ELBO) [4] derivation, the
+final training loss can be simplified to
+
+
+L = Et∼U [1,T ],x0 ∼q(x0 ),ϵ∼N (0,I) λ(t)∥ϵ − ϵθ (xt , t)∥2 , (8)
+where λ(t) is a weighting function and xt is computed from
+x0 and ϵ through the reparameterization trick. The intuitive
+meaning of this loss function is to train the network to predict
+the noise added to clean images at given noise levels. The
+specific training process includes sampling clean images x0
+from the dataset, randomly sampling time step t and noise
+ϵ, computing xt through the forward process, training the
+network ϵθ to predict noise ϵ, and finally computing prediction
+error and backpropagating to update parameters [53].
+After training, the process of generating new samples is
+sampling from the reverse Markov chain. First, sample from
+the prior distribution xT ∼ N (0, I), then iteratively denoise
+
+for t = T, T − 1, . . . , 1: use the trained network to predict
+noise ϵ̂ = ϵθ (xt , t), compute the denoised mean
+
+
+1
+βt
+xt − √
+ϵ̂ ,
+(9)
+µ= √
+αt
+1 − ᾱt
+sample the next state xt−1 = µ + σt z (where z ∼ N (0, I)),
+and finally return the generated sample x0 . Standard DDPM
+requires complete T -step iteration (usually T = 1000), leading
+to slow inference speed. Subsequent works such as DDIM [54]
+and DPM-Solver [12] reduce the number of steps to dozens
+through deterministic sampling or high-order numerical methods, significantly improving speed while maintaining quality.
+From a broader theoretical perspective, beyond the DDPM
+viewpoint, the theoretical framework of diffusion models can
+also be unified and generalized through Score Matching and
+Stochastic Differential Equations (SDEs) [55]. Although these
+perspectives differ in mathematical form, they ultimately all
+point to the core idea of learning the data distribution gradient
+(the score function) through neural networks, and provide a
+theoretical basis for the design of more flexible samplers, such
+as ODE solvers.
+In recent years, Flow Matching [63] has emerged as a
+further theoretical development of diffusion models, providing
+a more concise and efficient training paradigm building upon
+DDPM. Unlike traditional DDPM which relies on stochastic diffusion processes and complex variational lower bound
+derivations, Flow Matching directly learns deterministic Continuous Normalizing Flows (CNF) [64] from noise distribution
+to data distribution. Specifically, given a target probability
+path pt (x) and its corresponding generating vector field ut (x),
+Flow Matching trains a neural network vθ to regress the target
+velocity field:
+
+
+LF M (θ) = Et,pt (x) ∥vθ (x, t) − ut (x)∥2 ,
+(10)
+where t ∼ U [0, 1]. Since the global probability path pt (x) is
+difficult to construct directly, Conditional Flow Matching [63]
+only requires defining conditional probability paths pt (x|x1 )
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+Static-caching
+
+Caching methods
+
+7
+
+DeepCache, FasterDiffusion, PAB,
+FORA, Δ-DiT, FasterCache, ToCa
+
+Timestep-Adaptive Caching
+
+TeaCache, VCUT, LazyDiT, T-GATE V1/V2,
+Chipmunk, MagCache, EasyCache
+
+Layer-Adaptive Caching
+
+BlockCache, HarmoniCa, AdaCache,
+FEB-Cache, DBCache, Foresight
+
+Predictive-caching
+
+TaylorSeer, AB-Cache, HiCache, FoCa,
+FreqCa, DiCache, FastCache
+
+Hybrid Caching
+
+ClusCa, SpeCa, OmniCache, HyCa, TokenCache,
+FISEdit, FlexCache, RainFusion, ProfilingDiT, BlockDance
+
+Dynamic-caching
+
+Diffusion Cache
+
+Applications
+
+Image and Video Editing
+
+EEdit, ControlNet, EVCtrl,
+Follow-Your-Emoji-Faster
+
+3D Generation
+
+Hash3D
+
+Audio Generation
+
+DiTReducio
+
+Super-Resolution
+
+HiCache
+
+World Models
+
+Genie 3,
+GameCraft, Matrix-Game 2.0
+
+Diffusion Large Language Models
+
+Lumina-DIMOO,
+dLLM-Cache
+
+AI for Science
+
+AB-Cache
+
+Fig. 2. Overview of Diffusion Cache Framework The upper panel illustrates our unified taxonomy that categorizes caching methods into Static and
+Dynamic paradigms, with Dynamic Caching further divided into Timestep-Adaptive, Layer-Adaptive, Predictive, and Hybrid strategies. The lower panel shows
+applications across diverse generative tasks.
+
+and corresponding conditional velocity fields ut (x|x1 ) at the
+sample level, thus avoiding explicit modeling of global paths
+and greatly simplifying the training process. Rectified Flow
+[65], as an important variant of Flow Matching, learns straightline interpolation paths from data x0 to noise x1 , reducing the
+number of ODE solver steps and further improving sampling
+efficiency. Flow Matching has gradually become a mainstream
+approach in the diffusion model field and has been widely
+adopted in large-scale generative models including Stable
+Diffusion 3 [66] and FLUX [6], providing a more flexible theoretical foundation for subsequent model architecture design
+and caching optimization techniques.
+
+From a computational perspective, the Iterative Inference
+Mechanism of diffusion models is inherently a highly redundant process. Due to the continuous and progressive nature of
+denoising steps in the temporal dimension, feature representations between adjacent time steps tend to be highly similar,
+and the model’s intermediate layer activations and attention
+structures also exhibit significant temporal correlations. This
+computational overhead means that there are many reusable
+intermediate results in the multi-step denoising process. Based
+on this characteristic, researchers have proposed the Diffusion
+Caching mechanism. By caching and reusing computational
+results with high correlation between adjacent time steps, it
+effectively reduces unnecessary calculations without changing
+the model structure and parameters, thereby significantly improving inference efficiency and scalability.
+
+B. Caching Acceleration Techniques
+1) U-Net Architecture: The U-Net architecture adopts a
+symmetric encoder-decoder design, capturing contextual information through a contracting path and achieving precise
+localization through an expanding path [67]. Given noisy input
+xt ∈ RH×W ×C , U-Net consists of three core components:
+encoder, bottleneck layer, and decoder. The encoder extracts
+enc
+enc
+hierarchical feature pyramids {henc
+1 , h2 , . . . , hL } through
+consecutive downsampling operations, while the decoder reconstructs output through skip connection mechanisms, concatenating encoder features with upsampled features, where
+Concat(·, ·) represents the feature concatenation operation.
+The caching opportunities in U-Net arise from the evolutionary differences of features across layers in the temporal dimension. Empirical studies [68] reveal that high-level features
+henc
+encode global semantic information and exhibit signifL
+icant temporal consistency between adjacent denoising steps,
+while low-level features henc
+are responsible for detail texture
+1
+reconstruction and demonstrate higher sensitivity to time step
+changes. This evolutionary difference across layers provides
+theoretical justification for designing layer-selective caching
+strategies. Slowly-changing high-level semantic features can
+be cached and reused while maintaining dynamic updates
+of low-level texture features, thereby significantly reducing
+computational overhead while preserving generation quality.
+2) Transformer Architecture: Diffusion Transformers (DiT)
+[5] shift the image processing paradigm from convolution operations to attention mechanisms, adopting Vision Transformer
+[69] design principles. Given latent representation zt , DiT first
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+decomposes it into non-overlapping patch sequences
+xt = Patchify(zt ) ∈ RNp ×d ,
+
+(11)
+
+where Np = (H/p) × (W/p) is the number of patches and
+p is the patch size. The overall architecture consists of L
+DiT blocks in sequence (where L denotes the total number of
+layers), with each DiT block gl (l ∈ {1, 2, . . . , L}) adopting
+Transformer design but injecting time step and class conditions
+through Adaptive Layer Normalization (AdaLN) mechanisms:
+gl = AdaLN(MLP(AdaLN(Attention(x), t, c)), t, c),
+
+(12)
+
+where
+AdaLN(x, t, c) = γ(t, c) · LN(x) + β(t, c),
+
+(13)
+
+and parameters γ, β are computed from time step t and
+condition c through MLP networks [5], [70].
+Unlike U-Net’s spatial hierarchy, DiT’s optimization space
+is primarily manifested in two aspects. First, the temporal stability of attention patterns, where token-wise attention weight
+matrices Aij = softmax(QK T ) exhibit relatively stable patterns during specific stages of the denoising process, providing
+possibilities for caching attention results. Second, each DiT
+block gl typically comprises multiple computational modules
+l
+l
+including self-attention FSA
+, cross-attention FCA
+(when applicable for conditional generation), and feed-forward network
+l
+FM
+LP . These components demonstrate different sensitivities
+l
+having higher caching potential due to
+to timesteps, with FCA
+its dependence on relatively stable conditional information.
+To establish a unified analytical framework, this subsection
+formally defines caching acceleration techniques. The essence
+of caching acceleration techniques lies in identifying and
+exploiting computational redundancy in inference processes.
+The caching acceleration techniques in diffusion models
+share similar design principles with the KV-Cache mechanism
+in large language models (LLMs). In LLM autoregressive
+generation, the Key and Value matrices of already-generated
+tokens are fixed and unchanging, and KV-Cache avoids redundant computation on historical sequences by caching and
+reusing these matrices. Diffusion model caching strategies
+similarly aim to reduce redundant computation through reusing
+historical computation results.
+Specifically, we define the caching operation for any computational module (whether U-Net’s convolutional layers or
+DiT’s Attention and MLP blocks) as follows. Let N denote the
+cache reuse interval, indicating that cached features computed
+at step t − N are reused for the subsequent N − 1 timesteps.
+For the l-th layer of the network, the caching process first
+computes and stores the output at timestep t:
+Ctl := F l (xt ),
+
+(14)
+
+where F l denotes the l-th layer’s forward function and xt is
+the input at time t. Within the following N − 1 steps, these
+cached features are directly reused for intermediate timesteps
+{t − 1, t − 2, . . . , t − (N − 1)}:
+F l (xt−k ) ≈ Ctl ,
+
+k ∈ {1, 2, . . . , N − 1}.
+
+(15)
+
+8
+
+This strategy effectively skips redundant forward computations
+for these N − 1 steps, yielding an (N − 1)-fold computational
+acceleration within each cache reuse interval.
+The acceleration effect of caching strategies stems from
+significant reduction in computational complexity. Based on
+standard algorithmic complexity theory [71], consider the
+complete inference process with T total denoising steps, where
+a caching strategy performs full computation at m steps while
+the remaining (T − m) steps reuse cached features. This
+reduces the total computational complexity from O(T · C1 ) to
+O(m · C1 + (T − m) · C2 ), where C1 denotes the complexity
+of full forward computation and C2 denotes the complexity
+of cache retrieval. Since cache access is typically orders of
+magnitude faster than full computation (i.e., C2 ≪ C1 ), this
+yields an acceleration factor of approximately T /m.
+However, naive caching strategies face fundamental challenges when dealing with the dynamic evolution of features.
+The denoising process in diffusion models is inherently dynamic, with feature representations continuously changing
+along the temporal dimension—remaining relatively stable
+over short intervals but exhibiting significant drift as time accumulates. Directly reusing historical features therefore leads
+to cumulative errors over multiple inference steps. This characteristic necessitates that caching strategies strike a balance
+between acceleration gains and error control, which constitutes
+the core design objective of subsequent caching methods.
+C. Static Caching Methods
+Static Caching uses a fixed reuse strategy in which caching
+is performed at predefined layers or timesteps and remains
+constant across all inference runs, independent of content
+or input. This approach is simple to implement and highly
+stable, but it lacks flexibility as it does not dynamically adjust
+according to content changes during the process.
+As one of the earliest works to introduce caching mechanisms into diffusion models, DeepCache [68] utilizes the
+observation of the U-Net structure. It takes advantage of the
+fact that the Upsampling layer features change little during
+the continuous denoising process, and it preserves the computations for the Downsampling layers while directly reusing
+the upsampling features. DeepCache adopts a fixed-interval
+strategy, performing a complete computation of the entire UNet at a specific time step t. During this computation, it caches
+t
+the upsampling layer features Um+1
+(·) generated by the main
+branch, specifically caching the feature results after the m+1th upsampling block layer:
+t
+t
+Fcache
+← Um+1
+(·)
+
+(16)
+
+In the subsequent time steps, the newly computed downsamt−1
+pling layer features Dm
+(·) are concatenated with the cached
+t
+upsampling layer features Fcache
+retrieved from the cache, and
+used as the input for the m-th upsampling block:
+t−1
+t−1
+t
+Um
+← Concat Dm
+(·), Fcache
+
+
+
+(17)
+
+DeepCache leverages the “laziness” of the upsampling layer
+feature changes, using caching to avoid redundant computations. At the same time, it retains the frequent updates of the
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+downsampling layer features to ensure that the quality and
+details of the generated images are progressively improved.
+FasterDiffusion [72] quantitatively measures the inter-step
+feature differences across layers of a U-Net based model
+and observes that the encoder features exhibit significantly
+smaller magnitude and variance of change compared to those
+in the decoder. This finding reveals the stability of encoder
+representations and the dynamic nature of decoder features.
+Based on this core insight, FasterDiffusion introduces Encoder
+Propagation. Specifically, the diffusion process is divided into
+key timesteps and non-key timesteps. At a key timestep t, the
+model performs a full forward pass and stores the multi-level
+outputs of the encoder E. During the subsequent K non-key
+timesteps t − 1, t − 2, . . . , t − k + 1, the model completely
+skips the computation of the encoder E, while the decoder
+D reuses the cached encoder features from timestep t. Since
+multiple decoder steps share identical encoder inputs, their
+computations can be executed in parallel, thereby breaking
+the traditional sequential constraint and achieving substantial
+inference acceleration.
+To compensate for the slight texture detail loss potentially
+caused by encoder propagation, FasterDiffusion further introduces a lightweight mechanism called Prior Noise Injection.
+In the late stage of generation (t < τ ), a small proportion α
+of the initial noise latent zT is injected into the current latent
+variable zt , i.e.,
+zt = zt + α · zT .
+(18)
+This simple operation effectively enhances the high-frequency
+details of generated images while incurring almost no additional computational cost [72].
+Unlike the U-Net architecture, the DiT architecture does not
+have the structural characteristics of upsampling and downsampling layers, which makes the DeepCache method based
+on structural features inapplicable to the DiT-based generative
+models. Methods represented by PAB [73] focus on the trend
+of changes in the attention mechanism during the denoising
+process. They find that different types of attention outputs have
+different redundancies. Specifically, spatial attention shows the
+largest variation, involving high-frequency elements such as
+edges and textures; temporal attention exhibits mid-frequency
+changes related to motion and dynamics in videos; and crossmodal attention is the most stable, linking text with video
+content, similar to low-frequency signals that reflect textual
+semantics. Based on the redundancy of different types of attention, PAB designs the Pyramid Attention Broadcast to reduce
+unnecessary attention computations. It customizes different
+broadcast ranges for each attention type and MLP layers based
+on their stability and output variation rate. Attention types with
+more changes and fluctuations are assigned smaller broadcast
+ranges, while those with fewer changes are given larger ranges,
+forming a “pyramid” strategy.
+FORA [74] provides a more comprehensive analysis of the
+diffusion process, finding that the output images of consecutive
+time steps during sampling exhibit significant visual similarity,
+which is highly correlated with the similarity of hierarchical
+features. Based on the constancy of the Diffusion model structure throughout the entire sampling process, FORA addresses
+
+9
+
+the major computational cost of the DiT model by introducing
+a universal caching mechanism for the Self-Attention and MLP
+layers. With a fixed interval N , after a full computation, all the
+corresponding output features of the model layers are cached.
+Initially, the model performs a full computation for all layers
+of the DiT block. For each layer k, the computed Attention
+k
+Features are stored in Fattn
+, and the computed MLP Features
+k
+are stored in Fmlp . For the next N − 1 time steps, until
+the next cycle begins, the model reuses the cached features
+instead of recomputing them. This means that during these
+k
+steps, for any layer k, the model retrieves features from Fattn
+k
+and Fmlp
+, avoiding the computational cost of full computation
+for each step. FORA is a simple and effective cache mechanism
+proposed for any DiT-based model. It provides a static caching
+paradigm for DiT-based models and has inspired subsequent
+improvements in this area.
+Considering the differences among different DiT layers, ∆DiT [75] delves deeper into the correlation between different
+layers of DiT and image generation. The study finds that the
+front layers of DiT are related to the overall contours of the
+generated image, while the rear layers are related to the details.
+Based on this insight, ∆-DiT caches the rear layers during the
+early generation stages (contour phase) and caches the front
+layers during the later stages (detail phase), achieving adaptive
+acceleration that aligns with the generation process.
+Unlike the residual form of U-Net, directly caching the
+output feature maps of DiT layers would completely lose the
+information from the previous sampling step xt−1 that the
+block depends on. To address the information loss caused
+by direct caching, ∆-DiT propose ∆-Cache, which caches
+the “increment” (residual) of the features instead of their
+absolute values. Specifically, for k-th layer of DiT, ∆-Cache
+caches F k (xt ) − xt . In the next step t − 1, the approximation
+calculation can be represented as xt−1 + (F k (xt ) − xt ). This
+method incorporates the previous sampling result xt−1 into the
+calculation, avoiding information loss. ∆-DiT is particularly
+suitable for DiT’s isotropic architecture, as the input and
+output feature maps of each block are of consistent scale,
+making it easier to compute the difference. However, ∆DiT also has limitations, as the caching mechanism is overly
+aggressive, skipping a large number of DiT layers at once.
+This high acceleration ratio can lead to content degradation.
+FasterCache [76] further optimizes time redundancy introduced by the unconditional output of CFG calculations. It
+utilizes a weight function w(t) that linearly increases from
+0 to 1 with each time step t, to blend the cached features
+t+2
+t
+(such as Fcache
+and Fcache
+), thereby preserving subtle changes
+during the denoising process. Additionally, CFG-Cache is
+introduced, which leverages frequency domain decomposition.
+It uses high-pass (HPF) and low-pass (LPF) filters to cache
+the difference between conditional and unconditional outputs.
+In subsequent inference steps, the unconditional output can
+be efficiently computed using the cached frequency domain
+information and adaptive weights w1 (t) and w2 (t), avoiding
+the need for full unconditional forward propagation.
+The recently proposed FORA and ∆-DiT directly applied
+prior caching methods to DiT, but they did not fully analyze
+or leverage the specific characteristics of the Transformer
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+architecture. ToCa [77] first investigates how caching techniques impact DiT in the token level, revealing that different
+tokens exhibit varying sensitivity to feature caching. This
+difference arises from two main factors: first, different tokens
+have different redundancies in the time dimension; second, the
+same caching error on different tokens can lead to significantly
+different biases in the final generated output. ToCa provides
+a fine-grained caching strategy for tokens within the same
+layer and across different layers, allowing for the accurate
+selection of tokens suitable for feature caching with minimal
+computational cost.
+Furthermore, ToCa [77] defines four scoring metrics for
+token selection from two perspectives: Temporal Redundancy
+and Error Propagation. These scores can be obtained without
+introducing additional computational overhead. The caching
+score for each token is defined as:
+S (xi ) =
+
+4
+X
+
+λj sj (xi )
+
+(19)
+
+j=1
+
+The tokens with the lowest scores are selected as caching
+candidates:
+ICache =
+
+arg min
+{S (x1 ) , S (x2 ) , . . . , S (xn )}
+{i1 ,i2 ,...,iR%×N }
+⊆{1,2,...,n}
+
+(20)
+In ToCa, the overall caching ratio is first set as a global
+hyperparameter R0 , which controls the allowable caching
+scale during inference. However, a single global ratio cannot
+adequately address the varying needs across different layers,
+token types, and time steps. To this end, ToCa introduces a
+multidimensional dynamic adjustment mechanism based on
+the global ratio, where the specific caching ratio for the l-th
+layer, token type type, and time step t is defined as:
+Rl,t,type = R0 × rl × rtype × rt
+
+(21)
+
+By leveraging the differences between tokens, ToCa
+achieves significantly better acceleration performance in image
+and video generation compared to existing caching methods,
+with almost no loss in generation quality. It provides a new
+approach for token-wise optimization in the DiT-based model.
+D. Dynamic Caching Methods
+Unlike the fixed strategy of Static Caching, Dynamic
+Caching introduces an error checking mechanism, representing the evolution of caching technology towards refinement.
+At each layer or step of inference, it dynamically decides
+whether to perform computation, update the cache, or directly use the cache based on predefined metrics (such as
+feature similarity, L1-Norm, etc.). This adaptability enables
+“on-demand computation” and achieves a higher acceleration
+ratio. The adaptive adjustment of Dynamic Caching can be
+expanded along multiple dimensions, which will be introduced
+separately below.
+
+10
+
+1) Timestep-Adaptive Caching Methods: Diffusion Models
+achieve high-fidelity generation through a gradual denoising
+process, yet this multi-step inference inherently involves substantial temporal redundancy. Early caching methods (e.g.,
+DeepCache and FORA) typically adopt fixed-interval static
+strategies, where cached features from one forward pass are
+reused for k consecutive timesteps. Although such strategies
+reduce computation to some extent, they implicitly assume that
+feature variations are uniformly distributed across timesteps.
+However, empirical studies reveal that the evolution of features in the diffusion process is highly non-uniform: features
+vary smoothly and are highly reusable during early stages,
+while rapid changes occur in later stages, leading to reduced
+correlation. Consequently, fixed-interval reuse often results in
+accuracy degradation and generation quality loss.
+Timestep-Adaptive Caching methods dynamically adjust
+caching activation and refresh timing based on the varying
+stability and dynamics of features across diffusion stages.
+By estimating model outputs, internal feature dynamics, or
+temporal stability online, these approaches flexibly determine
+when to compute and when to reuse, significantly reducing
+redundant computation while maintaining visual fidelity.
+As representative method, TeaCache [78] introduces an
+input-side signal-based dynamic change estimation mechanism. It computes the difference between noise-conditioned
+features modulated by timestep embeddings to predict output
+variations between adjacent timesteps, thereby deciding when
+to refresh cached features. TeaCache defines the relative L1
+difference between adjacent outputs Ot and Ot+1 as:
+L1rel (O, t) =
+
+∥Ot − Ot+1 ∥1
+.
+∥Ot ∥1 + ∥Ot+1 ∥1
+
+(22)
+
+Since input-level differences and actual output variations differ
+in scale, polynomial fitting is used for correction:
+ŷ = a0 + a1 x + a2 x2 + · · · + an xn ,
+
+(23)
+
+where ai are the fitted coefficients. During inference, the
+model accumulates corrected estimates and performs a full
+computation only when the cumulative variation exceeds a
+threshold δ:
+tX
+b −1
+ˆ rel (O, t) < δ.
+L1
+(24)
+t=ta
+
+This change-driven refresh paradigm allows TeaCache to
+substantially reduce redundant computation while maintaining visual fidelity. Owing to its excellent trade-off between
+efficiency and generation quality, TeaCache has become one
+of the most influential and widely adopted caching methods
+in diffusion acceleration research and practical systems.
+Another research direction recognizes that different
+diffusion stages exhibit distinct computational demands.
+VCUT [79] systematically analyzes the role of cross-attention
+in Stable Video Diffusion and finds that due to the global
+pooling property of CLIP embeddings, cross-attention contributes minimally—particularly in mid-to-late stages. Based
+on this, VCUT divides the diffusion process into a semantic
+binding stage and a quality refinement stage: the former
+ensures semantic consistency, while the latter focuses on
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+detail enhancement. During the semantic binding stage, VCUT
+computes conditional linear outputs as:
+M=
+
+
+1 c,m
+Lτ (y) + Lc,m
+,
+∅
+2
+
+m ∈ [1, l],
+
+Φ
+Φ
+Φ
+f (Yℓ,t−1
+, Yℓ,t
+) ≈ ⟨WℓΦ , Zℓ,t
+⟩.
+
+(26)
+
+If the predicted similarity exceeds a threshold, the computation
+for that layer is skipped and the cached output is reused.
+During training, a lazy loss is introduced to encourage the
+model to learn optimal skipping behavior:
+L
+
+B
+
+L
+
+proposes a unified amplitude decay law. It shows that the
+magnitude ratio of adjacent residuals
+
+(25)
+
+and reuses these cached features in later stages, effectively
+removing redundant cross-attention computation. This stagebased reuse strategy achieves substantial computational savings without compromising semantic consistency.
+In contrast to heuristic or stage-based estimation, LazyDiT [80] explicitly learns when to skip computations across
+timesteps. Its key insight is that, during diffusion inference,
+certain modules (e.g., attention or feed-forward layers) produce nearly identical outputs between adjacent timesteps and
+can thus be reused. LazyDiT introduces a linear predictor
+before each Transformer layer to learn a similarity function
+based on a first-order Taylor approximation:
+
+B
+
+1 XX
+1 XX
+(1−sattn
+(1−sfeed
+l,t )b +ρfeed
+l,t )b .
+B
+B
+l=1 b=1
+l=1 b=1
+(27)
+Experiments demonstrate that LazyDiT maintains comparable
+generation quality even when skipping approximately 50%
+of layer computations, offering a fine-grained and learnable
+framework for timestep-adaptive acceleration.
+At a deeper level of temporal decomposition, the T-GATE
+series reveals distinct functional roles of self-attention and
+cross-attention across diffusion stages. Studies show that crossattention dominates semantic planning in early stages but
+contributes little later, while self-attention becomes critical for
+fine-grained detail synthesis. Accordingly, T-GATE V1 [81]
+caches cross-attention outputs after the semantic stage:
+o
+n
+F = 21 (C∅m,i + Ccm,i ) i ∈ [1, l] ,
+(28)
+
+rt = vθ (xt , t) − xt ,
+
+γt =
+
+∥rt ∥2
+∥rt−1 ∥2
+
+(29)
+
+monotonically decreases over time, with nearly constant directional consistency (token-level cosine distance ≈ 0). Thus,
+skip-step error can be modeled as a geometric decay:
+t
+Y
+
+εskip (t̂, t) = 1 −
+
+γi .
+
+(30)
+
+i=t̂+1
+
+By maintaining an accumulated error Et and refreshing when
+it exceeds a threshold, MagCache achieves robust performance
+across models and prompts without offline fitting.
+Finally, EasyCache [85] emphasizes a fully online selfcorrection mechanism. Analysis of DiT inference trajectories
+reveals a nearly constant relative transformation rate:
+kt =
+
+∥vt − vt−1 ∥
+,
+∥xt − xt−1 ∥
+
+(31)
+
+indicating strong local linearity in diffusion processes. Hence,
+the transformation vector from the last full computation ∆i =
+vi − xi can approximate future outputs:
+
+Llazy,t = ρattn
+
+and reuses them in subsequent stages. T-GATE V2 [82]
+further introduces a phase-based policy: adopting a “warmup–interval reuse” schedule for attention, skipping computations in early steps and performing full calculations later,
+achieving a balanced trade-off between speed and fidelity.
+Chipmunk [83] redefines the granularity of timestep redundancy by extending caching to the activation level. By observe
+that 5%–25% of activations account for 70%–90% of total
+variation across timesteps, they propose a sparse incremental
+computation framework: performing full computation (“dense
+steps”) intermittently and caching key indices, while in
+“sparse steps” recomputing only high-contribution activations
+and reusing the rest. With a hardware-friendly column-sparse
+implementation, Chipmunk significantly accelerates inference
+while preserving generation quality.
+Transitioning from empirical fitting to physical modeling,
+MagCache [84] investigates residual evolution dynamics and
+
+11
+
+v̂t = xt + ∆i .
+
+(32)
+
+An accumulated deviation indicator
+Et =
+
+t
+X
+n=i+1
+
+εn ,
+
+εn ≈
+
+ki ∥xn − xn−1 ∥
+× 100%
+∥vn−1 ∥
+
+(33)
+
+is used to monitor caching error in real time. The cache is
+refreshed only when Et ≥ τ , forming a purely online gating
+mechanism free from offline calibration. EasyCache dynamically adapts computational intensity according to model state,
+maintaining a stable balance between inference efficiency and
+generative quality.
+2) Layer-Adaptive Caching Methods: In diffusion models, different network layers exhibit distinct temporal behaviors during the generation process. Shallow layers primarily
+capture low-level textures and local spatial details, showing
+relatively smooth and stable variations across timesteps. In
+contrast, deeper layers encode high-level semantics and global
+structures, whose representations evolve more rapidly and
+irregularly over time. Such layer-wise diversity in temporal
+dynamics results in non-uniform feature stability across the
+network, implying that a single, fixed caching policy cannot
+optimally accommodate all layers.
+To address this issue, Layer-Adaptive Caching Methods
+aim to determine both where to compute and where to reuse
+within the model, adaptively adjusting the caching and update
+frequency of each layer according to its dynamic characteristics—such as gradient magnitude, feature difference, or similarity metrics. Compared with timestep-adaptive approaches,
+layer-adaptive caching focuses on the structural heterogeneity
+within the network, providing fine-grained control over computational allocation and achieving efficient acceleration while
+maintaining generation stability and fidelity.
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+Cache Me if You Can [86] first proposed Block Caching,
+whose core idea is to exploit the redundancy of internal
+computations within the denoising network. Instead of treating
+the denoising U-Net as a black box, the researchers analyzed
+the behavioral changes of its internal blocks during iterative inference. They found that the outputs of U-Net blocks
+vary smoothly across timesteps, with different patterns across
+layers, but with overall minimal inter-step differences. They
+defined the relative absolute variation between blocks as:
+∥Ci (xt , st ) − Ci (xt−1 , st−1 )∥1
+,
+(34)
+L1rel (i, t) =
+∥Ci (xt , st )∥1
+where Ci denotes the core computation output of the ith block. Based on this metric, Block Caching caches the
+block output computed at timestep ta and reuses it until the
+cumulative variation exceeds a threshold δ:
+tX
+b −1
+
+L1rel (i, t) ≤ δ <
+
+t=ta
+
+tb
+X
+
+L1rel (i, t).
+
+(35)
+
+t=ta
+
+This method achieves fine-grained block-level scheduling:
+computationally expensive blocks (e.g., SpatialTransformer)
+are cached when variation is small, while detail-sensitive
+blocks (e.g., ResBlock) are refreshed more frequently. To
+alleviate feature misalignment artifacts, the authors introduced
+a lightweight scale-shift adjustment mechanism, applying
+timestep-dependent scaling and shifting to cached features,
+and employing a student–teacher distillation process to ensure feature distribution consistency. Overall, Block Caching
+significantly accelerates inference while maintaining or even
+improving visual quality.
+However, non-learning caching methods that rely on fixed
+rules or thresholds still suffer from distribution mismatch
+between training and inference. To mitigate this limitation,
+HarmoniCa [87] reconceptualizes learning-based caching from
+a system-level perspective, enabling adaptive and efficient feature reuse. The method pointed out that traditional Learningto-Cache frameworks optimize only randomly sampled single
+timesteps during training, preventing the model from learning the true temporal dependencies and error accumulation
+patterns observed during inference. To overcome this, HarmoniCa introduced Stepwise Denoising Training (SDT), which
+performs full denoising trajectories from Gaussian noise xT to
+the final image x0 during training, enabling the student model
+to perceive the historical influence of caching decisions under
+teacher guidance. Furthermore, it proposed the Image Error
+Proxy Objective (IEPO) as follows:
+(t)
+
+(t)
+
+LIEPO = λ(t) LMSE + β
+
+N
+−1
+X
+
+rt,i ,
+
+(36)
+
+i=0
+(t)
+
+where λ(t) = ∥x0 − x0 ∥2F dynamically reflects the quality
+(t)
+gap between generated and target images, LMSE maintains
+P
+teacher–student consistency, and the regularization term rt,i
+encourages the model to reuse cached results through learnable
+caching weights. This objective optimizes for final image
+quality and eliminates the training–inference distribution gap.
+For the more complex scenario of video generation, AdaCache [88] further extended caching with spatiotemporal
+
+12
+
+adaptivity. Video diffusion models must process both interframe temporal continuity and large-scale spatial features, with
+significant motion variations across regions. AdaCache reformulates caching as a content-adaptive dynamic scheduling
+problem. Specifically, it measures the residual variation:
+l
+clt = ∥rtl − rt−k
+∥1 ,
+
+(37)
+
+to quantify changes in the residuals of layer l across diffusion
+steps, and introduces a motion regularization term
+∂mlt
+,
+(38)
+∂t
+to characterize motion intensity in latent space. These are
+combined into a composite metric c̃lt = αclt + βmgtl , enabling
+aggressive caching in static regions and frequent updates in
+dynamic ones. This strategy achieves content-aware hierarchical scheduling for video diffusion, significantly accelerating
+inference while maintaining high generation quality.
+FEB-Cache [89] develops a frequency-domain-driven
+caching mechanism to mitigate exposure bias. It shows that
+Attention and MLP layers exhibit complementary spectral
+sensitivities: Attention emphasizes low-frequency structures,
+while MLP captures high-frequency details, making unified
+caching suboptimal and prone to error amplification. FEBCache introduced dynamic noise scaling:
+(
+a · εt , t > T0 ,
+εt →
+(39)
+b · εt , t ≤ T0 ,
+mgtl =
+
+and constructed a frequency-oriented cache table that prioritizes caching MLP modules in early stages and Attention modules in later stages to align with the stage-specific frequency
+composition of exposure bias. By comparing the error of three
+caching states: NoCache, AllCache, and StageSpecific, the optimal strategy is selected to dynamically balance acceleration
+and quality across stages.
+In contrast to methods requiring retraining or frequency
+statistics, DBCache [90] proposed a training-free Dual Block
+Caching framework. Inspired by U-Net architecture design,
+DBCache divides the Transformer block stack of DiT into
+three functional segments: a front section (controlled by Fn )
+acting as a “probe” that performs full computation to capture
+residual signals for comparison with the previous step; a middle section serving as the main caching region, skipping computation and reusing cached outputs when residual changes fall
+below a threshold residual diff threshold; and a rear section
+(controlled by Bn ) functioning as a “corrector” that always
+recomputes to fuse and correct possible deviations. This
+“probe–decision–correction” loop enables structured caching
+that can be flexibly applied to DiT models.
+Foresight [91] introduces a foresight-driven dynamic
+caching framework that leverages layer-wise feature heterogeneity in video diffusion models. Since shallow layers exhibit
+high temporal similarity while deep layers vary more rapidly,
+Foresight estimates per-layer variation thresholds during a
+warm-up stage to guide adaptive caching throughout inference.
+!
+W
+P
+X
+1
+1 X i
+x
+i
+2
+λl =
+(x (t) − xl (t − 1)) , (40)
+10W −t P i=1 l
+t=W −2
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+where P denotes the number of feature elements. During
+inference, the reuse or recomputation of each layer is decided
+in real time based on the dynamic reuse metric δl (t) and layerspecific threshold:
+(
+C(xl ),
+if δl (t) ≤ γλl ,
+t+1
+xl =
+(41)
+Compute, otherwise.
+3) Predictive Caching Methods: The iterative denoising
+process of diffusion models can be interpreted as a continuous
+dynamic system, where the hidden feature evolution over
+timesteps forms a trajectory that can be approximated by
+numerical prediction [92]. Predictive Caching Methods leverage this insight by extending the traditional caching paradigm
+from simple reuse (Cache-Then-Reuse) to forward prediction
+of future feature states (Cache-Then-Forecast). Instead of
+relying solely on stored historical features, these methods
+leverage cached representations from previous timesteps to
+explicitly forecast future features over multiple steps, using
+numerical solvers or derivative-based predictors.
+TaylorSeer [92] serves as a pioneering work in the predictive caching domain, systematically challenging the theoretical foundation of the traditional “Cache-Then-Reuse”
+paradigm. Existing cache-based acceleration methods for diffusion models commonly assume high similarity between
+adjacent timestep features, but this assumption often fails at
+high acceleration ratios, leading to rapid degradation of feature
+similarity as caching frequency increases. Through in-depth
+theoretical analysis and empirical studies, TaylorSeer discovered a key insight: while the similarity of feature values themselves may decay, the evolutionary trajectory of features in the
+temporal dimension exhibits high regularity and predictability.
+Through Principal Component Analysis (PCA), researchers
+observed that both features and their temporal derivatives
+(i.e., the “velocity” of feature changes along trajectories)
+present stable patterns. Based on this discovery, TaylorSeer
+proposed the revolutionary “Cache-Then-Forecast” paradigm,
+remodeling the problem as mathematical prediction of feature
+trajectories.
+The core idea of TaylorSeer is to treat cached features as
+discrete samples along a continuous feature trajectory and
+model their evolution via Taylor series expansion. To estimate
+higher-order derivatives without additional computation, it
+employs finite difference approximations, allowing high-order
+feature dynamics to be inferred from a few fully computed
+timesteps. The prediction formula is:
+Fpred,m (xlt−k ) = F (xlt ) +
+
+m
+X
+∆i F(xl )
+i=1
+
+t
+i! · N i
+
+(−k)i
+
+(42)
+
+where ∆i F(xlt ) is computed through finite difference methods,
+N is the sampling interval, and m is the order of Taylor expansion. The significance of TaylorSeer lies not only in achieving
+the paradigm shift from passive reuse to active prediction, but
+more importantly in establishing the theoretical foundation for
+the entire predictive caching field, inspiring subsequent series
+of acceleration techniques based on numerical methods.
+As a follower of TaylorSeer, AB-Cache [93] provides
+mathematical explanations for the widely observed “U-shaped
+
+13
+
+similarity pattern” in diffusion models from the perspective of
+numerical integration. This work models the denoising process
+of diffusion models as a numerical solution problem for
+ordinary differential equations, discovering linear relationships
+between outputs of adjacent steps:
+ϵ̂θ (xtλ (λo ) , tλ (λo )) ≈ r · ϵ̂θ (xtλ (λs ) , tλ (λs ))
+
+(43)
+
+where the scaling factor r has the specific form:
+r=
+
+αt h
+−h
+3e αt h − 2σλt eλo (eh −1)
+
+(44)
+
+Furthermore, AB-Cache extends this relationship to k-th order
+Adams-Bashforth methods, establishing more general linear
+recursive relationships:
+ϵ̂θ (xtλ (λn ) , tλ (λn )) ≈
+
+k
+X
+
+ci ϵ̂θ (xtλ (λn−i ) , tλ (λn−i ))
+
+(45)
+
+i=1
+
+The method approximates the integral equation of the denoising process
+Z λt
+I=
+e−τ ϵ̂θ (xtλ (τ ) , tλ (τ ))dτ
+(46)
+λs
+
+achieving the transformation from heuristic caching to numerical integration methods and mathematically formalizing
+existing observational phenomena.
+HiCache [94] tackles the numerical instability of high-order
+predictive caching by identifying and overcoming fundamental
+limitations of traditional Taylor expansion in diffusion feature
+prediction. It reveals that although Taylor polynomials provide
+accurate local approximations, their power-function basis leads
+to instability when modeling oscillatory features, causing extrapolation overshoot and error amplification in long-timestep
+or high-order predictions. Moreover, Taylor expansion lacks
+awareness of local geometric structures, limiting its ability to
+capture complex nonlinear dynamics in diffusion processes.
+To address these issues, HiCache adopts Hermite polynomials as the prediction basis, leveraging their mathematical rigor
+and physical relevance. As orthogonal functions describing
+harmonic oscillators in quantum mechanics, Hermite polynomials inherently handle oscillatory signals effectively.
+Furthermore, HiCache introduces a contraction factor σ to
+control polynomial decay, softly suppressing high-order terms
+while preserving expressiveness and mitigating numerical oscillations. The prediction is formulated as:
+F̂t−k = Ft +
+
+N
+X
+∆ i Ft
+i=1
+
+i!
+
+· H̃i (−k)
+
+(47)
+
+where H̃i (x) = σ i Hi (σx) represents Hermite polynomials
+with contraction factor.
+While previous predictive caching methods primarily focus
+on short-term feature extrapolation, they often suffer from
+accumulated errors and instability under large step sizes.
+FoCa [95] first explicitly treats feature caching as a numerical
+integration problem for feature ODEs. Traditional methods
+(direct reuse or single-step Taylor extrapolation) only use
+local difference information from the most recent step, prone
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+to extrapolation overshoot, noise amplification, and quality
+collapse during long jumps and “stiff ” phases.
+FoCa’s technical innovation is embodied in its carefully
+designed two-stage process. First, in the prediction phase,
+it employs the second-order Backward Difference Formula
+(BDF2) for multi-step extrapolation:
+4
+1
+2h b′
+Fk − Fk−1 +
+F
+(48)
+3
+3
+3 k
+This design fully utilizes two-step historical information, providing stronger noise resistance and numerical stability compared to single-step methods. Subsequently, in the correction
+phase, it employs the Heun method fortrapezoidal integration
+′
+Although this correccorrection: Fk+1 = Fk + h2 Fbk′ + Fbk+1
+tion step has minimal computational overhead, it significantly
+suppresses extrapolation overshoot and cumulative errors.
+FreqCa introduces a frequency-domain perspective to address the inherent trade-off between feature similarity and
+temporal continuity in diffusion model caching. Through detailed analysis, it reveals that the low- and high-frequency
+components of diffusion features exhibit distinct temporal
+dynamics: low-frequency components maintain high similarity
+across adjacent timesteps, whereas high-frequency components demonstrate strong temporal smoothness. Motivated by
+this observation, FreqCa performs frequency decomposition
+using a generic frequency transform D(·):
+
+high
+zt = zlow
+where zlow/high
+= Plow/high D(zt ) . (49)
+t
+t + zt ,
+F̂k+1 =
+
+The low-frequency components ztlow exhibit high cross-step
+similarity and are thus directly reused:
+low
+ẑtlow = zt−k
+,
+
+k ∈ {1, 2, . . . , K}.
+
+(50)
+zthigh
+
+In contrast, the high-frequency components
+display
+smooth temporal evolution and are predicted using a secondorder Hermite polynomial:
+∆s ′
+[hi (st−1 ) + h′i (st )] .
+(51)
+2
+This frequency-decoupled design bridges the advantages of the
+“Cache-Then-Reuse” and “Cache-Then-Forecast” paradigms,
+establishing a unified caching framework that achieves efficient computation without compromising generation fidelity.
+Furthermore, FreqCa introduces the Cumulative Residual
+Feature (CRF) mechanism, which aggregates features across
+residual connections to drastically reduce memory consumption. Formally, CRF is defined as:
+ĥi (st ) = hi (st−1 ) +
+
+ϕL (xt ) = xt +
+
+L
+X
+
+Fl (h(l) ),
+
+(52)
+
+l=1
+
+which reduces memory complexity from O(L) to O(1) and
+minimizes the number of frequency (inverse) transformations
+required during inference.
+FreqCa achieves up to 7.14× inference acceleration and
+99% memory savings on Qwen-Image, while maintaining
+comparable generation quality.
+Beyond numerical prediction methods, DiCache [96] employs shallow features as lightweight probes, using feature
+
+14
+
+variation ∆tprobe to trigger recomputation and linear interpolation for multi-step cache fusion. FastCache [97] adopts a dual
+strategy: it identifies static tokens via temporal significance
+scoring and approximates them using linear transformation
+Hst = Wc Xst + bc ; when relative change δt,l satisfies statistical criteria, it skips transformer blocks and replaces them with
+learnable linear transformations Ht,l = Wl Ht,l−1 +bl . These
+methods demonstrate that intelligent computation reuse across
+feature, token, and block levels can reduce computational
+overhead while maintaining generation quality, providing complementary approaches to numerical prediction paradigms.
+4) Hybrid Caching Methods: Existing caching paradigms,
+such as timestep-adaptive and predictive caching, typically
+focus on a single optimization dimension—either temporal
+scheduling or numerical forecasting. However, diffusion inference involves complex interactions across timesteps, network layers, and feature dynamics, making single dimensional
+caching strategies insufficient to fully exploit the intrinsic
+redundancy of the process.
+Hybrid Caching Methods address these limitations by
+jointly modeling multiple dimensions: timestep, network hierarchy, and feature dynamics, within a unified framework.
+By integrating complementary strategies such as adaptive
+scheduling, predictive estimation, and structural selection,
+these methods dynamically coordinate where and when to
+compute/reuse across both spatial and temporal domains.
+This unified design enables flexible and robust cache reuse,
+significantly improving stability and generation quality under
+aggressive acceleration settings.
+Caching mechanisms that depend solely on temporal similarity often fail under high acceleration ratio, as feature
+discrepancies between adjacent timesteps expand rapidly with
+larger step sizes. To address this issue, ClusCa [98] introduces
+spatial token similarity as an orthogonal complement to temporal similarity. After completing a full computation, the model
+performs K-Means clustering on the token representations
+of the final layer, obtaining K clusters where each cluster
+represents a spatial region. During cache reuse, only a subset
+of representative tokens within each cluster are recomputed,
+and the results are fused with the cached features from the
+previous timestep to approximate updates for other tokens
+within the same cluster:
+(
+F(xi ),
+i ∈ ICompute
+C(xi ) =
+(53)
+γ · µ(i) + (1 − γ)C(xi ), i ∈
+/ ICompute
+where µ(i) is the mean value of computed feature of tokens
+in ICompute , formally expressed as:
+P
+j∈ICompute F(xj )
+.
+(54)
+µ(i) = P
+j∈ICompute [Ij = Ii ]
+This spatiotemporal fusion mechanism significantly improves cache utilization, reducing computation while even
+enhancing generation quality.
+Beyond spatial aggregation, another class of hybrid strategies approaches caching from the Forecast-Then-Verify perspective, aiming to balance extrapolation efficiency and error
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+control in multi-step inference. Inspired by speculative decoding in large language models, SpeCa [99] constructs a dualphase closed-loop framework of prediction and verification.
+Specifically, a lightweight draft predictor (e.g., TaylorSeer)
+extrapolates the next k steps via a Taylor-series expansion:
+Fpred (xlt−k ) = F(xlt ) +
+
+m
+X
+∆i F(xl )
+t
+
+i=1
+
+i! N i
+
+(−k)i ,
+
+(55)
+
+where ∆i denotes the i-th order finite difference. The model
+then computes the relative error between the predicted and true
+values through a lightweight verifier:
+ek =
+
+∥Fpred (xlt−k ) − F (xlt−k )∥
+,
+∥F(xlt−k )∥
+
+(56)
+
+and compares it with a dynamic threshold τt . If ek ≤ τt ,
+the prediction is accepted; otherwise, the model rolls back
+to the last verified state and performs a full computation for
+correction. This design acts as a “firewall”, enabling aggressive
+step extrapolation while maintaining stability. The theoretical
+acceleration ratio can be approximated as
+S≈
+
+1
+,
+(1 − α) + γ
+
+(57)
+
+where α is the prediction acceptance rate and γ is the
+verification cost ratio (typically much smaller than 1). SpeCa
+effectively suppresses error accumulation under high acceleration, offering a reliable extrapolation mechanism for inference.
+In contrast to heuristic methods relying on local feature
+similarity, OmniCache [100] revisits cache scheduling from a
+global sampling-trajectory perspective. Empirical observations
+reveal that feature trajectories of diffusion models exhibit a
+“boomerang” shape in low-dimensional space, implying that
+model states evolve more smoothly in certain low-curvature
+stages, making them suitable for cache reuse. OmniCache
+thus introduces a curvature-guided global scheduling strategy,
+reusing caches during low-curvature phases to minimize interference, while employing a noise correction mechanism:
+qθ (xt , t) = ϵ̃θ (xt , t) − ϵθ (xt , t)
+qθ (xt−1 ,t − 1) ≈ γt−1 qθ (xt , t),
+
+(58)
+
+where qθ denotes cache-induced noise. The model selectively
+applies low-pass or high-pass filtering to this noise depending
+on the sampling stage—preserving global structure in early
+phases and enhancing fine-grained detail later. Notably, this
+method requires no additional training, combining offline
+calibration with online reuse.
+In the task- and structure-adaptive direction, researchers
+have further integrated caching with importance estimation,
+regional sparsity computation, and multi-frame compression.
+TokenCache [101] targets the DiT architecture by using a
+lightweight predictor to evaluate token importance and aggregating tokens into blocks, where only low-importance blocks
+undergo cache reuse, thereby improving inference efficiency
+without sacrificing detail. FISEdit [102] focuses on image
+editing tasks, leveraging an automatic masking mechanism
+(based on latent differences and OTSU thresholding) to locate
+affected regions. It employs pixel-level sparse convolution
+
+15
+
+and attention to recompute only modified areas, while using
+asynchronous pipelined caching to reduce memory usage. For
+video generation, FlexCache [103] identifies strong crossframe feature correlations, applying keyframe selection and
+linear interpolation for two-stage compression. It further employs object–background decoupled retrieval and an LRBU
+(Least Recently Beneficial Used) replacement policy to improve cache hit rate and timeliness. Together, these methods
+embody the hybrid principle of “multi-dimensional coordination + dynamic adaptivity.”
+From a structural standpoint, RainFusion [104] optimizes
+video diffusion acceleration through sparse attention. It identifies that conventional binary partitioning of attention heads
+(spatial vs. temporal) overlooks a third category: textural
+heads, which are crucial for modeling high-frequency semantics. RainFusion thus introduces a ternary attention classification and an Adaptive Recognition Module (ARM) to
+dynamically determine head types online. The ARM evaluates
+the recall ratio under masked attention:
+S(Q′ , K ′ , M ′ )
+,
+(59)
+R′ =
+S(Q′ , K ′ , Minit )
+and selects the corresponding sparsity pattern when R′ exceeds
+a threshold; otherwise, it employs checkerboard sampling to
+preserve detail. RainFusion achieves low-cost adaptive coupling of sparsity and caching, significantly improving efficiency without degrading fidelity.
+From another perspective, ProfilingDiT [105] approaches
+caching from a semantic perspective, revealing long-term attention biases between foreground and background across DiT
+layers. Based on this, it proposes a dual-granularity adaptive
+caching framework. Across layers, it classifies modules into
+a foreground set F and background set B according to the
+foreground attention ratio:
+Nhigh∩f g
+Rattn =
+.
+(60)
+Nf g
+Across timesteps, it dynamically adjusts the cache interval:
+s − s0
+Ts = Tmax − (Tmax − Tmin ) ·
+,
+(61)
+S − s0
+realizing a progressive strategy of coarse caching in early
+stages and fine updates later.
+BlockDance [106] analyzes the structural heterogeneity of
+DiT and observes that shallow and middle-layer features
+change minimally during late denoising stages, while deeplayer features continue to evolve significantly. This reflects the
+“structure-first, detail-later” principle of diffusion generation:
+early stages construct global layouts, and later ones refine
+textures. Accordingly, BlockDance proposes a hierarchical
+caching strategy that maintains full computation during early
+stages for quality assurance, while reusing shallow features
+at fixed frequencies in later stages to eliminate redundancy.
+Further, BlockDance-Ada introduces a lightweight decision
+network that leverages latent variable zp and text embedding
+c to dynamically assess content complexity and generate an
+instance-specific reuse strategy u. Its objective is defined as:
+PS−ρ
+ut
+.
+(62)
+R(u) = C(u) + λQ(u), C(u) = 1 − t=1
+S−ρ
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+balancing acceleration gain and generation quality, thereby
+enabling instance-level adaptive caching.
+HyCa [107] introduces a novel perspective on predictive
+caching by addressing the key limitation of prior approaches
+that assume uniform temporal dynamics across all hidden
+dimensions of DiTs. In practice, diffusion features exhibit
+highly heterogeneous temporal behaviors—some dimensions
+undergo oscillatory or multimodal evolution, while others vary
+smoothly and predictably over time. To capture this intrinsic
+heterogeneity, HyCa models feature evolution as a mixture
+of ordinary differential equations (ODEs), enabling distinct
+subsets of feature dimensions to follow independent dynamic
+trajectories.
+Concretely, HyCa performs unsupervised clustering of feature dimensions based on dynamic descriptors such as acceleration ratios and curvature ratios, grouping dimensions with
+similar temporal behaviors. Given a solver set S, each cluster
+c is assigned its optimal solver s⋆c by minimizing the mean
+next-step prediction error within the cluster:
+#
+"
+C
+X
+2
+1 X
+(sc ,d)
+(d)
+F̂t+1 − Ft+1
+,
+(63)
+min
+|c|
+2
+{sc ∈S}C
+c=1 c=1
+d∈c
+
+(s ,d)
+
+c
+where F̂t+1
+denotes the predicted feature value of dimension
+d at timestep t+1 using solver sc . Remarkably, these clustering
+assignments remain stable across prompts, resolutions, and
+timesteps, enabling a “One-Time Choosing, All-Time Solving”
+inference paradigm in which solver selection is performed
+once offline and reused throughout inference without additional overhead. By combining complementary solvers, HyCa
+balances stability and adaptability, aligning caching dynamics
+with heterogeneous feature evolution. This mixture-of-ODE
+framework offers a unified, training-free approach that improves both efficiency and fidelity in diffusion inference.
+Overall, hybrid caching methods achieve fine-grained and
+intelligent cache reuse by integrating cooperative mechanisms
+across temporal, spatial, structural, and semantic dimensions.
+Rather than relying on simple timestep skipping, they dynamically adjust reuse patterns guided by feature evolution,
+structural divergence, and content semantics. Consequently,
+these strategies balance stability and visual fidelity under high
+acceleration, providing new theoretical and practical pathways
+for accelerating diffusion model inference.
+
+IV. A PPLICATIONS OF C ACHE ACCELERATION
+With the rapid development of diffusion models in multimodal generation tasks, cache mechanisms have emerged as an
+essential strategy for improving inference efficiency. The core
+idea is to reuse intermediate features across time steps or spatial regions to avoid redundant computation, thereby achieving
+significant acceleration without sacrificing generation quality.
+Cache strategies have demonstrated strong adaptability and
+generality across various downstream applications, including
+image and video editing, 3D generation, speech synthesis,
+super-resolution reconstruction, world model construction, discrete diffusion models and AI for Science category. Depending
+on the task, cache techniques often exploit spatial locality,
+
+16
+
+temporal redundancy, or feature consistency to realize taskspecific computation reuse and acceleration.
+A. Acceleration in Image and Video Editing Tasks
+In controllable image and video generation tasks, a large
+amount of input such as background areas usually remains
+unchanged, but consumes a lot of computation. By leveraging
+spatial and temporal redundancy, these areas can be efficiently
+cached and reused. For image editing, caching intermediate
+features of unedited regions and reusing them in subsequent
+iterations is a natural acceleration strategy. EEdit [108] adopts
+this idea by caching and selectively updating intermediate results of self-attention and MLP layers based on spatial locality
+(SLoC), thereby avoiding redundant computation without compromising the fidelity of edited regions. When control signals
+(e.g., from ControlNet [109]) are introduced, similar redundancies exist across both spatial and temporal dimensions.
+For instance, EVCtrl [110] divides the network into global
+and local functional regions, caching the global uncontrolled
+features and recomputing only the locally controlled ones
+while performing sparse temporal updates at key frames or
+denoising steps. This approach achieves more than a 2× speedup in tasks like CogVideo-ControlNet with negligible quality
+loss. In controllable video generation, adjacent frames also exhibit high temporal similarity. Follow-Your-Emoji-Faster [111]
+caches features at key time steps and reconstructs intermediate
+frame features via Taylor interpolation, avoiding full inference
+for each frame. Furthermore, it employs facial landmarks to
+guide update frequency in spatial regions, minimizing cumulative errors. This face-guided interpolation caching achieves
+around 2.6× lossless acceleration while preserving fine details.
+Collectively, these studies highlight the plug-and-play nature
+and strong generality of cache mechanisms in editing tasks.
+B. Acceleration for 3D Generation Tasks
+In 3D generation, both neighboring camera views and
+adjacent time steps contain strong redundancy, enabling cachebased acceleration without retraining. Hash3D [112] employs
+a hash-bucket-based feature reuse strategy that shares features
+between nearby viewpoints, reducing inconsistencies from
+independent noise sampling and improving smoothness and
+coherence of generated 3D models. This approach achieves
+up to a 4× speed-up in DreamGaussian (from 2 minutes to
+30 seconds) and a 3× acceleration in Zero-123 (from 20
+minutes to 7 minutes). In text-to-3D generation, the speedup ranges from 1.5× to 1.9×, while PSNR and SSIM show
+slight improvements and LPIPS exhibits minor degradation.
+Importantly, CLIP-G scores remain comparable to the baseline, indicating preserved semantic consistency.
+C. Acceleration in Audio Generation Tasks
+Speech generation tasks can also benefit from trainingfree cache acceleration. DiTReducio [113] identifies two types
+of redundancy: temporal redundancy where model outputs
+across adjacent denoising steps are highly similar, and branch
+redundancy where conditional and unconditional branches in
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+CFG exhibit near-identical outputs. By computing only one
+branch and reconstructing the other using cached residuals,
+DiTReducio achieves more accurate results than direct reuse.
+For TTS caching, a progressive calibration process is employed to determine whether the reuse-induced loss is below
+a predefined threshold, thereby ensuring high cache precision.
+Experiments show that this approach reduces computation by
+50% and improves inference speed by 30%.
+D. Acceleration in Super-Resolution Tasks
+Image super-resolution, as one of the canonical diffusion
+model applications, also exhibits temporal redundancy in its
+denoising process, allowing for training-free cache-based acceleration. HiCache [94] advances this direction by introducing a Hermite-polynomial-based interpolation caching scheme
+on the InfDiT model. The method achieves a theoretical
+acceleration of up to 5.93× and a practical wall-clock speedup of 2.43×, while outperforming TaylorSeer [92] in SSIM
+and PSNR on the NTIRE 2025 [114] benchmark.
+
+17
+
+under the GPQA [122] benchmark, this achieves an 8.08×
+speed-up, reducing FLOPs per token from 22.07T to 2.73T.
+As the diffusion paradigm continues to converge with diverse
+fields, cache-based acceleration techniques are expected to
+gain increasing attention and broader adoption.
+G. Acceleration in AI for Science
+In molecular geometry generation, flow-matching models
+typically rely on ODE solvers requiring multiple iterative
+steps. Since molecular coordinates and atom types evolve
+smoothly across iterations, intermediate neural features exhibit
+temporal redundancy that can be exploited via predictive
+caching. The AB-Cache [123] achieves with more than 3× acceleration while getting competitive results compared to 100step full baselines across multiple metrics, including energy,
+strain, validity, and molecular stability on GEOM-Drugs [124]
+dataset. This demonstrates that cache-based acceleration holds
+substantial promise for AI4Science domains, offering efficient
+and accurate computation for scientific generative modeling
+tasks.
+
+E. Acceleration in World Models
+Recently, video-based world models have become a cornerstone of generative video modeling and interactive content
+generation. These models often follow a “base diffusion model
+training + control signal integration → autoregressive distillation” paradigm. High-fidelity diffusion backbones (e.g., Wan
+2.1/2.2 [2]) are trained on diverse video data and integrated
+with external control signals such as mouse, keyboard, or
+environment parameters. Subsequently, the model is distilled
+into a few-step autoregressive generator for efficient inference. During this process, caching modules [78], [115] are
+integrated into diffusion backbones to cache cross-timestep
+features and reduce computational costs. Furthermore, when
+the model is distilled to only 4–10 inference steps, accuracy
+degradation and temporal instability can be alleviated via
+Diffusion Caching, which reuses intermediate features from
+adjacent time steps. This enables significant computational
+savings without modifying model parameters or structure,
+ensuring both efficiency and temporal consistency in world
+model generation, as demonstrated in systems like Google
+Genie 3 [116], GameCraft [117], and Matrix-Game 2.0 [118].
+F. Acceleration in Discrete Diffusion Models
+Interestingly, even for diffusion-based discrete diffusion
+models, caching can effectively exploit hidden redundancies to
+achieve acceleration. This includes unified multimodal understanding and generation, and discrete diffusion language models (dLLMs). Lumina-DIMOO [119] achieves state-of-the-art
+performance in unified multimodal understanding, generation,
+and editing tasks, while improving sampling efficiency via
+a Max-Logit-based Cache (ML-Cache) mechanism, doubling
+sampling efficiency. Similarly, in the rapidly evolving diffusion
+language modeling domain, dLLM-Cache [120] accelerates
+inference by combining long-interval prompt caching, shortinterval response caching, adaptive partial updates, and a Vverify mechanism. On the LLaDA-8B [121] Instruct model
+
+V. F UTURE P ERSPECTIVES OF DIFFUSION C ACHING
+In recent years, cache-based acceleration techniques have
+emerged as a promising solution for speeding up diffusion
+model inference by reusing intermediate representations across
+successive steps. However, this approach inherently incurs a
+trade-off between computational redundancy and memory
+overhead. Specifically, three core challenges remain to be
+addressed: first, the substantial memory footprint required to
+store intermediate activations, second, potential degradation
+in generative quality caused by cache-induced approximation
+errors and third, a lack of theoretical grounding and systematic
+integration with complementary acceleration strategies. In the
+following, we discuss each of these challenges in turn and
+outline potential directions for future research.
+A. Memory Consumption Challenge
+Cache-based mechanisms can substantially accelerate the
+diffusion process by reusing intermediate representations and
+thereby eliminating redundant computations. However, this efficiency gain comes at the cost of increased memory consumption. In particular, activations that would normally be released
+after each step must be retained across successive diffusion
+steps for either direct reuse or partial recomputation, leading
+to a significant GPU memory overhead. While such caching
+strategies effectively enhance computational efficiency, they
+also place a substantial burden on the memory subsystem.
+Large diffusion models today often contain billions of
+parameters, requiring over 10 GB of GPU memory solely
+for parameter storage. For instance, Hunyuan-Image 3.0 [1]
+comprises an enormous 80B parameters, which cannot even
+fit within a single 80 GB GPU. When cache storage is
+taken into account, the overall memory footprint increases
+substantially. In particular, cache memory consumption typically scales linearly with the token sequence length. In
+a 512 × 512 image generation task, the KV-cache alone
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+can demand an additional 4–8 GB of memory. Under longsequence or memory-constrained settings, this often results
+in Out-of-Memory (OOM) errors. Moreover, state-of-the-art
+methods such as TaylorSeer further exacerbate this issue by
+caching activations for every network layer, causing memory
+usage to grow linearly with network depth and introducing an
+additional 7–8 GB of GPU overhead.
+Such substantial memory demands present serious challenges for hardware deployment. On mobile devices (e.g.,
+smartphones or tablets) with only 4-12 GB of unified memory, it becomes infeasible to load both model parameters
+and cache data concurrently. In embodied AI and robotics
+applications—where power consumption and chip area are
+tightly constrained—the high memory requirements of caching
+frequently exceed available hardware capacity. Even in highresolution image generation or video synthesis tasks on highend GPUs (e.g., NVIDIA A100 80 GB), cache usage scales
+approximately quadratically with sequence length, creating
+critical memory bottlenecks. Furthermore, in multi-task concurrent inference scenarios, memory contention among parallel
+jobs exacerbates this problem and degrades overall throughput.
+To alleviate these issues, researchers have proposed several
+memory-efficient caching strategies. A representative example
+is FreqCa [125], which introduces a Memory-Efficient Feature
+Caching scheme. Traditional cache mechanisms store all features from both the attention and feed-forward (FFN) layers,
+leading to exorbitant memory costs (e.g., ToCa requires more
+than 10 GB on FLUX). FreqCa, inspired by the residualnetwork interpretation that residual connections capture an
+ensemble of features across layers, proposes the Cumulative
+Residual Feature (CRF) caching strategy. By retaining only
+the cumulative residual feature vector, this method compresses
+the 2 × L layer features into a single representation, reducing
+cache memory usage by up to 99%. Moreover, it cuts the
+number of frequency-decomposition operations by roughly
+2L, such that the total latency introduced by caching remains
+below 0.01% of the overall diffusion process. As a result, FreqCa markedly enhances the memory efficiency and practical
+deployability of cache-based acceleration techniques.
+B. Generation Quality Degradation
+Cache-based acceleration improves inference efficiency by
+reusing historical intermediate results, thereby reducing redundant computation. However, this reuse inevitably introduces
+cache-induced errors, which can lead to the loss of finegrained information during the diffusion process. As some
+intermediate computations are skipped or approximated, the
+model’s ability to capture complex feature dependencies is
+weakened, resulting in degraded generation quality. Common
+artifacts include texture blurring, edge distortion, and loss of
+micro-structures. At higher acceleration ratios, these errors
+accumulate progressively, leading to noticeable deterioration
+in visual fidelity.
+Such quality degradation is particularly problematic in
+detail-sensitive or high-precision tasks. For example, in facial generation or recognition, minor inaccuracies in local
+regions (e.g., eye corners or nose wings) can cause feature
+
+18
+
+mismatches; in medical imaging or scientific visualization,
+even slight distortions in tumor boundaries or vessel structures
+can significantly impact diagnostic accuracy. Consequently,
+although cache-based diffusion acceleration is highly practical
+for amusement-level AIGC tasks such as visual effects, artistic
+creation, and digital humans, its applicability to high-precision
+generation remains limited. Current cache mechanisms are
+better suited for applications with moderate detail constraints,
+while fields such as medical imaging, security recognition,
+and engineering design still require solutions that balance
+acceleration with generation quality.
+C. Theoretical Limitations and Future Directions
+1) Lack of Theoretical Frameworks: Although cache methods have achieved remarkable success in accelerating diffusion
+model inference, with some SOTA approaches such as TaylorSeer reaching nearly 5× acceleration. Their development
+remains largely empirical. Existing techniques are primarily
+engineering-driven explorations rather than theories grounded
+in mathematical rigor. The distributional deviation introduced
+during cached inference lacks interpretable and verifiable
+theoretical characterization. Current quality assurance largely
+relies on empirical parameter tuning rather than controllable,
+theoretically guided analysis, which is inefficient and lacks
+generalization across different tasks such as image generation,
+video prediction, and 3D modeling.
+Some studies have attempted to investigate the theoretical
+underpinnings of cache-induced errors. For instance, ERTA
+Cache [126] categorized these errors into two main types: Feature Shift and Step Amplification, providing preliminary insight
+into how caching affects the diffusion process. However, such
+analyses remain heuristic and lack systematic mathematical
+derivation or unified theoretical frameworks. Their conclusions
+often depend on empirical observations rather than firstprinciple reasoning from diffusion dynamics, thus providing
+limited theoretical guidance for future algorithm design.
+Furthermore, little attention has been given to understanding how caching interacts with different sampling strategies
+such as DDIM or Flow Matching. The absence of a unified
+framework for analyzing how cache strategies can be adapted
+to diverse samplers, minimize error propagation, and enhance
+sampling efficiency has restricted their generalization across
+generation paradigms. This theoretical gap not only limits
+the adaptability of caching in various diffusion settings but
+also constrains its integration with other efficient inference
+techniques. Therefore, future research should develop a more
+rigorous, unified theory of cache-induced error analysis, quantitatively characterizing its effect on diffusion dynamics and
+exploring the compatibility of cache strategies with different
+sampling approaches. Such theoretical advancements would
+lay a solid foundation for high-performance and reliable
+diffusion inference.
+2) Integration with Other Acceleration Strategies: Cache
+strategies possess strong flexibility and orthogonality, making
+them highly compatible with other model acceleration techniques. When integrated with mainstream methods such as
+model distillation, pruning, and quantization, caching can
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+further enhance inference speed while maintaining generation
+quality and reducing memory footprint, achieving a balanced
+trade-off between performance and efficiency.
+Recent works have explored the synergy between caching
+and other acceleration techniques. For example, DaTo [127]
+combines caching with token pruning to jointly improve
+inference speed and memory efficiency through dynamic token
+selection and feature reuse. QuantCache [128] systematically
+studies the fusion of caching and quantization, achieving
+significant memory savings without sacrificing output quality.
+Jenga [129] introduces an integrated framework that combines
+TeaCache [119] with variable-resolution inference, enabling
+multi-scale acceleration with improved efficiency. These works
+collectively demonstrate that cache mechanisms not only extend their own acceleration potential but also complement
+other optimization paradigms, offering promising solutions
+for achieving high-quality generation under limited memory
+budgets.
+Nevertheless, achieving effective coordination among multiple acceleration techniques remains a major challenge. Most
+existing methods still face a trade-off between inference speed
+and generation quality: aggressively pursuing speed may amplify approximation errors and degrade output fidelity, whereas
+prioritizing quality preservation often reduces computational
+efficiency. When multiple acceleration mechanisms are applied jointly, their induced errors may compound, thereby
+exacerbating distributional deviations from the original model.
+Therefore, it is essential to design principled integration frameworks that can mitigate or counterbalance these accumulated
+errors rather than allowing them to linearly aggregate. The
+core issue lies in the insufficient theoretical understanding of
+error propagation and interaction across different acceleration
+mechanisms. Future research should aim to establish a unified analytical framework that quantitatively models these
+interactions and identifies the optimal conditions for deep
+integration among caching, quantization, pruning, and other
+acceleration strategies. Such efforts will not only guide the
+design of robust and efficient diffusion inference systems but
+also foster theoretical advancements that bridge engineering
+practice with diffusion theory.
+VI. C ONCLUSION
+In summary, Diffusion Models (DMs) have achieved remarkable progress in both generation quality and controllability, becoming one of the key foundations of modern generation
+models. However, the high computational cost and long inference time remain key challenges that hinder their widespread
+adoption in real-world applications. In scenarios such as realtime interaction, on-device deployment, or large-scale online
+generation, the heavy inference load significantly limits the
+model’s practicality, scalability, and cost-efficiency. Existing
+acceleration methods, including model distillation, pruning,
+sampler optimization, and system-level operator acceleration,
+have shown some success in specific cases. However, these
+methods often suffer from limited applicability, degraded
+generation quality, or high training costs, making it difficult
+to achieve efficient and stable acceleration in a generalizable
+
+19
+
+manner. In contrast, Diffusion Caching offers a new trainingfree and model-agnostic approach to speeding up inference. Its
+main idea is to identify and reuse redundant computations in
+the diffusion process, thus cutting computational costs without
+harming output quality. This enables a lightweight, efficient,
+and composable form of inference optimization. Especially
+with the rise of the “Cache-Then-Forecast” approach, which
+represented by TaylorSeer, diffusion caching has achieved
+lossless acceleration on mainstream models with high speedup
+ratios, showing great promise and broad applicability. Looking
+ahead, as model sizes grow and generative tasks become more
+multimodal and interactive, diffusion caching may become a
+key part of next-generation efficient generative frameworks.
+It could evolve into a standard module in diffusion inference
+pipelines and drive joint optimization across algorithmic and
+system levels. This will help support efficient generation for
+images, videos, 3D content, and even world models. From a
+broader view, the idea of Diffusion Caching may become an
+important path toward achieving truly scalable and sustainable
+generative intelligence.
+R EFERENCES
+[1] S. Cao, H. Chen, P. Chen, Y. Cheng, Y. Cui, X. Deng, Y. Dong,
+K. Gong, T. Gu, X. Gu et al., “Hunyuanimage 3.0 technical report,”
+arXiv preprint arXiv:2509.23951, 2025.
+[2] T. Wan, A. Wang, B. Ai, B. Wen, C. Mao, C.-W. Xie, D. Chen, F. Yu,
+H. Zhao, J. Yang et al., “Wan: Open and advanced large-scale video
+generative models,” arXiv preprint arXiv:2503.20314, 2025.
+[3] I. Goodfellow, J. Pouget-Abadie, M. Mirza, B. Xu, D. Warde-Farley,
+S. Ozair, A. Courville, and Y. Bengio, “Generative adversarial networks,” Communications of the ACM, vol. 63, no. 11, pp. 139–144,
+2020.
+[4] D. P. Kingma and M. Welling, “Auto-encoding variational bayes,” arXiv
+preprint arXiv:1312.6114, 2013.
+[5] W. Peebles and S. Xie, “Scalable diffusion models with transformers,”
+in Proceedings of the IEEE/CVF international conference on computer
+vision, 2023, pp. 4195–4205.
+[6] Black Forest Labs, “FLUX.1 [dev],” 2024, accessed: 2024-10-10.
+[Online]. Available: https://huggingface.co/black-forest-labs/FLUX.
+1-dev
+[7] C. Wu, J. Li, J. Zhou, J. Lin, K. Gao, K. Yan, S.-m. Yin, S. Bai,
+X. Xu, Y. Chen et al., “Qwen-image technical report,” arXiv preprint
+arXiv:2508.02324, 2025.
+[8] W. Kong, Q. Tian, Z. Zhang, R. Min, Z. Dai, J. Zhou, J. Xiong,
+X. Li, B. Wu, J. Zhang et al., “Hunyuanvideo: A systematic framework
+for large video generative models,” arXiv preprint arXiv:2412.03603,
+2024.
+[9] T. Brooks, B. Peebles, C. Holmes, W. DePue, Y. Guo, L. Jing,
+D. Schnurr, J. Taylor, T. Luhman, E. Luhman et al., “Video generation
+models as world simulators,” OpenAI Blog, vol. 1, no. 8, p. 1, 2024.
+[10] A. Polyak, A. Zohar, A. Brown, A. Tjandra, A. Sinha, A. Lee, A. Vyas,
+B. Shi, C.-Y. Ma, C.-Y. Chuang et al., “Movie gen: A cast of media
+foundation models,” arXiv preprint arXiv:2410.13720, 2024.
+[11] T. Seawead, C. Yang, Z. Lin, Y. Zhao, S. Lin, Z. Ma, H. Guo, H. Chen,
+L. Qi, S. Wang et al., “Seaweed-7b: Cost-effective training of video
+generation foundation model,” arXiv preprint arXiv:2504.08685, 2025.
+[12] C. Lu, Y. Zhou, F. Bao, J. Chen, C. Li, and J. Zhu, “Dpm-solver: A
+fast ode solver for diffusion probabilistic model sampling in around
+10 steps,” in Advances in Neural Information Processing Systems
+(NeurIPS), 2022.
+[13] T. Salimans and J. Ho, “Progressive distillation for fast sampling of
+diffusion models,” arXiv preprint arXiv:2202.00512, 2022.
+[14] Y. Ma, K. Feng, Z. Hu, X. Wang, Y. Wang, M. Zheng, X. He, C. Zhu,
+H. Liu, Y. He et al., “Controllable video generation: A survey,” arXiv
+preprint arXiv:2507.16869, 2025.
+[15] W. Zhao, L. Bai, Y. Rao, J. Zhou, and J. Lu, “Unipc: A unified
+predictor-corrector framework for fast sampling of diffusion models,”
+Advances in Neural Information Processing Systems, vol. 36, pp.
+49 842–49 869, 2023.
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+[16] B. Jacob, S. Kligys, B. Chen, M. Zhu, M. Tang, A. Howard, H. Adam,
+and D. Kalenichenko, “Quantization and training of neural networks
+for efficient integer-arithmetic-only inference,” in Proceedings of the
+IEEE conference on computer vision and pattern recognition, 2018,
+pp. 2704–2713.
+[17] S. Han, J. Pool, J. Tran, and W. Dally, “Learning both weights
+and connections for efficient neural network,” Advances in neural
+information processing systems, vol. 28, 2015.
+[18] T. Dao, D. Fu, S. Ermon, A. Rudra, and C. Ré, “Flashattention: Fast
+and memory-efficient exact attention with io-awareness,” Advances in
+neural information processing systems, vol. 35, pp. 16 344–16 359,
+2022.
+[19] T. Salimans and J. Ho, “Progressive distillation for fast sampling of
+diffusion models,” in International Conference on Learning Representations (ICLR), 2022.
+[20] Y. Song, P. Dhariwal, M. Chen, and I. Sutskever, “Consistency models,”
+in International Conference on Machine Learning (ICML), 2023.
+[21] C. Meng, Y. Song, J. Song, and S. Ermon, “On distillation of guided
+diffusion models,” in IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), 2023, pp. 14 297–14 306.
+[22] S. Luo, Y. Tan, L. Huang, J. Li, and H. Zhao, “Latent consistency
+models: Synthesizing high-resolution images with few-step inference,”
+arXiv preprint arXiv:2310.04378, 2023.
+[23] J. Heek and T. Salimans, “Multistep consistency models,” arXiv
+preprint arXiv:2403.06807, 2024.
+[24] Y. Wu, Y. Li, S. Luo, F. Bao, and C. Li, “Reward guided latent
+consistency distillation,” arXiv preprint arXiv:2403.11027, 2024.
+[25] X. Yang, W. Hong, J. Li et al., “Animatediff-lightning: Cross-model
+diffusion distillation,” arXiv preprint arXiv:2403.12706, 2024.
+[26] Z. Zhao, J. Liu, H. Wang et al., “Motion consistency model: Accelerating video diffusion with disentangled motion-appearance distillation,”
+arXiv preprint arXiv:2406.06890, 2024.
+[27] H. Xu, B. Zhang, W. Shao et al., “Accelerating video diffusion models
+via distribution matching,” arXiv preprint arXiv:2412.05899, 2024.
+[28] C. Sun, Y. Wang, R. Gao et al., “V.i.p.: Iterative online preference distillation for efficient video diffusion models,” arXiv preprint
+arXiv:2508.03254, 2025.
+[29] J. Huang, Z. Zhou, and L. Wang, “Diffusion adversarial post-training
+for one-step video generation,” arXiv preprint arXiv:2501.08316, 2025.
+[30] S. Han, H. Mao, and W. J. Dally, “Deep compression: Compressing
+deep neural networks with pruning, trained quantization and huffman
+coding,” in International Conference on Learning Representations
+(ICLR), 2016.
+[31] H. Li, A. Kadav, I. Durdanovic, H. Samet, and H. P. Graf, “Pruning
+convolutional neural networks for resource efficient inference,” in
+International Conference on Learning Representations (ICLR), 2017.
+[32] J. Frankle and M. Carbin, “The lottery ticket hypothesis: Finding
+sparse, trainable neural networks,” in International Conference on
+Learning Representations (ICLR), 2019.
+[33] T. Chen, Z. Yao, and Z. Wang, “Rigging the lottery: Making all tickets
+winners,” in International Conference on Learning Representations
+(ICLR), 2020.
+[34] G. Fang, X. Ma, and X. Wang, “Structural pruning for diffusion models,” in Advances in Neural Information Processing Systems (NeurIPS),
+2023.
+[35] Y. Hu, H. Zhou, W. Qi et al., “Token merging for fast stable diffusion,”
+arXiv preprint arXiv:2303.17604, 2023.
+[36] J. Li, X. Zhang et al., “Token fusion: Bridging the gap between token
+pruning and token merging,” arXiv preprint arXiv:2312.01026, 2023.
+[37] Z. Li, Q. Zhang, W. Liu, and J. Zhu, “Ditfastattn: Attention compression for diffusion transformer models,” arXiv preprint
+arXiv:2406.08552, 2024.
+[38] Y. Liu, J. Chen, Y. Zhang, Y. Li, J. Zhang, and Y. Xu, “Importancebased token merging for efficient image and video generation,” arXiv
+preprint arXiv:2411.16720, 2024.
+[39] H. Wang, S. Zhang, W. Shao, and L. Wang, “Toma: Token merge with
+attention for diffusion models,” arXiv preprint arXiv:2509.10918, 2025.
+[40] Z. Zhang, B. Zhang, T. Cai, and L. Wang, “Vsa: Faster video diffusion
+with trainable sparse attention,” arXiv preprint arXiv:2505.13389,
+2025.
+[41] H. Liu, R. Huang, and L. Wang, “Sparse-vdit: Unleashing the power
+of sparse attention to accelerate video diffusion transformers,” arXiv
+preprint arXiv:2506.03065, 2025.
+[42] R. Huang, J. Li, Y. Ren, J. Liu, and Z. Zhao, “Megatts 3: Sparse
+alignment enhanced latent diffusion transformer for zero-shot speech
+synthesis,” arXiv preprint arXiv:2502.18924, 2025.
+
+20
+
+[43] Y. Li, B. Zhang, H. Xu, and L. Wang, “Dc-gen: Post-training diffusion
+acceleration with deeply compressed latent space,” arXiv preprint
+arXiv:2509.25180, 2025.
+[44] T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. Ré, “Flashattention: Fast
+and memory-efficient exact attention with io-awareness,” in Advances
+in Neural Information Processing Systems (NeurIPS), 2022.
+[45] T. Dao, “Flashattention-2: Faster attention with better parallelism and
+work partitioning,” in International Conference on Learning Representations (ICLR), 2024.
+[46] J. K. Christopher, B. R. Bartoldson, T. Ben-Nun, M. Cardei,
+B. Kailkhura, and F. Fioretto, “Speculative diffusion decoding: Accelerating language generation through diffusion,” in Conference of
+the North American Chapter of the Association for Computational
+Linguistics (NAACL), 2025.
+[47] V. De Bortoli, A. Galashov, A. Gretton, and A. Doucet, “Accelerated diffusion models via speculative sampling,” arXiv preprint
+arXiv:2501.05370, 2025.
+[48] D. Israel, G. Van den Broeck, and A. Grover, “Accelerating diffusion
+llms via adaptive parallel decoding,” arXiv preprint arXiv:2506.00413,
+2025.
+[49] H. Liang, J. Zhou, Z. Zhou, X. Zhang, and X. Chen, “Stadi: Finegrained step-patch diffusion parallelism for heterogeneous gpus,” arXiv
+preprint arXiv:2509.04719, 2025.
+[50] M. Li, T. Cai, J. Cao, Q. Zhang, H. Cai, J. Bai, Y. Jia, M.-Y. Liu,
+K. Li, and S. Han, “Distrifusion: Distributed parallel inference for highresolution diffusion models,” arXiv preprint arXiv:2402.19481, 2024.
+[51] J. Fang, J. Pan, J. Wang, A. Li, and X. Sun, “Pipefusion: Patchlevel pipeline parallelism for diffusion transformers inference,” arXiv
+preprint arXiv:2405.14430, 2024.
+[52] Z. Shu, R. Feng, Y. Cao, and Z.-J. Zha, “Rain: Real-time animation of
+infinite video stream,” arXiv preprint arXiv:2412.19489, 2024.
+[53] J. Ho, A. N. Jain, and P. Abbeel, “Denoising diffusion probabilistic models,” in Advances in Neural Information Processing Systems
+(NeurIPS), 2020.
+[54] J. Song, C. Meng, and S. Ermon, “Denoising diffusion implicit models,” in International Conference on Learning Representations (ICLR),
+2021.
+[55] Y. Song, J. Sohl-Dickstein, D. P. Kingma, A. Kumar, S. Ermon,
+and B. Poole, “Score-based generative modeling through stochastic
+differential equations,” in International Conference on Learning Representations (ICLR), 2021.
+[56] A. Q. Nichol and P. Dhariwal, “Improved denoising diffusion probabilistic models,” in Proceedings of the 38th International Conference
+on Machine Learning (ICML), vol. 139, 2021, pp. 8162–8171.
+[57] X. Liu, S. Gu, Z. Lu, R. Timofte, and L. V. Gool, “Pseudo numerical methods for diffusion models on manifolds,” arXiv preprint
+arXiv:2202.09778, 2022.
+[58] C. Lu, F. Bao, J. Chen, C. Li, and J. Zhu, “Dpm-solver++: Fast solver
+for guided sampling of diffusion probabilistic models,” arXiv preprint
+arXiv:2211.01095, 2022.
+[59] W. Zhao, L. Bai, Y. Rao, J. Zhou, and J. Lu, “Unipc: A unified
+predictor-corrector framework for fast sampling of diffusion models,” in
+Advances in Neural Information Processing Systems (NeurIPS), 2023.
+[60] S. Chen, Y. Li, Y. Liu, and L. Wang, “Rapid³: Tri-level reinforced acceleration policies for diffusion transformer,” arXiv preprint
+arXiv:2509.22323, 2025.
+[61] J. Kim, M. Park, J. Lee, J. Kim, H. J. Chang, and Y. Uh, “S4s: Solving
+for a diffusion model solver,” arXiv preprint arXiv:2502.17423, 2025.
+[62] R. Rombach, A. Blattmann, D. Lorenz, P. Esser, and B. Ommer,
+“High-resolution image synthesis with latent diffusion models,” in
+Proceedings of the IEEE/CVF conference on computer vision and
+pattern recognition, 2022, pp. 10 684–10 695.
+[63] Y. Lipman, R. T. Chen, H. Ben-Hamu, M. Nickel, and M. Le, “Flow
+matching for generative modeling,” arXiv preprint arXiv:2210.02747,
+2022.
+[64] R. T. Chen, Y. Rubanova, J. Bettencourt, and D. K. Duvenaud, “Neural
+ordinary differential equations,” Advances in neural information processing systems, vol. 31, 2018.
+[65] X. Liu, C. Gong, and Q. Liu, “Flow straight and fast: Learning
+to generate and transfer data with rectified flow,” arXiv preprint
+arXiv:2209.03003, 2022.
+[66] P. Esser, S. Kulal, A. Blattmann, R. Entezari, J. Müller, H. Saini,
+Y. Levi, D. Lorenz, A. Sauer, F. Boesel et al., “Scaling rectified
+flow transformers for high-resolution image synthesis,” in Forty-first
+international conference on machine learning, 2024.
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+[67] O. Ronneberger, P. Fischer, and T. Brox, “U-net: Convolutional networks for biomedical image segmentation,” in International Conference on Medical image computing and computer-assisted intervention.
+Springer, 2015, pp. 234–241.
+[68] X. Ma, G. Fang, and X. Wang, “Deepcache: Accelerating diffusion
+models for free,” in Proceedings of the IEEE/CVF conference on
+computer vision and pattern recognition, 2024, pp. 15 762–15 772.
+[69] A. Dosovitskiy, “An image is worth 16x16 words: Transformers for
+image recognition at scale,” arXiv preprint arXiv:2010.11929, 2020.
+[70] A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N.
+Gomez, Ł. Kaiser, and I. Polosukhin, “Attention is all you need,”
+Advances in neural information processing systems, vol. 30, 2017.
+[71] T. H. Cormen, C. E. Leiserson, R. L. Rivest, and C. Stein, Introduction
+to algorithms. MIT press, 2022.
+[72] S. Li, T. Hu, J. van de Weijer, F. S. Khan, T. Liu, L. Li, S. Yang,
+Y. Wang, M.-M. Cheng, and J. Yang, “Faster diffusion: Rethinking the
+role of the encoder for diffusion model inference,” Advances in Neural
+Information Processing Systems, vol. 37, pp. 85 203–85 240, 2024.
+[73] X. Zhao, X. Jin, K. Wang, and Y. You, “Real-time video generation
+with pyramid attention broadcast,” arXiv preprint arXiv:2408.12588,
+2024.
+[74] P. Selvaraju, T. Ding, T. Chen, I. Zharkov, and L. Liang, “Fora: Fastforward caching in diffusion transformer acceleration,” arXiv preprint
+arXiv:2407.01425, 2024.
+[75] P. Chen, M. Shen, P. Ye, J. Cao, C. Tu, C.-S. Bouganis, Y. Zhao,
+and T. Chen, “δ-dit: A training-free acceleration method tailored for
+diffusion transformers,” arXiv preprint arXiv:2406.01125, 2024.
+[76] Z. Lv, C. Si, J. Song, Z. Yang, Y. Qiao, Z. Liu, and K.-Y. K. Wong,
+“Fastercache: Training-free video diffusion model acceleration with
+high quality,” arXiv preprint arXiv:2410.19355, 2024.
+[77] C. Zou, X. Liu, T. Liu, S. Huang, and L. Zhang, “Accelerating
+diffusion transformers with token-wise feature caching,” arXiv preprint
+arXiv:2410.05317, 2024.
+[78] F. Liu, S. Zhang, X. Wang, Y. Wei, H. Qiu, Y. Zhao, Y. Zhang, Q. Ye,
+and F. Wan, “Timestep embedding tells: It’s time to cache for video
+diffusion model,” in Proceedings of the Computer Vision and Pattern
+Recognition Conference, 2025, pp. 7353–7363.
+[79] A. Taghipour, M. Ghahremani, M. Bennamoun, A. M. Rekavandi,
+Z. Li, H. Laga, and F. Boussaid, “Faster image2video generation: A
+closer look at clip image embedding’s impact on spatio-temporal crossattentions,” IEEE access, 2025.
+[80] X. Shen, Z. Song, Y. Zhou, B. Chen, Y. Li, Y. Gong, K. Zhang, H. Tan,
+J. Kuen, H. Ding et al., “Lazydit: Lazy learning for the acceleration
+of diffusion transformers,” in Proceedings of the AAAI Conference on
+Artificial Intelligence, vol. 39, no. 19, 2025, pp. 20 409–20 417.
+[81] W. Zhang, H. Liu, J. Xie, F. Faccio, M. Z. Shou, and J. Schmidhuber,
+“Cross-attention makes inference cumbersome in text-to-image diffusion models,” arXiv e-prints, pp. arXiv–2404, 2024.
+[82] H. Liu, W. Zhang, J. Xie, F. Faccio, M. Xu, T. Xiang, M. Z. Shou,
+J.-M. Perez-Rua, and J. Schmidhuber, “Faster diffusion via temporal
+attention decomposition,” arXiv preprint arXiv:2404.02747, 2024.
+[83] A. Silveria, S. V. Govande, and D. Y. Fu, “Chipmunk: Trainingfree acceleration of diffusion transformers with dynamic columnsparse deltas,” in ES-FoMo III: 3rd Workshop on Efficient Systems for
+Foundation Models, 2025.
+[84] Z. Ma, L. Wei, F. Wang, S. Zhang, and Q. Tian, “Magcache:
+Fast video generation with magnitude-aware cache,” arXiv preprint
+arXiv:2506.09045, 2025.
+[85] X. Zhou, D. Liang, K. Chen, T. Feng, X. Chen, H. Lin, Y. Ding,
+F. Tan, H. Zhao, and X. Bai, “Less is enough: Training-free video
+diffusion acceleration via runtime-adaptive caching,” arXiv preprint
+arXiv:2507.02860, 2025.
+[86] F. Wimbauer, B. Wu, E. Schoenfeld, X. Dai, J. Hou, Z. He,
+A. Sanakoyeu, P. Zhang, S. Tsai, J. Kohler et al., “Cache me if
+you can: Accelerating diffusion models through block caching,” in
+Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, 2024, pp. 6211–6220.
+[87] Y. Huang, Z. Wang, R. Gong, J. Liu, X. Zhang, J. Guo, X. Liu, and
+J. Zhang, “Harmonica: Harmonizing training and inference for better
+feature caching in diffusion transformer acceleration,” arXiv preprint
+arXiv:2410.01723, 2024.
+[88] K. Kahatapitiya, H. Liu, S. He, D. Liu, M. Jia, C. Zhang, M. S. Ryoo,
+and T. Xie, “Adaptive caching for faster video generation with diffusion
+transformers,” arXiv preprint arXiv:2411.02397, 2024.
+[89] Z. Zou, J. Huang, H. Yu, and F. Zhao, “Feb-cache: Frequency-guided
+exposure bias reduction for enhancing diffusion transformer caching,”
+Available at SSRN 5584552.
+
+21
+
+[90] vipshop.com, “cache-dit: A unified, flexible and training-free
+cache acceleration framework for diffusers.” 2025, open-source
+software available at https://github.com/vipshop/cache-dit.git. [Online].
+Available: https://github.com/vipshop/cache-dit.git
+[91] M. Adnan, N. Kurella, A. Arunkumar, and P. J. Nair, “Foresight:
+Adaptive layer reuse for accelerated and high-quality text-to-video
+generation,” arXiv preprint arXiv:2506.00329, 2025.
+[92] J. Liu, C. Zou, Y. Lyu, J. Chen, and L. Zhang, “From reusing to
+forecasting: Accelerating diffusion models with taylorseers,” arXiv
+preprint arXiv:2503.06923, 2025.
+[93] Z. Yu, Z. Zou, G. Shao, C. Zhang, S. Xu, J. Huang, F. Zhao, X. Cun,
+and W. Zhang, “Ab-cache: Training-free acceleration of diffusion
+models via adams-bashforth cached feature reuse,” arXiv preprint
+arXiv:2504.10540, 2025.
+[94] L. Feng, S. Zheng, J. Liu, Y. Lin, Q. Zhou, P. Cai, X. Wang, J. Chen,
+C. Zou, Y. Ma et al., “Hicache: Training-free acceleration of diffusion
+models via hermite polynomial-based feature caching,” arXiv preprint
+arXiv:2508.16984, 2025.
+[95] S. Zheng, L. Feng, X. Wang, Q. Zhou, P. Cai, C. Zou, J. Liu, Y. Lin,
+J. Chen, Y. Ma et al., “Forecast then calibrate: Feature caching as ode
+for efficient diffusion transformers,” arXiv preprint arXiv:2508.16211,
+2025.
+[96] J. Bu, P. Ling, Y. Zhou, Y. Wang, Y. Zang, D. Lin, and J. Wang,
+“Dicache: Let diffusion model determine its own cache,” arXiv preprint
+arXiv:2508.17356, 2025.
+[97] D. Liu, Y. Yu, J. Zhang, Y. Li, B. Lengerich, and Y. N. Wu, “Fastcache: Fast caching for diffusion transformer through learnable linear
+approximation,” arXiv preprint arXiv:2505.20353, 2025.
+[98] Z. Zheng, X. Wang, C. Zou, S. Wang, and L. Zhang, “Compute only
+16 tokens in one timestep: Accelerating diffusion transformers with
+cluster-driven feature caching,” arXiv preprint arXiv:2509.10312, 2025.
+[99] J. Liu, C. Zou, Y. Lyu, F. Ren, S. Wang, K. Li, and L. Zhang, “Speca:
+Accelerating diffusion transformers with speculative feature caching,”
+arXiv preprint arXiv:2509.11628, 2025.
+[100] H. Chu, W. Wu, G. Fen, and Y. Zhang, “Omnicache: A trajectoryoriented global perspective on training-free cache reuse for diffusion
+transformer models,” arXiv preprint arXiv:2508.16212, 2025.
+[101] J. Lou, W. Luo, Y. Liu, B. Li, X. Ding, W. Hu, J. Cao, Y. Li, and
+C. Ma, “Token caching for diffusion transformer acceleration,” arXiv
+preprint arXiv:2409.18523, 2024.
+[102] Z. Yu, H. Li, F. Fu, X. Miao, and B. Cui, “Accelerating text-to-image
+editing via cache-enabled sparse diffusion inference,” in Proceedings
+of the AAAI Conference on Artificial Intelligence, vol. 38, no. 15, 2024,
+pp. 16 605–16 613.
+[103] D. Sun, H. Tian, T. Lu, and S. Liu, “Flexcache: Flexible approximate
+cache system for video diffusion,” arXiv preprint arXiv:2501.04012,
+2024.
+[104] A. Chen, B. Dong, J. Li, J. Lin, K. Tian, Y. Yao, and G. Wang, “Rainfusion: Adaptive video generation acceleration via multi-dimensional
+visual redundancy,” arXiv preprint arXiv:2505.21036, 2025.
+[105] X. Ma, Y. Liu, Y. Liu, X. Wu, M. Zheng, Z. Wang, S.-N. Lim, and
+H. Yang, “Model reveals what to cache: Profiling-based feature reuse
+for video diffusion models,” arXiv preprint arXiv:2504.03140, 2025.
+[106] H. Zhang, T. Gao, J. Shao, and Z. Wu, “Blockdance: Reuse structurally
+similar spatio-temporal features to accelerate diffusion transformers,”
+in Proceedings of the Computer Vision and Pattern Recognition Conference, 2025, pp. 12 891–12 900.
+[107] S. Zheng, G. Chen, Q. Zhou, Y. Lin, L. He, C. Zou, P. Cai, J. Liu, and
+L. Zhang, “Let Features Decide Their Own Solvers: Hybrid Feature
+Caching for Diffusion Transformers,” 2025.
+[108] Z. Yan, Y. Ma, C. Zou, W. Chen, Q. Chen, and L. Zhang, “Eedit:
+Rethinking the spatial and temporal redundancy for efficient image
+editing,” arXiv preprint arXiv:2503.10270, 2025.
+[109] L. Zhang, A. Rao, and M. Agrawala, “Adding conditional control
+to text-to-image diffusion models,” in Proceedings of the IEEE/CVF
+international conference on computer vision, 2023, pp. 3836–3847.
+[110] Z. Yang, Y. Ma, Y. Zhang, S. Mo, D. Liu, and L. Zhang, “Evctrl: Efficient control adapter for visual generation,” arXiv preprint
+arXiv:2508.10963, 2025.
+[111] Y. Ma, Z. Yan, H. Liu, H. Wang, H. Pan, Y. He, J. Yuan, A. Zeng,
+C. Cai, H.-Y. Shum et al., “Follow-your-emoji-faster: Towards efficient,
+fine-controllable, and expressive freestyle portrait animation,” arXiv
+preprint arXiv:2509.16630, 2025.
+[112] X. Yang, S. Liu, and X. Wang, “Hash3d: Training-free acceleration
+for 3d generation,” in Proceedings of the Computer Vision and Pattern
+Recognition Conference, 2025, pp. 21 481–21 491.
+
+A SURVEY ON CACHE METHODS IN DIFFUSION MODELS: TOWARD EFFICIENT MULTI-MODAL GENERATION
+
+[113] Y. Huo, Z. Jiang, Z. Tang, Q. Hong, and Z. Zhao, “Ditreducio: A
+training-free acceleration for dit-based tts via progressive calibration,”
+arXiv preprint arXiv:2509.09748, 2025.
+[114] Z. Chen, K. Liu, J. Gong, J. Wang, L. Sun, Z. Wu, R. Timofte, Y. Zhang
+et al., “Ntire 2025 challenge on image super-resolution (x4): Methods
+and results,” in CVPRW, 2025.
+[115] Q. Song, X. Wang, D. Zhou, J. Lin, C. Chen, Y. Ma, and X. Li, “Hero:
+Hierarchical extrapolation and refresh for efficient world models,”
+arXiv preprint arXiv:2508.17588, 2025.
+[116] Genie 3. [Online]. Available: https://genie3.world/
+[117] J. Li, J. Tang, Z. Xu, L. Wu, Y. Zhou, S. Shao, T. Yu, Z. Cao, and Q. Lu,
+“Hunyuan-gamecraft: High-dynamic interactive game video generation
+with hybrid history condition,” arXiv preprint arXiv:2506.17201, 2025.
+[118] X. He, C. Peng, Z. Liu, B. Wang, Y. Zhang, Q. Cui, F. Kang, B. Jiang,
+M. An, Y. Ren et al., “Matrix-game 2.0: An open-source, real-time, and
+streaming interactive world model,” arXiv preprint arXiv:2508.13009,
+2025.
+[119] Y. Xin, Q. Qin, S. Luo, K. Zhu, J. Yan, Y. Tai, J. Lei, Y. Cao, K. Wang,
+Y. Wang et al., “Lumina-dimoo: An omni diffusion large language
+model for multi-modal generation and understanding,” arXiv preprint
+arXiv:2510.06308, 2025.
+[120] Z. Liu, Y. Yang, Y. Zhang, J. Chen, C. Zou, Q. Wei, S. Wang, and
+L. Zhang, “dllm-cache: Accelerating diffusion large language models
+with adaptive caching,” arXiv preprint arXiv:2506.06295, 2025.
+[121] S. Nie, F. Zhu, Z. You, X. Zhang, J. Ou, J. Hu, J. Zhou, Y. Lin, J.R. Wen, and C. Li, “Large language diffusion models,” arXiv preprint
+arXiv:2502.09992, 2025.
+[122] D. Rein, B. L. Hou, A. C. Stickland, J. Petty, R. Y. Pang, J. Dirani,
+J. Michael, and S. R. Bowman, “GPQA: A graduate-level google-proof
+q&a benchmark,” in First Conference on Language Modeling, 2024.
+[Online]. Available: https://openreview.net/forum?id=Ti67584b98
+[123] J. Sommer, J. Rachwan, N. Fleischmann, S. Gunnemann, and
+B. Charpentier, “Predictive feature caching for training-free
+acceleration of molecular geometry generation,” 2025. [Online].
+Available: https://api.semanticscholar.org/CorpusID:281843416
+[124] S. Axelrod and R. Gómez-Bombarelli, “Geom, energy-annotated
+molecular conformations for property prediction and molecular
+generation,” Scientific Data, vol. 9, no. 1, p. 185, 2022. [Online].
+Available: https://doi.org/10.1038/s41597-022-01288-4
+[125] J. Liu, P. Cai, Q. Zhou, Y. Lin, D. Kong, B. Huang, Y. Pan, H. Xu,
+C. Zou, J. Tang et al., “Freqca: Accelerating diffusion models via
+frequency-aware caching,” arXiv preprint arXiv:2510.08669, 2025.
+[126] X. Peng, H. Liu, C. Yan, R. Ma, F. Chen, X. Wang, Z. Wu, S. Liu,
+and M. Lin, “Ertacache: Error rectification and timesteps adjustment
+for efficient diffusion,” arXiv preprint arXiv:2508.21091, 2025.
+[127] E. Zhang, B. Xiao, J. Tang, Q. Ma, C. Zou, X. Ning, X. Hu, and
+L. Zhang, “Token pruning for caching better: 9 times acceleration on
+stable diffusion for free,” arXiv preprint arXiv:2501.00375, 2024.
+[128] J. Wu, Z. Li, Z. Hui, Y. Zhang, L. Kong, and X. Yang, “Quantcache:
+Adaptive importance-guided quantization with hierarchical latent and
+layer caching for video generation,” arXiv preprint arXiv:2503.06545,
+2025.
+[129] Y. Zhang, J. Xing, B. Xia, S. Liu, B. Peng, X. Tao, P. Wan, E. Lo,
+and J. Jia, “Training-free efficient video generation via dynamic token
+carving,” arXiv preprint arXiv:2505.16864, 2025.
+
+22
+
+

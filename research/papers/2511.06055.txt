@@ -1,0 +1,3049 @@
+Neodragon:
+Mobile Video Generation using Diffusion Transformer
+
+arXiv:2511.06055v1 [cs.CV] 8 Nov 2025
+
+Animesh Karnewar, Denis Korzhenkov, Ioannis Lelekas, Adil Karjauv, Noor
+Fathima, Hanwen Xiong, Vancheeswaran Vaidyanathan, Will Zeng, Rafael Esteves, Tushar Singhal, Fatih Porikli, Mohsen Ghafoorian, Amirhossein Habibian
+We introduce Neodragon, a text-to-video system capable of generating 2s (49 frames @24
+fps) videos at a resolution of 640×1024 directly on a Qualcomm Hexagon NPU in a record
+∼6.7s (7 FPS). Differing from existing transformer-based offline text-to-video generation models, Neodragon is the first to have been specifically optimised for mobile hardware to achieve
+efficient, low-cost, and high-fidelity video synthesis. We achieve this through four key technical
+contributions: (1) Replacing the original large 4.762B T5XXL Text-Encoder with a much smaller
+0.2B DT5 (DistilT5) with minimal quality loss, enabling the entire model to run without CPU
+offloading. This is enabled through a novel Text-Encoder Distillation procedure which uses only
+generative text-prompt data and does not require any image or video data. (2) Proposing an
+Asymmetric Decoder Distillation approach which allows us to replace the native codec-latentVAE decoder with a more efficient one, without disturbing the generative latent-space of the
+video generation pipeline. (3) Pruning of MMDiT blocks within the denoiser backbone based on
+their relative importance, with recovery of original performance through a two-stage distillation
+process. (4) Reducing the NFE (Neural Functional Evaluation) requirement of the denoiser by
+performing step distillation using a technique adapted from DMD for pyramidal flow-matching,
+thereby significantly accelerating video generation. When paired with an optimised SSD1B
+first-frame image generator and QuickSRNet for 2× super-resolution, our end-to-end Neodragon
+system becomes a highly parameter (4.945B full model), memory (3.5GB peak RAM usage), and
+runtime (6.7s E2E latency) efficient mobile-friendly model, while achieving a VBench total score
+of 81.61, yielding high-fidelity generated videos. By enabling low-cost, private, and on-device
+text-to-video synthesis, Neodragon democratizes AI-based video content creation, empowering
+creators to generate high-quality videos without reliance on cloud services. Code and model will
+be made publicly available at our website.
+https://qualcomm-ai-research.github.io/neodragon
+
+1
+
+Introduction
+
+Video generation stands at the cusp of becoming the next transformative leap in artificial intelligence. As
+highlighted in OpenAI’s recent technical report, “Video Generation Models as World Simulators” [1], it
+is argued that scaling video generation models could be a promising path toward building general-purpose
+simulators of the physical world. These models, capable of generating temporally coherent, high-fidelity
+videos from textual prompts, are not just tools for visual storytelling—they represent a new modality for
+machines to understand and simulate complex, dynamic environments. This shift could be as foundational
+
+Qualcomm AI Research is an initiative of Qualcomm Technologies, Inc.
+
+1
+
+Quality
+80.31
+
+Cloud Latency
+
+Base Model
+
+𝟐𝟕"
+
+PyramidalFlow
+
+Neodragon
+Quality
+
+Edge Latency
+
+Step Distillation
+
+0.74"
+
+𝟔. 𝟕"
+
+0.74"
+
+81.61
+
+× 480 𝑁𝐹𝐸
+
+Text Encoder
+Distillation
+
+0.74"
+
+118.4"
+
+0.74"
+
+80.21
+
+× 480 𝑁𝐹𝐸
+
+Asym Decoder
+Distillation
+
+0.14"
+
+184.0"
+
+1.15"
+
+1.15"
+
+0.74"
+
+0.01"
+
+80.25
+
+× 480 𝑁𝐹𝐸
+
+MMDiT
+Block Pruning
+
+1.15"
+
+0.14"
+
+∞"
+
+1.15"
+
+1.15"
+
+1.15"
+
+0.01"
+
+79.64
+
+× 480 𝑁𝐹𝐸
+
+1.15"
+
+1.15"
+
+0.14"
+
+𝑂𝑂𝑀 𝑂𝑂𝑀
+
+1.15"
+
+1.15"
+
+1.15"
+
+0.01"
+
+∞"
+
+0.74"
+
+1.15"
+
+0.01"
+
+𝑂𝑂𝑀
+
+80.31
+
+× 21 𝑁𝐹𝐸 Confidential – Qualcomm Technologies, Inc. and/or its affiliated companies – May
+Contain Trade Secrets
+
+1
+
+Figure 1: An overview of optimisation process steps of Neodragon, our proposed efficient text-to-video
+generation system designed to run directly on mobile devices powered by Qualcomm Hexagon NPU.
+as the rise of large language models, unlocking new capabilities in reasoning, planning, and interaction.
+Beyond their potential for AGI, text-to-video models are poised to revolutionize creative expression. They
+offer users the ability to bring ideas to life visually, enabling applications in education, marketing, entertainment, and personal storytelling. The global film industry, valued at over $136 billion in 2018 when
+combining box office and home entertainment revenues [2], exemplifies the scale of opportunity for generative video technologies. Meanwhile, the creator economy—driven by platforms like TikTok, YouTube, and
+Instagram—has grown into a $205 billion market as of 2024, with over 165 million new creators joining
+since 2020 [3]. These figures underscore the demand for accessible, high-quality video generation tools that
+empower both professionals and amateurs alike.
+However, the computational demands of state-of-the-art video generation models have so far limited their
+accessibility. Most systems rely heavily on cloud-based infrastructure, which introduces latency concerns,
+privacy concerns, and significant operational costs. This reliance creates a barrier for widespread adoption,
+especially among creators in regions with limited connectivity or creators with limited financial resources.
+What if we could eliminate this dependency on cloud by enabling on-device video generation? Such a
+shift would democratize access to foundational generative models, allowing creators everywhere to generate
+high-quality videos directly on their mobile devices—without needing to upload data to the cloud. This is
+our main motivation for Neodragon. We take our first stride towards democratising AI-based video content
+creation and empowering creative minds.
+Recent advances in video diffusion modeling have seen a shift from traditional U-Net architectures [4, 5, 6]
+to Transformer-based designs [7, 8, 9, 10], with Diffusion Transformers (DiTs) [8] emerging as the new
+state-of-the-art due to their superior scalability and performance in generating temporally coherent and
+high-fidelity video content [11, 12]. On the other hand, most recent works on optimizing the video diffusion
+models for on-device executions [13, 14, 15, 16] focus exclusively on spatio-temporal U-Nets, leaving a
+
+CLIP L+G
+Text Encoder
+
+Text Prompt
+
+Denoiser
+16x7x40x64
+
+Latent tensor
+
+Frame 1
+
+16x7x40x64
+
+Frame 2
+
+VAE
+decoder
+
+1x2048
+
+128x4096
+
+T5-XXL Text
+Encoder
+
+Generated
+video
+3x49x320x512
+
+history
+
+Frame 3
+
+16x40x64
+
+16x40x64
+
+16x40x64
+
+16x40x64
+
+…
+
+Frame 7
+1 x 16x40x64
+
+1 x 16x20x32
+
+20x
+denoise
+
+history
+
+history
+
+history
+
+10x
+denoise
+
+…
+
+history
+
+1 x 16x20x32
+
+…
+
+5 x 16x10x16
+
+history
+
+6 x 16x10x16
+
+10x
+denoise
+
+10x
+denoise
+
+16x10x16
+
+16x10x16
+
+16x10x16
+
+history
+
+10x
+denoise
+
+10x
+denoise
+
+4 x 16x10x16
+
+16x20x32
+
+10x
+denoise
+
+10x
+denoise
+
+16x20x32
+
+history
+
+16x10x16
+20x
+denoise
+
+history
+
+16x20x32
+
+16x20x32
+20x
+denoise
+
+10x
+denoise
+
+10x
+denoise
+
+Figure 2: Overview of the Pyramidal Autoregressive Video Diffusion Pipeline. The pyramidal autoregressive video diffusion scheme [19] differs from the conventional latent-diffusion in how the the latent-video
+frames are generated (iteratively denoised). The latent frames are autoregressively generated one-by-one by
+denoising the curent frame while conditioning on the past history. A spatio-temporal pyramid is applied
+in the denoising process as: firstly the denoising of the current frame starts from a lower resolution and
+proceeds to reach the highest native latent-resolution; and secondly, each denoising step is conditioned on
+past history, where the frames from the further past are spatially downsampled.
+notable gap in the literature regarding DiT-based models and methods to tailor them for on-device execution.
+To the best of our knowledge, Mobile Video DiT by Wu et al. [17], and On-Device Sora by Kim et al. [18],
+are the only recent and parallel works that specifically attempt to address the challenges of deploying Video
+DiTs on mobile devices.
+In this work, we present a novel DiT-based text-to-video generation system optimised for mobile hardware.
+Our system is designed to run efficiently on modern smartphone platforms as well as ARM laptops, achieving
+low latency while maintaining competitive video quality (see fig. 1). Our main contributions are summarised
+below:
+1. We introduce Neodragon, our end-to-end text-to-video generative system, integrating multiple video
+DiT components we optimised to run directly on the mobile devices powered by Qualcomm Hexagon
+
+Table 1: Comparison of Recent Text-to-Video Models. Rows are sorted by release date (ascending).
+Model
+Cogvideo-X [21]
+Pyramidal-Flow [19]
+Hunyuan Video [20]
+LTXVideo [9]
+Wan [22]
+OpenSORA [23]
+
+Release
+19 Sep 2024
+29 Oct 2024
+3 Dec 2024
+30 Dec 2024
+25 Feb 2025
+13 Mar 2025
+
+Generation Resolution
+49×768×1360
+49×384×512
+129×544×960
+81×512×768
+81×480×832
+129×768×1365
+
+Model-Size
+2.0B
+2.0B
+13.0B
+2.0B
+1.3B
+1.1B
+
+VBench Total
+81.55
+81.56
+85.09
+82.30
+84.26
+77.70
+
+Causal?
+✗
+✓
+✗
+✗
+✗
+✗
+
+Token-Savings?
+✗
+✓
+✗
+✗
+✗
+✓
+
+NPU, generating high-quality videos efficiently. The final optimised system compares competitively
+to various offline cloud-based diffusion models (ref sec. 4.2).
+2. We propose a Text-Encoder Distillation framework that compresses the 4.762B-parameter T5XXL
+model by 35× into a lightweight encoder 0.130B-parameter DT5 (DistilT5) using a newly trained
+0.130B-parameter CA (ContextAdapter) module; while achieving this reduction with no significant
+drop in overall video generation quality. Our proposed training process does not require any image or
+video supervision (ref subsec. 3.1).
+3. We introduce an Asymmetric Decoder Distillation strategy that replaces the native codec-latent-VAE
+decoder with a new mobile-friendly decoder while preserving the original generative latent-space,
+achieving over 20× parameter reduction and actual on-device execution with negligible impact on
+video generation quality (ref subsec. 3.2).
+4. We propose a novel MMDiT Block Pruning strategy for the denoiser backbone that reduces parameters
+from 2.009B to 1.499B (>25% reduction) with minimal quality loss, using a three-step process of block
+importance scoring, followed by data based fine-tuning, and finally Full Teacher model distillation (ref
+subsec. 3.3).
+5. We are the first to adapt DMD (Distribution Matching Distillation) based Step Distillation method for
+the Pyramidal Flow-Matching [19] on video diffusion, managing to reduce the number of NFEs from
+480 to 21 (>95% reduction) without affecting the VBench score (ref subsec. 3.4).
+
+2
+
+Mobile Efficiency Requirements
+
+Table 1 summarises recently released text-to-video diffusion models that are publicly available. For building
+a mobile text-to-video system, we consider the constraints imposed by mobile hardware platforms. The
+primary limitations are twofold: (i) the total model size, which must fit within the DRAM capacity of the
+target device, and (ii) the computational complexity, as this directly influences both the power consumption
+and the inference latency. Regarding the first constraint, as shown in Table 1, all models except Hunyuan
+Video [20] offer relatively compact checkpoints, providing some flexibility in model selection. However, the
+second constraint—compute complexity—requires a more careful analysis. In the following discussion, we
+explain how the two features of the model from Pyramidal-Flow, namely Causal Attention and Token-Savings
+(in the form of Pyramid) contribute to the mobile-friendliness of it, and thereby motivating why we select it
+as the foundation of our Neodragon system.
+Latent video diffusion models [24, 21, 19, 20, 9, 22, 23], building on the framework introduced by Rombach et
+al. [25] for images, generate videos in two stages. First, a codec-latent-VAE compresses the input from pixel
+space to a lower-dimensional latent space using architectures such as VQ-VAE [26] or VQ-GAN [27]. Second,
+a diffusion model is trained on these compressed latents, enabling efficient yet high-quality generation.
+This design balances computational efficiency with generative capacity for high-resolution video synthesis.
+Intuitively, the diffusion model handles the more challenging task of composing scene layout, objects, and
+
+their spatial relationships, while the VAE focuses on reconstructing textures and perceptual details. Formally,
+during training, an input video x ∈ R𝑇 ×𝐻 ×𝑊 ×3 is mapped to a latent representation z ∈ R𝑡 ×ℎ×𝑤×𝑐 via a
+spatio-temporal encoder: z = Eenc (x), where 𝑡 = 𝑇/ 𝑓𝑡 is the number of latent frames, and ℎ = 𝐻/ 𝑓𝑠 ,
+𝑤 = 𝑊/ 𝑓𝑠 are the spatial dimensions reduced by a factor 𝑓𝑠 (typically 8), and 𝑐 are the number of latent
+channels. The temporal compression factor 𝑓𝑡 is usually 4 or 8, slightly different from 𝑓𝑠 (Although for
+Pyramidal-Flow it is also 8). During inference, the diffusion model generates a latent video ẑ ∈ R𝑡 ×ℎ×𝑤×𝑐
+starting from Gaussian noise, which is then decoded into RGB frames by: x̂ = Edec ( ẑ).
+As summarised in Table 1, most open-sourced video diffusion models—except for Pyramidal-Flow —employ
+fully bidirectional self-attention [28] within transformers to generate or denoise the 𝑡 ×ℎ×𝑤 ×𝑐 latent representations. Due to the all-to-all nature of self-attention, the computational complexity of such bidirectional
+video transformers is given by Cbi in Equation 1. Here we can amortize the computational complexity as the
+number of dot-products computed by a single self-attention [28] operation in the Transformer network. As
+we know, the number of dot-products are equal to the square of the number of tokens input to the attention
+operation, due to the all-to-all nature of the operation. In contrast, a causal frame-by-frame transformer
+operating on the same latent size has complexity Ccausal , as derived in Equation 5. Since causal transformers
+achieve approximately a 2× reduction in compute compared to fully bidirectional counterparts (see eq. 6),
+Pyramidal-Flow [19] emerges as a desirable foundation model for our system. Apart from the 2× speedup,
+the ability to generate videos in a streaming fashion on the fly is another characteristic of the causal attention
+transformer which adds to the desirability. Now going one step further, we show that the temporal pyramidal
+conditioning for the causal frame-by-frame generation of Pyramidal-Flow, actually gives us 32× compute
+saving as opposed to the 2× saving of vanilla non-pyramidal causal model (see fig. 2).
+
+Bidirectional Attention:
+Causal Attention:
+
+Cbi = (ℎ𝑤𝑡) 2
+
+Ccausal =
+
+𝑡
+∑︁
+
+(1)
+
+(ℎ · 𝑤)
+| {z }
+
+𝑘=1
+
+tokens in frame 𝑘
+
+=
+
+𝑡
+∑︁
+
+×
+
+(ℎ · 𝑤 · 𝑘)
+| {z }
+
+(2)
+
+tokens in frames 1..𝑘
+
+(ℎ𝑤) 2 · 𝑘
+
+(3)
+
+𝑘=1
+
+= (ℎ𝑤) 2
+
+𝑡
+∑︁
+
+𝑘
+
+(4)
+
+𝑡 (𝑡 + 1)
+2
+
+(5)
+
+𝑘=1
+
+= (ℎ𝑤) 2 ·
+
+Speedupcausal =
+
+Cbi
+(ℎ𝑤) 2 𝑡 2
+2𝑡
+=
+=
+≈ 2× as 𝑡 → ∞
+𝑡
+(𝑡+1)
+Ccausal
+𝑡+1
+(ℎ𝑤) 2 ·
+
+(6)
+
+2
+
+Temporally Pyramidal Causal latent generation (general 𝑆; 𝑡 > 𝑆). We use a temporal pyramid with 𝑆
+stages indexed by 𝑖 ∈ {0, . . . , 𝑆 −1}. Stage 𝑖 corresponds to a spatial resolution that is downsampled by 2𝑖
+per dimension relative to the highest resolution. If a full-resolution frame has 𝑀 = ℎ · 𝑤 tokens, then the
+number of tokens contributed by a frame at stage 𝑖 is
+𝑀𝑖 =
+
+𝑀
+,
+4𝑖
+
+𝑖 = 0, 1, . . . , 𝑆−1,
+
+since each 2× reduction per spatial dimension reduces the token count by a factor of 4. We refer to stage 0
+as the highest (full-resolution) stage and stage 𝑆−1 as the lowest stage. For a query at frame 𝑘 and a history
+frame 𝑗 ≤ 𝑘, let the temporal distance be 𝑑 := 𝑘 − 𝑗. The number of tokens contributed by this particular
+history frame are:
+
+
+𝑀,
+𝑑 = 0 (self),
+
+
+
+
+ 𝑀
+
+𝑇 (𝑑) = 4 𝑑−1 , 1 ≤ 𝑑 ≤ 𝑆 − 1,
+
+
+
+𝑀
+
+
+ 𝑆−1 , 𝑑 ≥ 𝑆.
+4
+Each query frame has 𝑀 query tokens, so the dot-product cost contributed by a (𝑘, 𝑗) pair is 𝑀 · 𝑇 (𝑑).
+Summing over all ordered pairs (𝑘, 𝑗) with 1 ≤ 𝑗 ≤ 𝑘 ≤ 𝑡 is equivalent to summing over distances 𝑑 and
+counting how many pairs have that distance: for a fixed 𝑑, there are exactly (𝑡 − 𝑑) pairs (𝑘, 𝑗) with 𝑘 − 𝑗 = 𝑑.
+Total complexity (general 𝑆).
+𝐴(𝑆) :=
+
+𝑆−2
+∑︁
+
+𝑟
+
+𝑚
+
+𝑚=0
+
+Let 𝑟 = 14 be the token downsampling factor, and define the finite sums
+
+
+1 − 𝑟 𝑆−1 4 
+=
+= 1 − 4− (𝑆−1) ,
+1−𝑟
+3
+
+𝐷 (𝑆) :=
+
+𝑆−1
+∑︁
+
+𝑑 𝑟 𝑑−1 =
+
+𝑑=1
+
+1 − (𝑆)𝑟 𝑆−1 + (𝑆 − 1)𝑟 𝑆
+.
+(1 − 𝑟) 2
+
+With 𝑢 := 𝑡 − 𝑆 (and 𝑡 > 𝑆 so 𝑢 ≥ 1), we obtain
+
+
+
+
+
+
+𝑡
+𝑘
+𝑆−1
+𝑡
+−1
+
+
+∑︁ ∑︁
+∑︁
+∑︁
+
+2
+𝑑−1
+𝑆−1
+Cpyr (𝑡, 𝑆) =
+𝑀 · 𝑇 (𝑘 − 𝑗) = 𝑀  𝑡
++
+(𝑡 − 𝑑) 𝑟
++ 𝑟
+(𝑡 − 𝑑) 
+ |{z}
+
+𝑘=1 𝑗=1
+𝑑=1
+𝑑=𝑆
+self (𝑑=0)
+
+|
+{z
+}
+|
+{z
+} 
+
+
+
+geometric ramp (𝑑=1..𝑆−1)
+bulk at lowest stage (𝑑 ≥𝑆) 
+
+
+
+𝑢(𝑢 + 1)
+2
+.
+(7)
+= 𝑀 𝑡 + 𝑡 𝐴(𝑆) − 𝐷 (𝑆) +
+2 · 4 𝑆−1
+Asymptotically as 𝑡 → ∞ (with fixed 𝑆),
+Cpyr (𝑡, 𝑆) =
+
+𝑀2
+𝑡 2 + O (𝑡),
+2 · 4 𝑆−1
+
+Specialisation to 𝑆 = 3 (matches Fig. 2).
+
+=⇒
+
+Speeduppyr (𝑆) =
+
+Cbi
+−−−−→ 2 · 4 𝑆−1 .
+Cpyr (𝑡, 𝑆) 𝑡→∞
+
+(8)
+
+For 𝑆 = 3, equation 8 becomes:
+
+Speeduptemporal = Speeduppyr (𝑆 = 3) = 2 · 4 (3−1) = 32×.
+
+(9)
+
+The 32× compute saving from the Temporally Pyramidal Causal attention is already a major boost, but
+the Pyramidal-Flow model goes further by also denoising each frame in a spatial pyramid (coarse-to-fine)
+fashion. This spatial pyramidal structure is orthogonal to the temporal pyramid and provides an additional
+speedup. We now derive this spatial speedup and then combine it with the temporal speedup to obtain the
+total compute savings over full bidirectional attention (see Fig. 2).
+Spatial pyramid setup.
+Í𝑆−1 Assume that the denoising process allocates fractions 𝑝 𝑖 of the total denoising steps
+to each stage, with 𝑖=0 𝑝 𝑖 = 1.
+
+Per-frame cost scaling. At stage 𝑖, both the query and the effective K/V token counts scale by 1/4𝑖 relative
+to full resolution. Since attention cost is bilinear in queries and keys, the per-frame cost at stage 𝑖 scales as
+Cost factor at stage 𝑖 ∝
+
+1 1
+1
+· 𝑖 = 𝑖.
+𝑖
+4 4
+16
+
+(𝑘 )
+Thus, if Ctemp
+denotes the per-frame cost under the Temporally Pyramidal Causal setup (with queries at full
+resolution), then the spatially adjusted per-frame cost is
+!
+𝑆−1
+𝑆−1
+∑︁ 𝑝 𝑖
+∑︁ 𝑝 𝑖
+(𝑘 )
+(𝑘 )
+(𝑘 )
+Cspatial-temp
+=
+C
+.
+=
+𝛽
+(p)
+C
+,
+𝛽
+(p)
+:=
+𝑆
+𝑆
+temp
+16 𝑖 temp
+16 𝑖
+𝑖=0
+𝑖=0
+
+Spatial speedup.
+
+The relative compute multiplier in the spatial dimension is 𝛽𝑆 (p) < 1, so the speedup is
+Speedupspatial (p) =
+
+Uniform allocation across stages.
+
+1
+.
+𝛽𝑆 (p)
+
+If denoising steps are split uniformly across stages, 𝑝 𝑖 = 𝑆1 , then
+
+𝑆−1
+
+1 1 − 16−𝑆
+16 
+1 ∑︁ 1
+−𝑆
+=
+=
+𝛽𝑆 =
+·
+1
+−
+16
+,
+1
+𝑆 𝑖=0 16 𝑖
+𝑆
+15𝑆
+1 − 16
+
+Speedupspatial =
+
+15𝑆
+.
+16(1 − 16−𝑆 )
+
+16
+15
+For large 𝑆, this approaches 𝛽𝑆 ≈ 15𝑆
+and Speedupspatial ≈ 16
+𝑆.
+
+Specialisation to 𝑆 = 3.
+𝛽3 =
+
+With three spatial stages and uniform allocation 𝑝 𝑖 = 13 ,
+
+1
+1
+1  273
+1+
++
+=
+≈ 0.3555,
+3
+16 256
+768
+
+Combined spatio-temporal speedup.
+speedup of
+
+Speedupspatial =
+
+1
+768
+=
+≈ 2.81×.
+𝛽3 273
+
+The temporal pyramid (with 𝑆 = 3 stages) yields an asymptotic
+Speeduptemporal ≈ 32×
+
+relative to full bidirectional attention. The spatial pyramid (with 𝑆 = 3 stages and uniform allocation) yields
+Speedupspatial ≈ 2.81×
+relative to the temporal-only baseline. Since these optimisations act on orthogonal dimensions (temporal vs
+spatial), the combined speedup is multiplicative:
+Speedupcombined ≈ 32 × 2.81 ≈ 90×.
+Thus, a Spatio-temporally Pyramidal Causal latent generation setup can reduce the dominant attention
+complexity by nearly two orders of magnitude (90×) compared to a full-resolution, fully bidirectional attention.
+These efficiency gains are not merely theoretical; they enable practical scaling of autoregressive video
+diffusion to longer sequences and higher resolutions without prohibitive compute costs. For this reason,
+
+we adopt Pyramidal-Flow [19] as the foundation for our Neodragon system, leveraging its hierarchical
+structure to deliver both computational efficiency and strong generative performance.
+For the pre-super-res output, the spatial resolution targeted in our setup is [320×512]. Thus the starting
+point for us is the Pyramidal-Flow model, which achieves a total VBench score of 80.31. This score is
+obtained using the inference parameters provided by the authors in their released code, applied to the 480p
+low-resolution checkpoint—note that no official VBench score is reported for this checkpoint. The officially
+reported score for Pyramidal-Flow corresponds to its higher-resolution 720p checkpoint, which achieves
+81.72. It is important to acknowledge that the Pyramidal-Flow model, which we adopt as our foundation,
+was trained with comparatively fewer GPU hours than some of the more resource-intensive open-source
+models such as Wan [22], CogVideoX [21], and LTX-Video [9]. Consequently, any inherent limitations in
+Pyramid-Flow’s generations are inherited by our system. However, the suite of optimisations we introduce
+to enable efficient deployment on our platform is broadly applicable and can be extended to other models as
+well.
+
+2.1
+
+Experimental Protocol
+
+Our experimental setup is designed to evaluate the proposed optimisations for mobile hardware deployment
+in a controlled and reproducible manner. We start from the original Pyramidal-Flow model [19], which
+serves as the backbone for our system due to its hierarchical spatio-temporal design. On top of this, we
+progressively integrate the components detailed in the following section (ref sec. 3).
+Datasets. To train our Text-Encoder Distillation framework (subsec. 3.1), we curated a diverse corpus
+of approximately 1.4M generative text prompts. These were sourced from CommonText [29], DiffusionDB
+[30], a high-aesthetic subset of LAION (score > 6.5) [31], and T2ICompbench [32]. For Asymmetric
+Decoder Distillation (subsec. 3.2) and the two-stage fine-tuning of our MMDiT Block-Pruning approach
+(subsec. 3.3), we use ∼253K videos with captions from the Stock Videos subset (Mixkit, Pexels, Pixabay)
+of OpenSora [23], combined with ∼87K video-text pairs from Panda-70M [33], totaling ∼350K samples.
+Finally, for Step Distillation (subsec. 3.4), we generate synthetic videos for the curated ∼350K text prompts
+using the 480p checkpoint of our base Pyramidal-Flow model [19].
+Metrics. We evaluate all experiments using the VBench suite [34], which provides a comprehensive set
+of metrics for video generation quality and consistency. We color code all the scores as baseline , best ,
+second best , and third best
+
+3
+
+Neodragon
+
+3.1
+
+Text-Encoder Distillation
+
+Having established the efficiency constraints of our mobile text-to-video generation system, we begin by
+identifying the baseline hardware latency value for optimisation. Our initial plan was to port the PyramidalFlow model [19] onto the SoC platforms powered by Qualcomm Hexagon NPU (such as mobile SoC
+Snapdragon 8 Elite Gen4 or the laptop SoC Snapdragon X Elite), irrespective of however long the model took
+for generating a [49 x 320 x 512] video. However, this approach encountered the critical challenge of the
+large size of the native Text-Encoder T5XXL . The T5XXL , with a parameter count of 4.726 billion, overshoots
+the total model footprint requiring CPU offloading for on-device execution. Because of this, we were unable
+
+Text Prompt
+A happy fuzzy
+panda
+playing
+guitar nearby a
+campfire, snow
+mountain in the
+background.
+
+Text Embeddings
+
+T5-XXL
+
+...
+
+MMDiT Text Tokens
+
+...
+
+CE
+
+Stable
+Ldistil (𝑡, 𝑡ˆ)
+
+Unstable
+[RM] Replace Mode
+[EM] Extend Mode
+[LORA] Lora Adapter
+[TDT5] Trainable-DistilT5
+
+[EM]
+
+[EM]
+
+[TDT5]/[LORA] Mode
+Otherwise
+
+DT5
+
+...
+
+CA
+
+[RM]
+
+...
+
+Confidential – Qualcomm Technologies, Inc. and/or its affiliated companies – May Contain
+Trade Secrets
+
+1
+
+Figure 3: Overview of the proposed Text-Encoder Distillation framework. The original large-scale
+text-encoder T5XXL is distilled into a light-weight model via a trainable CA (ContextAdapter) module, using
+a combination of MSE and Cosine Distance loss to align the embeddings. Multiple modes are supported
+in our framework – Replace Mode [RM]: where the new CA replaces the original CE (ContextEmbedder);
+Extend Mode [EM]: where the new CA extends the original CE; Lora Mode [LORA]: Where the CA is not
+a separate MLP, but LoRA [35] layers on top of the DT5 text-encoder; and, we allow training the smaller
+text-encoder v/s keeping it frozen via [TDT5] (Trainable-DT5) mode.
+to obtain reliable latency profiling through our simulation tools. We therefore boiled down our aim to a single
+guiding question: is the full capacity of T5XXL actually necessary for high-quality text-to-video generation? A
+direct operational corollary is whether a much smaller encoder can be substituted without perceptible fidelity
+loss. Motivated by distillation results in text-to-image and vision–language systems [29, 36, 37, 38]—which
+suggest large encoders are under-utilised for short, descriptive prompts—we hypothesise that text-to-video
+models impose similarly shallow semantic demands. Building on DT5 (DistilT5) [29], we propose a promptonly Text-Encoder distillation framework tailored to video generation.
+Figure 3 illustrates our proposed distillation framework. A direct attempt to train the DT5 model to
+replicate the text embeddings from the larger T5XXL model leads to an unstable optimisation. This isn’t
+surprising because compressing the full spectrum of text-understanding capabilities from a large model into
+a smaller one is an unrealistic endeavour. Fortunately, our goal is more focused: we only need to distill the
+aspects of text understanding that are relevant for video generation. To achieve this, we incorporate the CE
+(ContextEmbedder) from the model, which operates within the MMDiT’s namespace. The CE is responsible
+for transforming the extracted text embeddings from T5XXL into tokens for conditioning the MMDiT denoiser.
+And, in order to learn the video generation specific adaption, we introduce a new learnable module called
+CA (ContextAdapter) into the pipeline. Our training objective combines MSE (Mean Squared Error) and
+Cosine Distance losses between the predicted conditioning tokens and the ground truth MMDiT text tokens
+ensuring the distilled model learns the most relevant semantic cues for video generation.
+
+
+𝑡.𝑡ˆ
+2
+ˆ
+ˆ
+Ldistil (𝑡, 𝑡 ) := 𝑤 mse 𝑡 − 𝑡 2 + 𝑤 cd 1 −
+(10)
+|𝑡|.| 𝑡ˆ|
+where, 𝑡 = CE(𝑇5XXL (prompt)) and, 𝑡ˆ = CA(𝐷𝑇5(prompt))
+(11)
+The distillation framework supports multiple configurations, each tailored to explore a specific path over
+the experimental design space. The ground truth CE (ContextEmbedder) is a single linear layer, serving as
+a fixed reference throughout. In contrast, the newly introduced CA (ContextAdapter) is a more expressive
+4-layer MLP with skip connections at every layer, designed to learn the task-specific adaptations. The
+
+Table 2: Quantitative Evaluation of Text-Encoder Distillation. #Parameters (↓) and Vbench(↑) scores
+are reported for different combinations of trainable [TDT5] or frozen DT5 paired with CA applied in [RM]
+Replace-Mode or [EM] Extend-Mode and using a 4-layer MLP v/s [LORA] LoRA layers as the CA.
+Method
+T5XXL Baseline
+DT5 CA [RM] Replace-Mode
+DT5 CA [EM] Extend-Mode
+DT5 CA [LORA] LoRA Mode
+[TDT5] Trainable DT5 Mode
+
+#Parameters (↓)
+(TE+CA)
+4.732 B
+0.260 B
+0.266 B
+0.136 B
+0.136 B
+
+Tot.(↑)
+80.31
+79.64
+79.16
+64.74
+79.20
+
+VBench Score
+Qual.(↑) Sem.(↑)
+83.68
+66.81
+83.71
+63.39
+83.56
+61.55
+74.94
+24.08
+83.44
+62.12
+
+framework operates in four different modes: [RM] Replace-Mode, where CA replaces CE entirely; [EM]
+Extend-Mode, where CA complements CE and both of them are cascaded during inference; [TDT5], which
+makes the DT5 model trainable within the pipeline; and [LORA], which replaces the MLP-based CA with
+LoRA [35] adapter layers on top of DT5. Throughout all modes, T5XXL and 𝐶𝐸 remain frozen to provide
+consistent ground truth signals for distillation. The CA is always trainable, while DT5 is only updated in
+[TDT5] mode, and in [LORA] mode, only the adapter layers are trainable.
+The setup was trained using the Adam optimiser with a learning rate of 3e-3, decayed via a cosine schedule
+to 3e-5. Training was conducted over 24,000 iterations on four 80GB H100 GPUs, with a batch size of 512
+per GPU, resulting in a total batch size of 2048. The complete training process took approximately 16 hours
+on an average for all the four modes. As our default value, we set 𝑤 mse = 1.0 and 𝑤 cd = 0.1, which we
+found to work best empirically, and provide the ablation over these for the [RM] in Figure 5a. This setup
+enabled efficient convergence of the distilled encoder using only text data, without requiring any image or
+video supervision.
+Table 2 presents a detailed quantitative evaluation of our proposed Text-Encoder Distillation framework,
+comparing multiple configurations of the distilled encoder and its associated CA module. The baseline
+configuration, which employs the original T5XXL encoder, achieves a VBench Total score of 80.31, establishing the upper bound for performance within our setup. Remarkably, when T5XXL is replaced with the
+significantly smaller DT5 encoder paired with a 4-layer MLP-based CA operating in Replace-Mode, the
+system maintains a high VBench Total score of 79.64 (see fig. 4). This reflects a minimal performance drop
+of just 0.67 points, while delivering substantial reductions in parameter count and computational overhead.
+In comparison, the Extend-Mode configuration—where the new CA augments rather than replaces the
+original CE—incurs a slightly higher parameter overhead due to the dual-module setup. Interestingly,
+this configuration yields a marginally lower VBench score than Replace-Mode, which we attribute to the
+rigidity of the frozen CE embedding space, potentially limiting the adaptability of the extended context
+representation.
+For the [LORA] variant, we observe that achieving even minimum viable video generation quality requires
+a significantly increased number of low-rank dimensions and a high scalar alpha (see fig. 5b). Even with
+these adjustments, the resulting VBench score of 64.47, while enabling some visual fidelity, falls short of the
+performance achieved by other configurations. This motivated further experimentation with a trainable DT5
+encoder [TDT5]. Notably, this setup achieves a strong VBench score of 79.20 with only half the parameter
+count of the Replace-Mode configuration. However, we ultimately select [RM] as our final deployment
+choice, prioritising even marginal gains in VBench score to maximise generation quality, despite the higher
+parameter count relative to the [TDT5] variant. Figure 4 presents qualitative examples that align with our
+experimental findings. Notably, the [LORA] mode frequently overlooks key semantic cues from the text
+prompts—for instance, generating a teddy bear instead of a panda, or failing to adhere to the black-and-white
+
+[RM]
+
+[EM]
+
+[LORA]
+
+[TDT5]
+
+A beautiful coastal beach in spring, waves lapping on sand, black and white
+
+A cat playing in park
+
+A happy fuzzy panda playing guitar nearby a campfire, snow mountain in the background
+
+Yoda playing guitar on the stage
+
+Figure 4: Qualitative Evaluation of Text-Encoder Distillation. We visualise randomly selected frames
+from the generated [49×320×512] videos corresponding to the adjacent text prompts, across the four modes
+supported by our Text-Encoder Distillation framework: [RM], [EM], LORA, and [TDT5 ].
+constraint specified in the prompt. In contrast, the remaining three modes perform comparably, with only
+occasional semantic mismatches (Darth Vader instead of Yoda).
+In Figure 5, we present a couple of ablations of our proposed Distillation Framework. Chosen for its superior
+empirical performance, a natural question regarding [RM] that arises, is how the two distinct loss functions
+in Equation 10 contribute to the overall optimisation landscape. Figure 5a illustrates various combinations
+of weights applied to the sum of these losses. When either 𝑤 mse or 𝑤 cd is set to zero, the corresponding loss
+is effectively disabled. We note that disabling the Cosine Distance loss results in a divergence, as denoted
+by the purple curve in Figure 5a (observe the center of the radar-plot). This underscores that the Cosine
+Distance loss is essential for stabilising the training. Lastly, as can be observed, the best performance is
+obtained when we use 𝑤 mse = 1.0 and 𝑤 cd = 0.1.
+Next, following the analysis of loss weighting, we investigate how the architecture of the ContextAdapter
+influences the adaptability of the distilled text encoder DT5. A comprehensive exploration of the architectural
+design space is beyond the scope of this work, so we ablate the number of LoRA dimensions (dims) and
+the LoRA scale (alpha) in Figure 5b for the [LORA] mode. Our findings indicate that even minimal visual
+quality in this mode necessitates a High-Rank Approximation rather than a Low-Rank one. This observation
+further motivates the need for full fine-tuning of the DT5 model’s weights, which we address in the [TDT5]
+mode.
+Overall, these results highlight the effectiveness of our distillation strategy. The distilled encoder—trained
+solely on generative text prompts without any image or video supervision—retains the semantic and perceptual quality of generated videos to a level nearly indistinguishable from the original large-scale model.
+Despite minimal performance degradation, the approach delivers substantial efficiency gains, making it
+
+(a)
+
+(b)
+
+Figure 5: Ablations for Text-Encoder Distillation. We ablate the loss weights 𝑤 mse and 𝑤 cd for the [RM]
+mode in (a); and ablate the two controllable hyperparameters of the LoRA layers, namely dimensions (dims)
+and the scale (alpha) of [LORA] mode in (b).
+highly suitable for deployment on resource-constrained mobile hardware. These findings confirm our hypothesis that the full capacity of T5XXL is not required for high-quality video synthesis; thereby, a carefully
+distilled encoder can serve as a viable drop-in replacement without compromising user experience or output fidelity. The [RM] configuration is integrated into the final end-to-end Neodragon pipeline, as shown
+in Figure 13. Notably, while the original T5XXL text encoder was infeasible for on-device execution, the
+distilled version achieves a remarkable latency of 3ms on the Qualcomm Hexagon NPU packaged into the
+Snapdragon X Elite platform, enabling real-time performance.
+
+3.2
+
+Asymmetric Decoder Distillation
+
+Having addressed the challenge of the large Text-Encoder for mobile video generation, we proceeded to port
+the model to the device, only to encounter a second bottleneck. Although the native codec-latent-decoder
+in the base model is relatively lightweight in terms of parameters (226M), its forward computation graph
+requires storing large 4D feature-map buffers. This made it impossible to fit even a single forward pass of
+the decoder on the mobile platform. Using a smaller latent representation of [7×10×16] allowed the graph to
+fit on Snapdragon X Elite, but the execution time remained prohibitively high (3500ms). A deeper analysis
+of the slow operations revealed that the conv3D operation is the primary bottleneck—an operation that is
+indispensable for causal video auto-encoding.
+Rather than designing a new mobile-friendly codec-latent-VAE from scratch—which would require prohibitively large amounts of data and compute—we frame this challenge as a distillation problem. Existing
+open-source video generation models [21, 19, 20, 9, 22, 23] each employ their own codec-latent-VAEs,
+resulting in diverse video latent spaces for diffusion. We hypothesize that the decoder from one of these
+models may be sufficiently efficient to serve as a mobile-friendly candidate. Something that we can distill
+into our pipeline and enable on-device execution. This hypothesis raises two key questions: (i) Are the video
+latent spaces across different models easily transferable (through lightweight finetuning)? and (ii) How can
+
+𝐿 𝑥, 𝑥ො = MSE 𝑥, 𝑥ො + 𝐿percep 𝑥, 𝑥ො
+TinyAEHV VAE
+
+Pyramid-Flow VAE
+Encoder
+
+Decoder
+
+𝑊
+
+Conv2d
+
+TGrow
+
+Upsample2D
+
+𝑇 𝐻 𝑊
+, ,
+8 8 8
+
+3x 3x
+
+2D MemBlock
+
+𝑥ො
+
+𝑧
+TGrow
+
+Attention
+Mid-Block2D
+
+3x
+
+Causal3D
+ResBlock
+
+Causal3D
+ResBlock
+
+𝐻
+
+𝑇
+
+Conv3d
+
+𝑥
+
+𝐻
+
+𝑇
+𝑊
+
+New layer
+Pretrained layer
+
+Figure 6: Overview of the proposed Asymmetric Decoder Distillation framework. A new decoder from
+a different pretrained latent video diffusion model is distilled into our pipeline by: firstly modifying the
+decoder architecture to match the fixed [8×8×8] compressed latent-space of our model; and secondly by
+finetuning this asymmetric VAE with video data using MSE and LPIPS [39] losses. The encoder is kept
+frozen so that the generative latent-space of the video diffusion backbone is undisturbed. We note that the
+TinyAEHV [40] decoder is visualised here, but the framework works with other models as well.
+we reconcile disparities in latent compression factors among these models? To address both questions within
+a unified empirical framework, we propose an Asymmetric Decoder Distillation strategy, detailed as follows.
+Our proposed framework comprises three components (see fig. 6). First, we introduce asymmetry into
+the codec-latent-VAE by retaining the original encoder, Eenc , to produce coded latents z = Eenc (x), while
+replacing the original decoder with Edec a new one, Fdec , to reconstruct videos as x̂ = Fdec (z). Since Fdec
+was originally trained for a different latent space, fine-tuning is essential. However, before fine-tuning, we
+must resolve the mismatch in compression factors between the base encoder and the asymmetric decoder.
+Second, we minimally adapt the decoder architecture to match the fixed encoder’s compression factor of
+[8×8×8]. This adjustment involves either adding or removing blocks, depending on the decoder’s original
+compression ratio. When new blocks are introduced, we reuse the existing architectural design as much as
+possible and minimise additional parameters. Finally third, we fine-tune the entire setup end-to-end using
+a reconstruction objective, L (x, x̂), combining MSE and LPIPS losses [39]. The encoder remains frozen
+to preserve the latent space required by MMDiT, which also allows us to omit the KL regularizer typically
+employed in VAE training.
+As shown in Figure 6, we apply minimal modifications to integrate different asymmetric decoders into our
+pipeline. For the TinyAEHV decoder [40], we modify the first TGrow (temporal upsampler) layer to perform
+2× temporal upsampling instead of its default 1× (no) upsampling, reinitialising the parameters of this block
+with random weights. This single change suffices to match our latent compression factor. For the Cosmos
+decoder [42], we use the Continuous Tokens variant with [8×8×8] compression, requiring no architectural
+changes. For LTXVideo [9], we remove the decoder’s unpatchification layer and update the conv_out layer
+with new weights. Additionally, to accommodate our 16-dimensional latents, we replace the conv_in layer.
+Finally, for the Wan decoder [22], similar to TinyAEHV, we modify the first upsampling block to perform 2×
+spatio-temporal upsampling instead of the default 2× spatial-only upsampling. These minimal adjustments
+enable us to distill diverse asymmetric decoders into our generation pipeline.
+This setup was trained using the AdamW optimiser with a fixed learning rate of 1e-4. Compared to the earlier
+
+Table 3: Quantitative Evaluation of Asymmetric Decoder Distillation. We report the DAVIS [41] PSNR
+(↑) using the original Encoder (without modification and finetuning), and using our pipeline’s Encoder
+(after distillation), and VBench scores (↑) for evaluating the reconstruction performance and the generative
+decoding performance respectively.
+Method
+
+#Params (↓)
+Decoder
+
+Pyramidal-Flow Native Decoder
+WAN modified
+Cosmos CV[8x8x8]
+LTXVideo modified
+(Our) TinyAEHV modified
+
+226M
+74M
+63M
+237M
+10M
+
+Nvidia
+H100
+Lat. (↓)
+2.496s
+1.666s
+0.451s
+1.738s
+0.851s
+
+DAVIS
+PSNR (↑)
+Orig. Enc.
+29.12
+31.47
+29.34
+28.34
+27.71
+
+DAVIS
+PSNR (↑)
+Our Enc.
+29.12
+29.18
+29.45
+29.46
+28.40
+
+Tot.(↑)
+80.31
+80.36
+79.96
+80.34
+80.25
+
+VBench Score
+Qual.(↑) Sem.(↑)
+83.68
+83.82
+83.37
+83.75
+83.51
+
+66.81
+66.55
+66.35
+66.68
+67.19
+
+Text-Encoder Distillation experiments (ref subsec. 3.1), these runs were significantly more GPU-intensive.
+Training was performed for 200,000 iterations on eight 80 GB H100 GPUs, with per-GPU batch sizes ranging
+from 2 to 6 (depending on decoder size), resulting in an effective batch size of 16–48. We used the default
+patch size of [33×256×256] sampled from a corpus of approximately ∼350K videos. The full training
+process took about ∼120-140 hours. For the reconstruction objective, we followed Pyramidal-Flow’s default
+weighting: 10.0 for the MSE loss and 1.0 for the LPIPS loss [39].
+Table 3 summarises our experiments with the proposed Asymmetric Decoder Distillation framework. Remarkably, even with minimal architectural modifications, all decoder variants perform well. The PSNR scores
+on the DAVIS [41] test set average above 29dB, indicating that the asymmetric latent VAE can faithfully
+reconstruct video signals while operating through the frozen generative latent space of MMDiT. Although
+these results are preliminary, they provide strong empirical evidence for the universal nature of compressive
+video latent spaces learned by different models, demonstrating that such spaces can be transferred between
+each other with relatively low fine-tuning cost.
+For our deployment, the TinyAEHV decoder [40] proved to be the most parameter-efficient and mobilefriendly option. While the native decoder could not run on Qualcomm Hexagon NPU for profiling, the
+modified version achieves a latency of 143ms when decoding a [49×320×512] video from a latent tensor
+of shape [7×40×64] on the Qualcomm Hexagon NPU. This distilled decoder is integrated into our final
+optimised Neodragon pipeline (see fig. 13).
+
+3.3
+
+MMDiT Block-Pruning
+
+After addressing the two major challenges—the oversized Text-Encoder and the unoptimised Decooder—we
+successfully obtained our first end-to-end Qualcomm Hexagon NPU latency measurement of ∼184.2s on the
+Snapdragon X Elite soc. While this result demonstrates the feasibility of mobile video generation, the total
+runtime of approximately three minutes to produce a 2-second video at a relatively low resolution [320×512]
+is far from our goal. Interestingly, the Text-Encoder and the Decoder, which initially prevented on-device
+execution, account for only 0.2s of the total latency. The remaining 184s are required for the spatio-temporally
+pyramidal causal latent generation performed by the MMDiT denoiser. We can only imagine how much
+longer a monolithic fully-bidirectionally attentive transformer like Wan [22] would require for generating the
+same sized latent-video. This observation motivates two key optimisation directions: (i) reducing the size
+of MMDiT without compromising quality, thereby accelerating each denoising step; and (ii) reducing the
+number of denoising iterations (NFEs) required to generate the latent video. In this subsection, we focus on
+the first direction, while the second direction is explored in Subsection 3.4.
+
+Figure 7: Block Importance Scores v/s Block-ids. Block Importance Scores for the 24 MMDiT blocks in
+the denoiser backbone, calculated using equation 16. Textual scores are computed for 23 blocks, excluding
+the final block where text tokens are ignored. The plot visualises token-level importance scores across two
+CFG forward passes: blue for descriptive text-prompts and orange for negative text-prompts. Visual token
+scores (green) are shown only once, as they remain identical across both passes.
+
+no-prune
+
+prune_id: 1
+
+prune_id: 2
+
+prune_id: 3
+
+prune_id: 4
+
+prune_id: 5
+
+prune_id: 6
+
+prune_id: 7
+
+prune_id: 8
+
+prune_id: 9
+
+prune_id: 10
+
+prune_id: 11
+
+prune_id: 12
+
+prune_id: 13
+
+prune_id: 14
+
+prune_id: 15
+
+prune_id: 16
+
+prune_id: 17
+
+prune_id: 18
+
+prune_id: 19
+
+prune_id: 20
+
+prune_id: 21
+
+prune_id: 22
+
+prune_id: 23
+
+Score: N/A
+
+Score: 0.012
+
+Score: 0.016
+
+Score: 0.025
+
+Score: 0.703
+
+Score: 0.019
+
+Score: 0.024
+
+Score: 0.008
+
+Score: 0.0585
+
+Score: 0.013
+
+Score: 0.026
+
+Score: 0.020
+
+Score: 0.023
+
+Score: 0.023
+
+Score: 0.044
+
+Score: 0.012
+
+Score: 0.018
+
+Score: 0.019
+
+Score: 0.038
+
+Score: 0.018
+
+Score: 0.016
+
+Score: 0.014
+
+Score: 0.037
+
+Score: 0.239
+
+Figure 8: Visual guidance for Block Pruning. We visualise randomly selected frames from the generated
+[49×320×512] videos, across 24 different models in which the prune_idth MMDiT block is dropped from
+the model. We choose the 6 blocks highlighted with the boxes for pruning, giving us 25% model size
+reduction.
+The MMDiT architecture, introduced in Stable Diffusion 3 [43], extends the original Diffusion Transformer
+(DiT) [8] into a Multi-Modal variant. MMDiT enhances the expressiveness of the Transformer by allowing
+text tokens to attend to visual tokens, thereby influencing and updating their representations through the
+model’s layers. Despite this multi-modal design, the architecture remains a stack of residual blocks applied
+without spatial or temporal down/up-sampling of token maps, unlike earlier UNet based designs. This
+
+Original
+
+Textual scores
+
+Visual scores Average scores Visual guidance
+
+A happy fuzzy panda playing guitar nearby a campfire, snow mountain in the background
+
+Happy dog wearing a yellow turtleneck, studio, portrait, facing camera, dark background
+
+A turtle swimming in ocean
+
+A dog playing in park
+
+A donut
+
+Figure 9: Different BI-scores based block-pruning compared to visual guidance. We visualise randomly
+selected frames from the generated [49×320×512] videos corresponding to the adjacent text prompts, across
+different 18-blocks pruned versions of the original model. Using only the textual-scores, or visual-scores or
+even average of the two (see fig. 7) directly results in a lot of semantic distortion in the generated samples
+after Stage-1 finetuning. Whereas, upon choosing the blocks to prune based on the average scores as well as
+the visual impact (see fig. 8), causes minimal semantic distortion.
+structure presents two main optimisation strategies: (i) pruning entire residual blocks [44, 45, 46], or (ii)
+performing fine-grained pruning within blocks by removing unused layers or operations (width pruning) [17].
+Building on insights from TinyFusion [44], which reports superior speed-ups and compression ratios for
+Block Pruning compared to Width Pruning, we prioritise Block Pruning. This choice is further motivated
+by hardware considerations: Qualcomm Hexagon NPU supports static, repetitive compute graphs more
+efficiently than asymmetric or conditional compute graphs, and Block Pruning is generally more quantisationfriendly. For these reasons, we adopt Block Pruning as our primary strategy.
+To this end, we propose a block-pruning strategy inspired by SANA-1.5 [45], but adapted to the MMDiT
+architecture and extended with a full-teacher fine-tuning stage. The approach begins by analysing the relative
+importance of MMDiT backbone blocks and pruning the least important ones. This is followed by datadriven fine-tuning of the pruned model, which we refer to as Stage-1 fine-tuning. Finally, we perform an
+additional fine-tuning stage using the full teacher model for further alignment, which we refer to as the
+Stage-2 fine-tuning.
+Analysing Block Importance. The MMDiT denoiser, denoted as D, can be expressed as a composition of
+𝑁 blocks operating on tokens concatenated from three sources: visual latent tokens z (diffused with noise),
+textual tokens 𝑡ˆ derived from the prompt (ref eq. 11), and the clip embedding token 𝑐.
+ˆ Pyramidal-Flow
+trains the denoiser starting from StableDiffusion-3.5 [43] MMDiT checkpoint, hence here 𝑁 = 24.
+D (z, 𝑡ˆ, 𝑐)
+ˆ = DN ◦ DN −1 ◦ Dk ... ◦ D1 (z, 𝑡ˆ, 𝑐)
+ˆ
+where, 𝑐ˆ := CLIP(prompt)
+
+(12)
+(13)
+
+Table 4: Quantitative Evaluation of MMDiT Block-Pruning. Performance of the proposed MMDiT BlockPruning strategy across different model sizes, reported using VBench scores (↑) after Stage-1 and Stage-2
+fine-tuning. For each configuration, we show model size (#Parameters, ↓) and Qualcomm Qualcomm
+Hexagon NPU latency (↓). Based on this trade-off, we select the 18-block variant for the final end-to-end
+pipeline (see Fig. 13). Latency is measured as the sum of one denoising step across all three pyramidal stages
+(resolutions). To reduce the cost of latency profiling, measurements are reported only for the base model
+and the selected 18-block variant.
+Stage
+
+Baseline
+1
+
+2
+
+Method
+
+24 Blocks MMDiT
+22 Blocks MMDiT
+20 Blocks MMDiT
+18 Blocks MMDiT
+16 Blocks MMDiT
+18 Blocks MMDiT
+16 Blocks MMDiT
+
+#Params (↓)
+MMDiT
+2.028 B
+1.858 B
+1.688 B
+1.518 B
+1.348 B
+1.518 B
+1.348 B
+
+Qualcomm
+Hexagon NPU
+Latency (↓)
+1.15s
+0.74s
+0.74s
+-
+
+VBench Score
+Tot.(↑)
+80.31
+79.82
+78.65
+78.39
+74.59
+80.21
+78.62
+
+Qual.(↑)
+83.68
+83.30
+82.36
+81.58
+78.74
+83.54
+82.40
+
+Sem.(↑)
+66.81
+65.92
+63.82
+65.63
+57.99
+66.90
+63.50
+
+Due to the multi-modal nature of the MMDiT architecture, we obtain separate block importance scores for
+the visual and the textual tokens, represented by BI 𝑣𝑘 and BI 𝑣𝑘 respectively, for the 𝑘 th block.
+zk+1 , 𝑡ˆk+1 = D 𝑘 (zk , 𝑡ˆk , 𝑐)
+ˆ
+
+
+
+
+𝑧 𝑘 .𝑧k+1
+𝑡ˆ𝑘 .𝑡ˆk+1
+𝑣
+𝑡
+BI 𝑘 := 1 − E
+and BI 𝑘 := 1 − E
+∥𝑧 𝑘 ∥ 2 ∥𝑧 k+1 ∥ 2
+∥ 𝑡ˆ𝑘 ∥ 2 ∥ 𝑡ˆk+1 ∥ 2
+𝑣
+𝑡
+BI 𝑘 := BI 𝑘 , BI 𝑘
+
+(14)
+(15)
+(16)
+
+As shown in Figure 7, we compute Block Importance scores for each 𝑘 th block in the MMDiT (see Eq. 16),
+defined as the Cosine Distance between the block D 𝑘 ’s input and output tokens. To estimate these scores,
+we use a small but diverse calibration set of 100 text prompts, generating five sample videos for each.
+During this process, we probe the internal token representations of the MMDiT D at every denoising step
+for both CFG (Classifier-Free Guidance [47]) passes—one with descriptive prompts and one with negative
+prompts. Consistent with observations for SANA-1.5 [45], we find that the initial and final blocks are more
+influential, while intermediate blocks contribute less, as they induce minimal residual changes to the tokens.
+Interestingly, due to the model’s multi-modal nature, the visual and textual importance of a block are not
+correlated. Therefore, as illustrated in Figure 8, we also assess the impact of removing each block on the
+final generation quality. Based on both the importance scores and visual impact, we select six highlighted
+blocks for pruning, while also experimenting with smaller and slightly larger sets to explore the trade-off
+between quality and model size.
+Stage-1 Finetuning. After removing the selected blocks from the MMDiT, we finetune the pruned model
+using ground-truth data. Specifically, we sample training batches from our curated dataset of approximately
+∼350K videos and their corresponding prompts. Fine-tuning is performed with the original Flow-Matching
+objective [48]. We adopt the default setting of Pyramidal-Flow [19], where only the current frame is
+denoised while conditioning on past frames sampled from ground truth. To improve robustness to test-time
+generations, these history frames are corrupted with gaussian noise during training.
+Table 4 summarises the performance of block-pruned models of different sizes after Stage-1 fine-tuning.
+Based on these results, we select the 18-block model for our final pipeline, as it offers the best trade-off
+
+Original
+24-blocks
+
+22-blocks
+
+Stage-1
+18-blocks
+20-blocks
+
+16-blocks
+
+Stage-2
+18-blocks
+16-blocks
+
+A happy fuzzy panda playing guitar nearby a campfire, snow mountain in the background
+
+Happy dog wearing a yellow turtleneck, studio, portrait, facing camera, dark background
+
+A turtle swimming in ocean
+
+A dog playing in park
+
+A donut
+
+Figure 10: Qualitative Evaluation of MMDiT Block Pruning. We visualise randomly selected frames
+from the generated [49×320×512] videos, across models with different pruned-sizes, after ground truth
+video data based Stage-1 finetuning, and Full Teacher model distillation based Stage-2 finetuning.
+Full Teacher Model
+
+Full Teacher Model
+Block 1
+
+Block 2
+
+Block 3
+
+Block 4
+
+. . .
+
+Block 1
+
+Block 24
+
+Block 2
+
+Block 3
+
+Block 4
+
+. . .
+
+Block 24
+
+. . .
+
+Block 18
+
+Feature Matching
+losses
+
+Feature Matching
+losses
+
+Block 1
+
+Block 2
+
+Pruned Student Model
+
+Block 3
+
+. . .
+
+Confidential – Qualcomm Technologies, Inc. and/or its affiliated
+companies – May Contain Trade Secrets
+
+(a) Simple Block Mapping
+
+Block 1
+
+Block 18
+
+1
+
+Block 2
+
+Pruned Student Model
+
+Confidential – Qualcomm Technologies, Inc. and/or its affiliated
+companies – May Contain Trade Secrets
+
+1
+
+(b) Next-Block Mapping
+
+Figure 11: Stage-2 Simple Block Mapping v/s Next-Block Mapping. For minimising the token-matching
+losses between the Full Teacher model and the Pruned Student model, (a) Simple Block Mapping maps the
+output of each of the present block in the student model to the corresponding one in the Teacher model;
+whereas, (b) Next-Block Mapping maps the output of each present block in the Student model to the input of
+the next-available block in the Teacher model (except for the final block which always matches final output).
+between model size and generation quality. Figure 9 illustrates the impact of selecting six blocks for pruning
+(out of 24, resulting in an 18-block model) using only block-importance scores versus incorporating visual
+impact in the selection process. While this step remains manual in our approach, we note that automating
+visual guidance using LPIPS [39] or other specialised networks is an interesting direction for future work.
+This setup was trained using the Adam optimiser with a fixed learning rate of 3e-5 on four 80GB NVIDIA
+H100 GPUs, with a per-GPU batch size of 4, resulting in an effective batch size of 16. Since training was
+limited to 300 iterations, the process took only about 1–2 hours. Although we experimented with longer
+training (up to 3K iterations), we observed no significant performance gains. Remarkably, even with such
+minimal fine-tuning, we were able to recover most of the lost performance, underscoring the effectiveness
+of our block selection strategy based on importance scores and visual inspection.
+
+Table 5: MMDiT Block-Pruning Stage-2 Ablations. We ablate the choices over: the three losses, namely
+Feature Loss (token-matching), Teacher FM Loss (flow-matching using Teacher’s predicted flow), and Data
+FM Loss (flow-matching using ground truth data flow); and which Block-Mapping to use when Feature Loss
+is active using VBench scores (↑).
+Feature
+Loss
+
+Teacher
+FM Loss
+
+Data
+FM Loss
+✓
+
+✓
+✓
+✓
+✓
+✓
+✓
+✓
+
+✓
+✓
+✓
+✓
+✓
+
+✓
+✓
+✓
+✓
+
+Block
+Mapping
+N/A
+N/A
+Next-Block
+Next-Block
+N/A
+Next-Block
+Next-Block
+Simple
+Simple
+
+Tot.(↑)
+78.39
+80.00
+79.86
+79.93
+80.04
+80.35
+80.11
+80.10
+80.21
+
+VBench Score
+Qual.(↑) Sem.(↑)
+81.58
+65.63
+83.52
+65.89
+82.92
+67.61
+82.90
+68.02
+83.52
+66.11
+83.82
+66.48
+83.44
+66.79
+83.31
+67.28
+83.54
+66.90
+
+Stage-2 Finetuning. After establishing a lower bound on the performance achievable by the pruned models
+in Stage-1, we proceed with Stage-2 finetuning of the pruned model. In this stage, we incorporate featurematching losses between the Full Teacher model and the pruned Student model. Specifically, we apply
+an MSE loss on visual tokens, a cosine distance loss on textual features, and Flow-Matching losses [48]
+using both the Teacher model’s outputs and ground-truth flow from the data as supervision. Table 4 reports
+the scores obtained after Stage-2 finetuning (second section). Notably, the 25% pruned model with 18
+blocks achieves a VBench score of 80.21, only 0.1% lower than the base 24-block model (80.31), enabling
+near-lossless compression of the MMDiT denoiser. Figure 10, shows qualitative examples of the kind
+of generations that can be obtained by the differently sized pruned models after the Stage-1 and Stage-2
+finetuning.
+It is intriguing that Stage-2 finetuning does not perform well when applied directly to the pruned model,
+despite including the data-based Flow-Matching loss used in Stage-1. We also experimented with various
+annealed weighting schemes during training, but none matched the performance achieved by the curriculum
+approach of Stage-1 followed by Stage-2. We attribute this behaviour to the optimisation landscape induced
+by pruning, though a deeper investigation could provide valuable insights—an interesting direction for future
+work.
+Table 5 presents an ablation study on the design choices for loss functions used during Stage-2 finetuning.
+We also compare two block-mapping strategies: Simple Block mapping and Next-Block mapping, which
+determine how each block in the pruned Student model is paired with a block in the Full Teacher model
+for applying feature-matching losses. Figure 11 illustrates the difference between these two schemes.
+All experiments are conducted on the 18-block model. While all reasonable configurations perform well
+in principle, some yield slightly better results in practice. Interestingly, the model trained with NextBlock Mapping and only data-based Flow-Matching loss achieves the highest VBench score of 80.35
+(even surpassing the base model). However, this configuration introduces artifacts in some generations and
+occasionally produces black videos for certain prompts. Therefore, we adopt the model trained with all losses
+and Simple Block Mapping as the final version for deployment in the Neodragon pipeline (see Fig. 13). As
+reported in Table 4, starting from the full 24-block MMDiT with a Qualcomm Hexagon NPU latency of
+1.15s, we reduce the latency to 0.74s with minimal impact on VBench performance.
+
+3.4
+
+Step Distillation
+
+Having pruned approximately 25% of the MMDiT denoiser’s parameters, the video generation latency on
+Qualcomm Hexagon NPU decreased from 184.2s to 118.6s, yielding a saving of 65.8, and thus, significantly
+improving time-to-video. Furthermore, we aim to reduce latency further to make the system more practical
+and user-friendly, with real-time generation remaining the ultimate goal. The iterative latent denoising in
+MMDiT accounts for 118.4s of the total end-to-end latency, requiring 480 NFEs, albeit some on lower
+spatial resolutions. To further accelerate generation, we explore diffusion step-distillation techniques in this
+subsection, which aim to reduce the NFE requirement of the Denoising Scheduler. To this end, we begin by
+detailing the training objective of Pyramidal Flow-Matching [19], followed by an explanation of how we adapt
+four different Flow-Matching step-distillation techniques from the literature to this pyramidal setting. The
+selected techniques include DMD [49], Direct Progressive Distillation [50], and Adversarial Distillation [51]
+as discrete step-distillation methods, and the recent Mean-Flows [52] as a continuous consistency-based
+approach. While Mean-Flows was originally proposed for training models from scratch, we adapt it to
+operate in a distillation setting by applying it to an already trained model.
+It is fascinating to observe how the training objectives for diffusion models have evolved—from early Score
+Matching approaches [53, 54], which required on the order of 1,000 denoising steps for generation, to the
+current state-of-the-art Flow-Matching methods [48, 55, 56], which enable high-quality synthesis in as few
+as 50 steps. Along this trajectory, numerous influential works [57, 58, 59, 60] have contributed to making
+diffusion training both simpler and more scalable. Modern video diffusion models adopt a remarkably
+straightforward yet highly scalable training algorithm, capable of handling datasets with upwards of ∼100M
+videos. Starting from video latents z ∼ 𝑝 data (z) extracted via a fixed codec-latent-VAE, we construct noisy
+samples as
+z̃ 𝜎 = (1 − 𝜎)z + 𝜎𝜖,
+where 𝜎 ∼ U(0, 1) and denotes the noise level (0 = clean, 1 = fully noisy) and 𝜖 ∼ N (0, I) is Gaussian noise.
+This defines a continuous probability flow over z̃ 𝜎 , whose instantaneous velocity is given by
+𝑣( z̃ 𝜎 ) =
+
+𝑑 z̃ 𝜎
+= 𝜖 − z.
+𝑑𝜎
+
+Interestingly, this velocity does not depend on 𝜎 due to the linearity of the flow, in contrast to earlier
+formulations such as DDPM [57]. The MMDiT denoiser D is trained to predict these velocities, conditioned
+on the noise level 𝜎, via the Flow Matching objective:
+
+
+LFM = E 𝜎,z, 𝜖 ∥D ( z̃ 𝜎 , 𝜎) − 𝑣( z̃ 𝜎 ) ∥ 22 .
+Once trained, generation reduces to solving the ODE
+∫ 0
+z=𝜖−
+
+D ( z̃ 𝜎 , 𝜎) 𝑑𝜎,
+𝜎=1
+
+typically using a first-order solver such as discrete Euler with 50 steps, though higher-order solvers are also
+applicable. In practice, D is further conditioned on text prompt embeddings 𝑡ˆ and CLIP embeddings 𝑐ˆ1 .
+Our base model Pyramidal-Flow [19] decomposes the probability flow into 𝑆 stages, where the 𝑖 th stage
+(𝑖 ∈ {0, . . . , 𝑆 − 1}) operates at a resolution that is 2𝑖 -times smaller than the original. Let Down(·, 𝑠) and
+Up(·, 𝑠) denote downsampling and upsampling by a factor 𝑠, respectively. Each stage is parameterised by a
+𝑖 , 𝜎 𝑖 ) with 1 > 𝜎 𝑖
+𝑖
+𝑖
+pair of noise levels (𝜎start
+start > 𝜎end > 0, and operates on latents at resolution Down(z, 2 ).
+end
+1 For clarity, we omitted explicit timestep conditioning in earlier sections.
+
+The start and end distributions for stage 𝑖 are defined as
+
+𝑖
+𝑖
+:= (1 − 𝜎start
+) Up Down(z, 2𝑖+1 ), 2 + 𝜎start
+𝜖,
+z̃ 𝜎start
+𝑖
+
+(17)
+
+𝑖
+𝑖
+z̃ 𝜎 𝑖 := (1 − 𝜎end
+) Down(z, 2𝑖 ) + 𝜎end
+𝜖,
+
+(18)
+
+end
+
+𝑖
+where 𝜖 ∼ N (0, I). By the universality of the Flow Matching objective, the stage-wise loss LFM
+is well
+defined to learn the flow between the above start and end distributions at stage 𝑖. A different local noise-level
+𝑖
+𝜎local
+∼ U(0, 1) is used to learn the Flow-Matching model at the 𝑖 th stage, and the global noise-level 𝜎 𝑖
+𝑖
+𝑖 . Thus, the overall Pyramidal Flow Matching objective is
+relates to the local noise-level 𝜎local
+as 𝜎 𝑖 = 𝜎start
+an aggregate over the stagewise objectives:
+
+Lpyr-FM :=
+
+𝑆−1
+∑︁
+
+𝑖
+LFM
+.
+
+𝑖=0
+
+Intuitively, the Flow-Matching model at 𝑖 th stage flows from a noisy and pixelated version of the latent
+video to less noisy and less pixelated version. Note that the model is not only learning the denoising
+objective, but also the super-resolution objective when matching the ground truth instantaneous flow. The
+most ingenious contribution from Pyramidal-Flow is that the noise-levels of the different stages are not
+disjoint, but overlapping, which are obtained as:
+𝑖
+𝜎end
+= 𝑖.
+𝑖
+=
+𝜎start
+
+1
+𝑆
+𝑖+1
+2𝜎end
+
+𝑖+1
+1 + 𝜎end
+
+(19)
+(20)
+
+And thus, after training, the same MMDiT denoiser network D can be used to generate the samples by
+flowing through all the stages and jumping resolution across stages using the following equations:
+√
+
+𝑖
+𝑖
+
+3 1 − 𝜎start
+1 + 𝜎start
+Up z̃ 𝜎 𝑖+1 , 2 +
+ϵ′
+(21)
+z̃ 𝜎start
+=
+𝑖
+end
+2
+2
+′
+= [Big 𝛾 Matrix]
+(22)
+such that, 𝜖 ′ ∈ N (0, Σ′ ) and Σblock
+Pyramidal Mean-Flows Mean-FLows [52] proposed two changes to the learning algorithm of FlowMatching models. First, they propose to model not the instantaneous velocity field 𝑣( z̃ 𝜎 ) of the underlying
+probability-flow ODE, but instead the Mean velocity field 𝑣 mean ( z̃ 𝜎 , 𝛽, 𝜎) which denotes the average velocity
+of the trajectory going from 𝛽 to 𝜎 (such that, 𝜎 > 𝛽). A direct implication of which is that the denoiser
+network now needs to also condition on 𝛽 apart from 𝜎, i.e. the mean-predicted velocity is now D ( z̃ 𝜎 , 𝛽, 𝜎).
+Through a very interesting derivation, Mean-Flows shows that the learning objective for such a Mean-Flows
+model is given by:
+
+
+LMF = E 𝜎,𝛽,z, 𝜖 ∥D ( z̃ 𝜎 , 𝛽, 𝜎) − 𝑣 mean ( z̃ 𝜎 , 𝛽, 𝜎) ∥ 22 .
+Where, the target ground-truth 𝑣 mean is computed as:
+𝑣 mean ( z̃ 𝜎 , 𝛽, 𝜎) = 𝑣( z̃ 𝜎 , 𝜎) − (𝜎 − 𝛽) (𝑣( z̃ 𝜎 , 𝜎)𝜕z D + 𝜕𝜎 D)
+Where the latter term is computed as a JVP in code. In Our Pyramidal Mean-Flows version, we extend the
+Pyramidal Flow Matching loss for each of the 𝑖 th stage such that the 𝑣 mean is computed as,
+𝑖
+𝑖
+𝑣 mean-pyr := 𝑣( z̃ 𝜎 , 𝜎) − (𝜎 − 𝛽) (𝑣( z̃ 𝜎 , 𝜎)𝜕z D + (𝜎start
+− 𝜎end
+)𝜕𝜎 D)
+
+Note the scaling of the last term, which accounts for the scaled version of the instantaneous velocities which
+are learned by the Pyramidal-Flow Matching model. Thus, with this correction to the 𝑣 mean-pyr , we can define
+𝑖
+, and then giving us the aggregate loss function LMF-pyr .
+the squared L2 loss per stage to obtain LMF-pyr
+In practice of course since we are finetuning the MMDiT D from a pretrained Flow-Matching model, we
+first only finetune it with the second starting point conditioning 𝛽 while only training for Flow-Matching
+objective, i.e. setting 𝛽 = 𝜎, and later training the Mean-Flows objective. Also as a key detail, the training
+needs to have only 25% of the batch-samples that are Mean-Flows (i.e. 𝛽 ≠ 𝜎), while the rest are still
+Flow-Matching samples so that the training stabilises. From our experiments, we found that fine-tuning the
+model in such a way very soon leads to a loss that is overpowered by Flow-Matching rather than Mean-Flows,
+while increasing more Mean-Flows batch samples leads to unstable training. Further exploring the cause of
+this instability constitues an interesting direction for future work.
+Pyramidal DMD To unlock the few-step inference regime of our model, we adapted the step distillation
+pipeline of DMD [49] to PyramidalFlow’s stage-wise inference. At 𝑖 th stage for the input z̃ 𝜎 = (1 −
+𝑖
+𝑖
+𝜎local
+) z̃ 𝜎 𝑖 + 𝜎local
+z̃ 𝜎start
+the student network D 𝜃 ( z̃ 𝜎 , 𝜎) aims to predict the clean latent, parametrized as a
+𝑖
+end
+single-step Euler solver z̃ 𝜃 := z̃ 𝜎 − 𝜎 𝑖 𝜎− 𝜎 𝑖 D 𝜃 ( z̃ 𝜎 , 𝜎).
+start
+
+end
+
+Such scaling of network output has been chosen since student’s weights are initialized with the pretrained
+𝑖
+teacher D. The teacher had been trained to approximate the flow defined as a derivative w.r.t. 𝜎local
+.
+𝑖
+𝑖
+𝑖
+𝑖
+Since 𝜎 = (1 − 𝜎local )𝜎end + 𝜎local 𝜎start , the derivative w.r.t the global noise level 𝜎 should be scaled by
+𝑖
+𝑑 𝜎local
+1
+𝑖 − 𝜎𝑖
+𝑑 𝜎 = 𝜎start
+
+.
+
+end
+
+The so-called fake model D 𝜑 is trained with pyramidal Flow Matching objective Lpyr-FM defined above
+but on the distribution of student-predicted clean latents instead of ground-true video latents. Having
+𝑖
+the fake model, the student
+network is updated with DMD loss defined through its gradient ∇ 𝜃 𝐿 DMD
+∝
+
+D ( z̃ 𝜏 , 𝜏) − D 𝜑 ( z̃ 𝜏 , 𝜏) · ∇ 𝜃 z̃ 𝜃 . The input of teacher and fake model z̃ 𝜏 is defined as a stage-wise noisy
+version of student-predicted clean latent, similar to Eqs. (17) and (18),
+
+𝑖
+𝑖
+𝑦˜ 𝜎start
+:= (1 − 𝜎start
+) Up Down( z̃ 𝜃 , 2), 2 + 𝜎start
+𝜀,
+(23)
+𝑖
+𝑖
+𝑖
+) z̃ 𝜃 + 𝜎end
+𝜀,
+𝑦˜ 𝜎 𝑖 := (1 − 𝜎end
+end
+
+𝑖
+𝑖
+z̃ 𝜏 := (1 − 𝜏local
+) 𝑦˜ 𝜎 𝑖 + 𝜏local
+𝑦˜ 𝜎start
+𝑖 ,
+end
+
+(24)
+(25)
+
+𝑖
+𝑖 + 𝜏𝑖
+where 𝜀 ∼ N (0, I) and 𝜏 = (1 − 𝜏local
+)𝜎end
+𝜎𝑖 .
+local start
+
+
+ −1
+We follow [49] and define the sample-specific weight of DMD loss as D ( z̃ 𝜏 , 𝜏) − 𝑦˜ 𝜎start
+− 𝑦˜ 𝜎 𝑖
+.
+𝑖
+end
+1
+Therefore, the sample gets higher weight, if teacher model is capable to estimate
+ its conditional flow with
+2
+a smaller error. In addition we found the supervised Cauchy loss 𝐿 teacher = log 1 + z̃ 𝜃 − Down(z, 2𝑖 ) 2
+useful for visual quality and used it with weight 0.5. During training, we update the student and fake model in
+alternate manner: one update of 𝜃 per two updates of 𝜑. For student’s updates we limit the set of local noise
+𝑖
+levels 𝜏local
+to four evenly selected values, and for fake model it is sampled from U(0, 1). To obtain teacher’s
+prediction we employ classifier-free guidance with the same hyperparameters as those recommended for the
+sampling from that model. The whole training required 5000 iterations on 16 H100 GPUs.
+In our early experiments on step distillation we found that training process was unstable if the original
+pretrained model was used as a teacher for the student at our target spatial resolution. For that reason, we
+employed the lower-resolution checkpoint both for the teacher model and as an initialization for the student
+and fake model. At inference time, generating images with the student model is done in the same way as
+with the teacher: we use Euler sampler but only with a few steps per each stage.
+
+Table 6: Quantitative Evaluation of Step Distillation. We compare various step-distillation methods
+adapted to Pyramidal Flow-Matching for efficient video generation across two different inference schedules;
+namely 4-4-4 and 1-1-1. Except for the Pyramid-Flow Native, which generates first frame with 20-20-20
+steps and rest of the frames with 10-10-10, all generate the [7x40x64] latent video with the same number
+of steps for first and rest of the frames. The metrics for comparison include VBench scores—Total (Tot.↑),
+Visual Quality (Qual.↑), Semantic Score (Sem.↑), and Dynamic Degree (D.D. ↑).
+Step
+Distillation
+Method
+Pyramidal-Flow Native
+(CFG present)
+Pyramidal Mean-Flows
+(CFG present)
+Pyramidal DMD
+Pyramidal Progressive
+Pyramidal Adversarial
+
+Inference
+Schedule
+
+Distillation
+Schedule
+
+(20)10×3
+4-4-4
+1-1-1
+4-4-4
+1-1-1
+4-4-4
+1-1-1
+4-4-4
+1-1-1
+4-4-4
+1-1-1
+
+N/A
+N/A
+N/A
+N/A
+N/A
+1-1-1
+1-1-1
+4-4-4
+1-1-1
+4-4-4
+1-1-1
+
+Total
+MMDiT
+NFEs (↓)
+480
+168
+42
+168
+42
+84
+21
+84
+21
+84
+21
+
+Qualcomm
+Hexagon NPU
+Latency (↓)
+118.40s
+41.44s
+10.36s
+41.44s
+10.36s
+20.72s
+5.18s
+20.72s
+5.18s
+20.72s
+5.18s
+
+Tot.(↑)
+
+VBench Score
+Qual.(↑) Sem.(↑)
+
+D.D.(↑)
+
+80.31
+75.82
+59.62
+76.25
+63.44
+80.37
+76.48
+78.22
+76.17
+78.51
+77.47
+
+83.68
+79.90
+67.90
+80.60
+70.89
+85.21
+80.79
+82.41
+80.46
+83.19
+81.74
+
+64.72
+49.17
+6.39
+49.17
+20.00
+86.11
+48.89
+52.50
+62.22
+87.78
+64.17
+
+66.81
+59.49
+26.50
+58.87
+33.62
+61.01
+59.24
+61.46
+59.02
+59.77
+60.39
+
+Pyramidal Progressive Distillation We apply the Progressive Distillation [50] to Pyramidal Flow-Matching.
+Firstly, we found that stage-wise 2× distillation is not necessary for a Pyramidal Flow-Matching model, which
+already can do the generation with 20 steps for a single resolution, thereby doing denoising of a single frame
+in 60 steps (given 3 pyramidal resolutions). Thus, for per stage we setup two networks: a student network
+D 𝜃 (to be distilled) and the teacher network D for supervision. Then, we obtain synthetic generated videos
+for the ∼350K prompts that we had curated to form our dataset so that we never leave the support of the
+probability distribution that is learned by the teacher network D.
+𝑖 , ...14 steps..., 𝜎 𝑖 } values
+We quantise the steps of the Teacher model to 16 uniformly sampled 𝜎 𝑖 ∈ {𝜎start
+end
+th
+(Euler solver) for the 𝑖 stage. The Student then either learns a single step (for 1-1-1 configuration) or 4 steps
+(for 4-4-4 configuration) uniformly subsampled from the set of the teacher steps. We detail the loss objective
+for the 4-4-4 configuration below, but note that the 1-1-1 follows directly from it, or any other distillation
+configuration as long as the number of teacher steps are are perfectly divisible by the number of student steps
+that are to be distilled.
+𝑖𝑠 , we take the next 𝑗 steps (in this case 4 steps) to fix the last sigma from the teacher
+Given a sampled 𝜎teach
+𝑖𝑠+ 𝑗
+inference as 𝜎teach . The ground truth end-point from the teacher inference trajectory given the starting point
+z̃ 𝜎 𝑖𝑠 is computed by running no_grad mode Euler inference of the Teacher:
+teach
+
+z̃ 𝜎 𝑖𝑠+ 𝑗 = z̃ 𝜎 𝑖𝑠 +
+teach
+
+𝑠+ 𝑗
+∑︁
+
+teach
+
+(𝜎 𝑖𝑠+1 − 𝜎 𝑖𝑠 )D ( z̃ 𝜎 𝑖𝑠 )
+teach
+
+𝑠
+
+Then, the student model’s prediction to match the z̃ 𝜎 𝑖𝑠+ 𝑗 in one step is computed again as an Euler step:
+teach
+
+z̃ 𝜎 𝑖𝑠+ 𝑗 = z̃ 𝜎 𝑖𝑠 + (𝜎 𝑖𝑠+ 𝑗 − 𝜎 𝑖𝑠 )D 𝜃 ( z̃ 𝜎 𝑖𝑠 )
+stud
+
+stud
+
+stud
+
+Thus, having computed the noisy simulations from the Teacher as well as the student’s one-step noisy
+predictions, the loss function for this distillation is defined as
+
+
+Lpyr-prog := E 𝜎,z, 𝜖 ∥ z̃ 𝜎 𝑖𝑠+ 𝑗 − z̃ 𝜎 𝑖𝑠+ 𝑗 ∥ 22
+stud
+
+teach
+
+Baseline
+
+Mean-Flows
+
+DMD
+
+Progressive
+
+Adversarial
+
+A happy fuzzy panda playing guitar nearby a campfire, snow mountain in the background
+
+A Happy dog wearing a yellow turtleneck, studio, portrait, facing camera, dark background
+
+Turtle swimming in ocean
+
+A dog playing in park
+
+A donut
+
+Figure 12: Qualitative Evaluation of Step Distillation. We visualise randomly selected frames from the
+generated [49×320×512] videos, across the block-pruned model distilled using different step-distillation
+techniques, namely Mean-Flows, DMD, Progressive, and Adversarial step distillation.
+Intuitively, we basically run the teacher model D for four Euler steps to get the teacher’s prediction, without
+gradients and then train the student model to match this output. Once distilled, the student model can then
+be used to run the inference in the distilled number of steps. While in all this, as explained mathematically,
+we ensure that the velocities are still being scaled per resolution (stage) correctly and that we use the local
+noise-levels in the teacher and student simulations.
+Pyramidal Adversarial Step Distillation Finally in the Pyramidal Adversarial Step Distillation approach,
+we follow the same setup as the progressive one, but also add a patchwise GAN loss on top of the squared
+L2 loss of the Progressive distillation approach.
+Lpyr-adv := 𝑤 recon Lpyr-prog + 𝑤 adv LGAN ( z̃ 𝜎 𝑖𝑠+ 𝑗 , z̃ 𝜎 𝑖𝑠+ 𝑗 )
+stud
+
+teach
+
+We use the Hinge-GAN loss for the LGAN which speeds up the distillation process by not only focussing on
+the pixelwise distance, but also matching the distributions of the noisy tokens adversarially.
+As is standard practice with Adversarial step distillation, we use the Features extracted from the Teacher
+network D passed to a 4layer MLP as the Discriminator architecture for the GAN loss. The teacher network
+always remains frozen and only the MLP is trainable. We empirically found the values of 𝑤 recon = 10.0 and
+𝑤 GAN = 1.0 to converge well.
+Results Analysis. Table 6 and Figure 12 summarise our quantitative and qualitative results respectively.
+Since the pyramidal setting of the base model operates on 3 different resolutions at the time of generation,
+we specifically target two different configurations, namely 4-4-4 and 1-1-1, where the denoiser spends 4
+steps and 1 step on the three denoising resolutions respectively. Except for Pyramidal Mean-Flows, all
+the other three adaptations provide significant VBench gains compared to the base non-distilled model’s
+
+SSD1B
+
+Text prompt
+
+3x1x640x1024
+
+Generated video
+
+CLIP G
+
+3x1x320x512
+
+CLIP L
+
+1x1280
+
+3x49x640x1024
+
+Resize
+1x768
+
+⊕
+
+Super
+Resolution
+
+1x2048
+16x1x40x64
+
+CA
+1x1536
+
+Latent tensor
+
+16x6x40x64
+
+Block-pruned
+Denoiser
+
+16x7x40x64
+
+Optimised
+VAE
+Decoder
+
+1x4096
+
+3x49x320x512
+
+DT5
+
+⊕ Channel-wise concatenation
+
+Figure 13: Overview of the Neodragon E2E pipeline. As opposed to the base pipeline detailed in figure 2,
+the final E2E pipeline of Neodragon integrates all four of our proposed optimisations namely, Distilled small
+Text-Encoder 3.1, Asymmetric VAE Decoder 3.2, Block-Pruned MMDiT 3.3, and Step-Distilled scheduler
+3.4 (not shown here). For boosting the visual fidelity of the generations, we also include SSD1B [61] for
+generating the first image, and QuickSRNet [62] for 2×super-resolution.
+performance, especially in the lower step regime of 1-1-1. Since Pyramidal DMD yields the best VBench
+score of 80.37 for the 4-4-4 setting, we chose to use this step-distilled MMDiT denoiser D, with a denoising
+latency of 20.72s for the Neodragon pipeline (see appendix fig. 13). But, in the native T2V setting, we
+noticed significant amount degradation in the visual quality of the generated videos. There were two main
+artifacts: one in the form of semantic misalignment as well as the typical colour saturation artifacts that are
+very common in DMD based step-distillation methods. In the next section, we describe not only how we get
+rid of these artifacts, but also detail the nuances of integrating all our optimisations together into a single
+coherent end-to-end mobile video generation pipeline.
+
+4
+
+End-to-End Integration
+
+By applying step distillation, we reduced the end-to-end video generation latency to 20.72, bringing our
+system close to the threshold of interactive video generation at 2fps. While the model maintains a strong
+VBench score of 80.37, we observe noticeable visual-semantic degradation. As illustrated in Figure 12,
+our final Pyramidal-DMD approach introduces colour saturation artifacts and semantic inconsistencies in
+the first frame. Nevertheless, the generated motion remains smooth and stable, suggesting that this issue is
+not fully captured by the VBench [34] evaluation suite. We hypothesize that these semantic artifacts can
+be mitigated by initializing the video with a high-quality first frame generated by a separate text-to-image
+model. This strategy would preserve the integrity of the initial frame while leveraging our pipeline to apply
+coherent and descriptive motion to subsequent frames.
+To validate this hypothesis, we initialize the first frame using SSD-1B [61] in four steps and then generate the
+remaining latent frames using our optimized pipeline. As shown in Figure 14, this approach produces highfidelity videos with smooth motion. Interestingly, when applying the 1-1-1 step-distilled Pyramidal-DMD
+model with the first frame from SSD-1B, we observe strong performance while further reducing end-to-end
+latency. This configuration introduces notable changes to the latency profile: SSD-1B generates the first
+frame in four steps, requiring 0.82s, including the time for CLIP embedding extraction via its text encoder.
+We integrate this text encoder into a unified SSD-1B module within our final pipeline (see Fig. 13). To
+
+Table 7: Neodragon On-device Measurements. We report on-device measurements for running our
+proposed Neodragon system on the laptop SoC Snapdragon X Elite and the mobile SoC Snapdragon 8 Elite
+Gen4; both powered by the Qualcomm Hexagon NPU. Since the VAE Encoder is only run once for the first
+frame it is unoptimised and we also report the peak RAM usage of each component for the latop SoC.
+SoC
+/ Measurement
+Snapdragon X Elite /Lat. ms
+Snapdragon X Elite /Mem. GB
+Snapdragon 8 Elite Gen4 /Lat. ms
+
+CLIP
+L
+5.9
+0.49
+14.0
+
+CLIP
+G
+43.6
+2.64
+76.5
+
+DistilT5
+3.0
+0.03
+3.5
+
+VAE
+Enc.
+941.7
+0.68
+1206.5
+
+VAE
+Dec.
+143.0
+0.21
+248.9
+
+SSD1B
+UNet Dec.
+151.5 378.6
+2.57
+0.17
+234.6 580.0
+
+[7×10×16]
+54.9
+3.13
+104.7
+
+MMDiT+CA
+[7×20×32] [7×40×64]
+101.4
+590.2
+3.15
+3.25
+218.3
+938.3
+
+QuickSRNet
+4.9
+0.01
+6.5
+
+obtain the first-frame latents, we additionally run our fixed VAE encoder, which takes approximately 0.94s .
+Accounting for these steps and using the 1-1-1 distilled model for subsequent frame generation, the proposed
+Neodragon system achieves an end-to-end latency of 6.6s. To further enhance visual quality, we apply 2×
+supersampling using QuickSRNet [62], which adds only 5ms to the pipeline, resulting in a final E2E latency
+of approximately 6.7s on the Snapdragon X Elite. Table 7 provides details of the on-device measurements
+done for running our Neodragon system on both a Laptop SoC and a Mobile SoC; both containing the
+Qualcomm Hexagon NPU. Table 8 summarizes the leaderboard of open video generation models, where our
+system ranks at the top among on-device solutions, achieving the highest VBench score of 81.61.
+Table 8: Comparison with state-of-the-art video generation models. All VBench scores from the
+compared methods are extracted from their reported numbers, except for ‘Wan2.1*’, and ’Pyramidal-Flow ’
+which are our reproduction of the scores using the same evaluation pipelines and parameters for the genrated
+video resolution of [49×320×512] as we have used for our optimisations.
+†
+
+Platform Model
+Tot.(↑) Qual.(↑) Sem.(↑) Flick.(↑) Aes.(↑) Imag.(↑) Obj. (↑) Scene(↑) Cons.(↑)
+Pyramidal-Flow
+81.72 84.74
+69.62
+99.49 63.26 65.01
+86.67
+43.20
+26.23
+Wan2.1 1.3B
+83.31 85.23
+75.65
+99.55 65.46 67.01
+88.81
+41.96
+25.50
+Wan2.1 1.3B*
+82.47 83.33
+79.01
+99.35 65.05 64.81
+89.87
+54.20
+26.95
+Open-Sora V1.2
+79.76 81.35
+73.39
+99.53 56.85 63.34
+82.22
+42.44
+26.85
+CogVideoX1.5 5B
+82.01 82.72
+79.17
+98.53 62.07 65.34
+83.42
+53.28
+27.42
+Server CogVideoX 5B
+81.91 83.05
+77.33
+78.97 61.88 63.33
+85.07
+51.96
+27.65
+CogVideoX 2B
+81.55 82.48
+77.81
+98.85 61.07 62.37
+86.48
+50.04
+27.33
+Mochi-1
+80.13 82.64
+70.08
+99.40 56.94 60.64
+86.51
+36.99
+25.15
+LTX-Video
+80.00 82.30
+70.79
+99.34 59.81 60.28
+83.45
+51.07
+25.19
+Efficient VDiT
+76.14
+99.49 57.21
+60.33
+Attention Surgery - 15×R2 83.21 85.19
+75.25
+99.48 65.58 67.48
+88.53
+42.79
+25.21
+Pyramidal-Flow
+80.31 83.68
+66.81
+99.46 60.40 63.90
+84.79
+45.74
+26.31
+Snap Mobile Video DiT
+81.45 83.12
+74.76
+98.11 64.16 63.41
+92.26
+51.06
+25.51
+Hummingbird 16frame
+81.35 83.73
+71.84
+95.24 68.04 71.04
+96.36
+52.91
+28.09
+Mobile Hummingbird 26frame
+80.31 83.11
+69.10
+97.64 67.82 69.94
+94.86
+49.49
+27.65
+SnapGenV
+81.14 83.47
+71.84
+99.37 62.19
+92.22
+27.42
+(Ours) Neodragon E2E
+81.61 83.68
+73.36
+99.27 60.71 59.78
+92.37
+56.56
+28.09
+(Ours) T2V Multi-Step
+80.21 83.54
+66.90
+99.40 59.86 63.56
+83.16
+42.54
+26.58
+†
+
+Thus, we began with the Pyramidal-Flow [19] generation pipeline, as illustrated in Figure 2, and through a
+series of systematic optimisations, transformed it into the end-to-end pipeline shown in Figure 13. Every
+component has been refined, replaced, or reimagined—yet the essence of the original design persists. In
+this sense, our work echoes the paradox of the Ship of Theseus: when every part of a system has changed,
+does it remain the same entity? We embrace this philosophical question and christen this new incarnation
+of the pipeline as Neodragon, a system that carries forward the spirit of its predecessor while embodying
+an entirely renewed form. This transformation is not merely an engineering exercise; it reflects a deeper
+truth about progress in AI research: identity is not static but emergent, shaped by continuous adaptation and
+reinvention.
+
+4.1
+
+Model Compilation
+
+Deploying the model on a fixed-point NPU involves the following model compilation steps:
+Porting multi-resolution DiTs. To compile static graphs, we need to port 3 DiT graphs-low, mid, and
+high- corresponding to the latent resolution of each stage. As illustrated in figure 2, the PyTorch model takes
+past history which dynamically grows with more latent frames being included. Thus, input paddings are
+needed for each DiT graph. Specifically, we expand the last frame graph and pad zeros when running the
+inference for earlier frames. Doing such requires changes to the attention mask and positional embedding
+implementation such that the zero paddings are not contributing to the next frame generation
+Precomputation of DiT inputs. the input merge function of DiT’s forward pass computes constant information for each stage. These include input shapes and trainable token lengths specific to the current stage.
+Besides, as we run a fixed amount of timesteps, we also have timestep embeddings precomputed as inputs to
+the DiT graph
+Reduction of 6D tensors. The DiT graph contains temporal and spatial dimensions, which makes the
+RoPE layer computation 6D tensor mul/add. Unlike torch dynamic graphs, high dimensional inputs means
+more complicated tiling which usually ends up penalizing performance. In order to simplify this, we reduce
+along the sin/cos and broadcast dimensions. This enables an extreme performance boost. It reduces DiT-high
+compilation time from near a day to <2h. Gaining latency performance from seconds to sub-second
+Optimizing causal mask value. By default, the causal mask value in T5 and DiT is set to an extremely
+large number, which can cause problems during device deployment. To mitigate this, we adjust the mask
+value to a more suitable number—large enough to prevent the model from attending to masked tokens, but
+small enough to avoid overflow.
+Rescaling activations in T5. T5 includes res_add and ff_add operations with values exceeding the FP16
+numerical range. To ensure numerical stability and maintain functional equivalence, we apply a scaling factor
+to these residual connections, effectively transforming them without altering the model behavior.
+
+4.2
+
+Pipeline Quantization
+
+Fixed point quantization. The quantization scheme used for deploying the various modules and calibration
+results are described in table 9. We use AIMET - AI Model Efficiency Toolkit [63] to perform Post Training
+Quantization (PTQ). W8A16 quantization scheme is used for all but QuickSRNet. We apply AIMET
+AdaRound [64], a weight rounding technique, to QuickSRNet which ends up adding 7+dB SQNR. In this
+table, SQNR is calculated between original FP models vs. the deployed models
+It’s worth pointing out that the complexity of our pipeline has an impact on end-to-end integration SQNR as
+the quantization loss, despite minimal for each model, compounds quickly. In DiT pipeline, for example, we
+have FP embeddings coming from text encoders and first frame generated by SSD1B pipeline. Then it goes
+through 3 stages of DiTs mutiplied by the number of timesteps run in each stage. After which it’s decoded
+by VAE decoder and upsampled by QuickSRNet. This is where the step distillation mentioned in previous
+
+Table 9: Neodragon Quantization Scheme Used. We report the quantization scheme used for each modules
+here.
+Module
+Quant Scheme
+Calibration Data Size
+deploy SNR
+
+CLIP
+L
+FP16
+NA
+NA
+
+CLIP
+G
+FP16
+NA
+NA
+
+DistilT5
+FP16
+NA
+NA
+
+VAE
+Enc.
+W8A16, PTQ
+50
+40dB
+
+VAE
+Dec.
+W8A16, PTQ
+50
+35dB
+
+SSD1B
+UNet
+Dec.
+W8A16, PTQ W8A16, PTQ
+500
+500
+33dB
+31dB
+
+[7×10×16]
+W8A16, PTQ
+300
+29dB
+
+MMDiT+CA
+[7×20×32]
+W8A16, PTQ
+300
+22dB
+
+QuickSRNet
+[7×40×64]
+W8A16, PTQ
+300
+24dB
+
+W8A16, AdaRound
+500
+48dB
+
+section comes to our assistance . Reduction to only 1 timestep on each stage doesn’t just help reduce latency
+but also greatly mitigats the compounding quantization loss along the pipeline
+
+5
+
+Related-Work
+
+Text-to-Video Diffusion Models. Text-to-video (T2V) generation has rapidly advanced with diffusion-based
+architectures, which surpass GAN-based methods in temporal consistency and scalability. Early approaches
+extended text-to-image diffusion models by adding temporal layers to U-Net backbones, as seen in models
+like LTX-Video [9] and Open-Sora Plan [23]. However, these designs struggled with long-range temporal
+coherence and computational efficiency. Recent models increasingly adopt transformer-based architectures
+for their superior ability to model global spatio-temporal dependencies. For example, CogVideoX [21]
+employs a diffusion transformer with a 3D VAE and expert transformer layers for strong text-video alignment.
+Similarly, Wan [22] adopts a large-scale transformer-based design for high-quality video synthesis, and
+HunYuan Video [20] focuses on high-fidelity generation with joint image-video training and optimised text
+encoders.
+Our work builds upon PyramidalFlow [19], which introduces a pyramidal flow matching strategy that progressively refines latents across spatial and temporal scales. Unlike cascaded pipelines, it unifies generation
+in a single diffusion transformer and supports autoregressive video generation with temporal pyramids.
+These inductive biases—hierarchical spatio-temporal modelling and autoregressive conditioning—make it
+a strong baseline for efficient, coherent video synthesis.
+On-device T2V Diffusion Models. Deploying text-to-video diffusion models on mobile devices introduces
+significant challenges due to limited compute and memory resources. Most existing mobile-optimised approaches build upon U-Net-based architectures, applying aggressive compression and pruning strategies:
+AMD Hummingbird [65] introduces a lightweight text-to-video generation framework that prunes large models by visual feedback learning to maintain quality while reducing parameters by 50%. MobileVD [14] adapts
+Stable Video Diffusion by reducing spatial resolution, introducing multi-scale temporal representations, and
+applying structured pruning, achieving over 500× efficiency gains with minimal quality degradation. Similarly, SnapGen-V [13] proposes a comprehensive acceleration framework that combines architecture search
+for temporal layers, adversarial fine-tuning, and step reduction.
+While U-Net-based methods dominate existing mobile-optimised solutions, adapting transformer-based
+video diffusion models for on-device deployment remains an emerging and underexplored area. Recent
+parallel efforts have begun to investigate this direction by leveraging transformer-based denoisers. On-device
+Sora [18] introduces a training-free adaptation of pre-trained diffusion models using linear proportional leap
+for reducing denoising steps, temporal token merging, and dynamic model loading to overcome memory
+constraints. Wu et al. [17] further pushes this direction by introducing a compressed VAE, KD-guided
+tri-level pruning, and adversarial step distillation, enabling video generation on mobile hardware. Most
+recently, [66] introduced Attention Surgery, a framework to distill pretrained state-of-the-art DiT models,
+into more efficient DiTs with hybrid self-attention.
+
+A beautiful coastal beach in spring, waves lapping on sand, featuring a steady and smooth
+perspective
+
+A happy fuzzy panda playing guitar nearby a campfire, snow mountain in the background
+
+A Mars rover moving on Mars
+
+A jellyfish with bioluminescent tentacles floating trhough the ocean
+
+A horse taking a peaceful walk
+
+A dancer spinning on stage with flowing fabric, spotlight following the movement
+
+A turtle swimming in ocean
+
+A giant robot meditating in the middle of a ruined futuristic battlefield
+
+A koi fish gliding gracefully in a crystal-clear pond
+
+A passanger jet taking off from a runway at dusk, engines roaring
+
+A robot DJ is playing the turntable, in heavy raining futuristic tokyo rooftop cyberpunk
+night, sci-fi, fantasy
+
+Motion colour drop in water, ink swirling in water, colourful ink in water, abstraction
+fancy dream cloud of ink
+
+Figure 14: Neodragon produces high-fidelity videos with strong semantic alignment to input prompts.
+Shown here is a sampler of generations spanning complex motions, diverse scene compositions, and both
+realistic and imaginative content.
+
+Text-encoder Distillation. Large text encoders, such as T5-XXL or CLIP, are widely used in diffusion-based
+generative models to capture rich semantic representations. However, their size and computational cost pose
+significant challenges for on-device deployment and real-time generation. To address this, DistillT5 [67]
+introduces a vision-guided knowledge distillation framework that compresses large T5-based encoders into
+smaller variants (e.g., T5-Base) while preserving semantic alignment with the visual domain. The method
+employs multi-stage distillation using curated datasets optimised for image quality, semantic understanding,
+and text rendering, achieving up to 50× size reduction with minimal performance degradation. Related
+efforts in multimodal settings, such as CLIP distillation [68] and multilingual encoder distillation in AltDiffusion [69], further demonstrate the effectiveness of encoder compression for improving efficiency in
+diffusion pipelines.
+Within concurrent works on mobile-optimised T2V generation, text encoder optimisation remains largely
+overlooked. On-device Sora [18] applies dynamic loading to T5 to reduce memory footprint but does not
+modify the encoder architecture itself. Similarly, Wu et al. [17] focuses on optimising the denoising backbone
+and VAE components, without introducing contributions towards text encoder compression. This highlights
+an open research gap in systematically distilling or compressing text encoders for efficient on-device video
+diffusion models that we attempt to fill with our novel contribution.
+Video Decoder Optimisation. While most research on efficiency in video diffusion models focuses on
+latent compression or denoising acceleration, decoder-side optimisation has received comparatively less
+attention. Existing works primarily explore architectural or inference-level strategies to reduce decoding
+overhead. LTX-Video [9] introduces a decoder that performs the final denoising step, effectively shifting part
+of the refinement process from the diffusion backbone to the VAE decoder, reducing the number of diffusion
+iterations. WF-VAE in Open-Sora Plan [23] proposes block-wise decoding with a Causal Cache mechanism
+to enable tiled inference for high-resolution videos under memory constraints. Similarly, PyramidalFlow [19]
+implements tile-enabled decoding and sequential offloading between CPU and GPU to support large-scale
+video generation on limited hardware. Cascaded approaches such as Imagen Video [70] and Lumiere [71]
+adopt multi-stage super-resolution decoders for progressive refinement, though these designs prioritise quality
+over on-device efficiency.
+In contrast, our work introduces an asymmetric decoder distillation strategy that substitutes the base model’s
+native decoder with a device-optimised architecture while preserving the original video encoding scheme.
+Unlike prior methods that rely on tiling or caching for memory savings, our method directly targets decoder
+complexity through knowledge distillation, enabling efficient deployment without altering the latent representation or retraining the diffusion backbone.
+Block Pruning. Pruning for diffusion transformers has recently gained attention as a means to reduce inference cost without retraining from scratch. TinyFusion [44] introduces a learnable depth-pruning framework
+for DiTs, where layer masks are optimised jointly with a recoverability objective and refined through masked
+knowledge distillation. Similarly, Effortless Efficiency [72] proposes a model-agnostic structural pruning
+approach for diffusion models, learning pruning masks across the denoising process to remove redundant
+layers with minimal fine-tuning. For video diffusion transformers, the parallel work by Wu et al. [17] adopts
+a sensitivity-aware tri-level pruning strategy that prunes at multiple granularities—within-layer components,
+attention heads, and entire blocks—guided by knowledge distillation and sensitivity analysis, as part of a
+broader system-level optimisation for real-time mobile generation.
+In contrast, our method focuses on block-level pruning tailored to the MMDiT denoiser. We introduce a threestage pipeline comprising block-importance scoring, short fine-tuning, and full teacher-model distillation.
+Unlike TinyFusion’s differentiable depth pruning or Wu et al.’s multi-granularity sensitivity-based approach,
+our strategy aligns pruning units with the natural MMDiT block structure to preserve spatio-temporal at-
+
+tention pathways critical for video generation, while simplifying the pruning process for practical deployment.
+Step Distillation. Reducing the number of denoising steps in diffusion models is critical for improving
+inference efficiency, and several step distillation strategies have been proposed. Progressive Distillation [50]
+is a seminal approach that iteratively halves the number of steps by training a student to mimic the teacher’s
+trajectory, achieving substantial speedups while preserving quality. Subsequent works explore alternative
+paradigms, such as adversarial step distillation [73], which augments the distillation objective with adversarial losses to enhance perceptual fidelity; this strategy has been adopted in video generation pipelines
+such as [9, 17]. Another interesting direction is Distribution Matching Distillation (DMD) [50, 74], which
+aligns the student’s output distribution with that of the teacher across noise levels, providing a principled
+framework for step reduction without progressive halving. Building on this foundation, we are the first to
+adapt a DMD-based step distillation method to a pyramidal flow-matching denoiser [19], enabling efficient
+inference while preserving the model’s hierarchical spatio-temporal structure.
+
+6
+
+Conclusion
+
+In this work, we introduced four key optimisations—Text-Encoder Distillation, Asymmetric Decoder Distillation, Block Pruning, and Step Distillation—that collectively transform the Pyramidal-Flow [19] pipeline
+into Neodragon, an efficient, on-device text-to-video generation system. These innovations reduce latency
+from minutes to seconds while preserving state-of-the-art quality, marking a significant step toward practical,
+interactive video generation on consumer hardware. Yet, this achievement is not an endpoint but a beginning. Our GPT-pretraining-scale text-to-video model serves as a foundational vehicle for building a new
+class of real-time, interactive generative editing applications. The holy grails of this domain—long-form
+video generation and true real-time synthesis—remain open frontiers, demanding continued exploration.
+Looking ahead, we envision several promising directions: (i) leveraging stronger foundation models such as
+WAN [22], (ii) incorporating more efficient transformer alternatives such as linear/hybrid attention [66, 75]
+and token pruning [16, 76], (iii) adopting SSM-based VAEs for efficient and expressive video tokenisation,
+(iv) enabling video-conditioned on-device generation, (v) exploring recurrent architectures for temporal coherence, (vi) incorporating more advanced and compressive auto-encoders [77] and better representing the
+motion [78]. Just as the Ship of Theseus invites us to reflect on continuity and change, Neodragon embodies
+the evolving identity of generative systems—where each optimisation replaces a part, yet the spirit of the
+original persists. In this evolution lies the future of generative video: adaptive, modular, and ultimately
+capable of delivering seamless, real-time creative experiences.
+
+References
+[1] Tim Brooks, Bill Peebles, et al. Video generation models as world simulators. OpenAI, 2024.
+[2] Wikipedia. Film industry, 2019. Accessed August 2025.
+[3] Nico Chan and Patrick Kyle Munar. 2025 content creator economy: 71 statistics & key insights.
+Spiralytics, 2025.
+[4] Omer Bar-Tal, Hila Chefer, Omer Tov, et al. Lumiere: A space-time diffusion model for video
+generation. ACM Transactions on Graphics, 2024.
+[5] Yuxuan Ruan et al. Mm-diffusion: Learning multi-modal diffusion models for joint audio and video
+generation. In CVPR, 2023.
+
+[6] Jonathan Ho et al. Video diffusion models. arXiv preprint arXiv:2204.03458, 2022.
+[7] Zhenghao Zhang et al. Tora: Trajectory-oriented diffusion transformer for video generation. In CVPR,
+2025.
+[8] William Peebles and Saining Xie. Scalable diffusion models with transformers. arXiv preprint
+arXiv:2212.09748, 2022.
+[9] Yoav HaCohen, Nisan Chiprut, Benny Brazowski, Daniel Shalem, Dudu Moshe, Eitan Richardson,
+Eran Levin, Guy Shiran, Nir Zabari, Ori Gordon, Poriya Panet, Sapir Weissbuch, Victor Kulikov, Yaki
+Bitterman, Zeev Melumian, and Ofir Bibi. Ltx-video: Realtime video latent diffusion. arXiv preprint
+arXiv:2501.00103, 2024.
+[10] Hao Cheng et al. Videodit: Bridging image diffusion transformers for streamlined video generation.
+In ICLR, 2024.
+[11] Andrew Melnik et al. Video diffusion models: A survey. arXiv preprint arXiv:2405.03150, 2024.
+[12] Wei-Ming Thor. U-net vs transformer comparison for diffusion. https://apxml.com/courses/
+advanced-diffusion-architectures/chapter-3-transformer-diffusion-models/
+unet-vs-transformer-diffusion, 2024.
+[13] Yushu Wu, Zhixing Zhang, Yanyu Li, Yanwu Xu, Anil Kag, Yang Sui, Huseyin Coskun, Ke Ma,
+Aleksei Lebedev, Ju Hu, et al. Snapgen-v: Generating a five-second video within five seconds on a
+mobile device. In Proceedings of the Computer Vision and Pattern Recognition Conference, pages
+2479–2490, 2025.
+[14] Haitam Ben Yahia, Denis Korzhenkov, Ioannis Lelekas, Amir Ghodrati, and Amirhossein Habibian.
+Mobile video diffusion. arXiv preprint arXiv:2412.07583, 2024.
+[15] Adil Karjauv, Noor Fathima, Ioannis Lelekas, Fatih Porikli, Amir Ghodrati, and Amirhossein Habibian.
+Movie: Mobile diffusion for video editing. arXiv preprint arXiv:2412.06578, 2024.
+[16] Kumara Kahatapitiya, Adil Karjauv, Davide Abati, Fatih Porikli, Yuki M Asano, and Amirhossein
+Habibian. Object-centric diffusion for efficient video editing. In European Conference on Computer
+Vision, pages 91–108. Springer, 2024.
+[17] Yushu Wu, Yanyu Li, Anil Kag, Ivan Skorokhodov, Willi Menapace, Ke Ma, Arpit Sahni, Ju Hu, Aliaksandr Siarohin, Dhritiman Sagar, Yanzhi Wang, and Sergey Tulyakov. Taming diffusion transformer
+for real-time mobile video generation. arXiv preprint arXiv:2507.13343, 2025.
+[18] Bosung Kim, Kyuhwan Lee, Isu Jeong, Jungmin Cheon, Yeojin Lee, and Seulki Lee. On-device sora:
+Enabling training-free diffusion-based text-to-video generation for mobile devices. arXiv preprint
+arXiv:2502.04363, 2025.
+[19] Yang Jin, Zhicheng Sun, Ningyuan Li, Kun Xu, Kun Xu, Hao Jiang, Nan Zhuang, Quzhe Huang,
+Yang Song, Yadong Mu, and Zhouchen Lin. Pyramidal flow matching for efficient video generative
+modeling. 2024.
+[20] Tencent AI Lab. Hunyuan video: High-fidelity text-to-video generation with joint image-video training.
+arXiv preprint arXiv:2502.04567, 2025.
+[21] Zhuoyi Yang, Jiayan Teng, Wendi Zheng, Ming Ding, Shiyu Huang, Jiazheng Xu, Yuanming Yang,
+Wenyi Hong, Xiaohan Zhang, Guanyu Feng, et al. Cogvideox: Text-to-video diffusion models with an
+expert transformer. arXiv preprint arXiv:2408.06072, 2024.
+
+[22] Team Wan, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao, Chen-Wei Xie, Di Chen, Feiwu Yu, Haiming
+Zhao, Jianxiao Yang, Jianyuan Zeng, Jiayu Wang, Jingfeng Zhang, Jingren Zhou, Jinkai Wang, Jixuan
+Chen, Kai Zhu, Kang Zhao, Keyu Yan, Lianghua Huang, Mengyang Feng, Ningyi Zhang, Pandeng Li,
+Pingyu Wu, Ruihang Chu, Ruili Feng, Shiwei Zhang, Siyang Sun, Tao Fang, Tianxing Wang, Tianyi
+Gui, Tingyu Weng, Tong Shen, Wei Lin, Wei Wang, Wei Wang, Wenmeng Zhou, Wente Wang, Wenting
+Shen, Wenyuan Yu, Xianzhong Shi, Xiaoming Huang, Xin Xu, Yan Kou, Yangyu Lv, Yifei Li, Yijing
+Liu, Yiming Wang, Yingya Zhang, Yitong Huang, Yong Li, You Wu, Yu Liu, Yulin Pan, Yun Zheng,
+Yuntao Hong, Yupeng Shi, Yutong Feng, Zeyinzi Jiang, Zhen Han, Zhi-Fan Wu, and Ziyu Liu. Wan:
+Open and advanced large-scale video generative models. arXiv preprint arXiv:2503.20314, 2025.
+[23] Bin Lin, Yunyang Ge, Xinhua Cheng, et al. Open-sora plan: Open-source large video generation
+model. arXiv preprint arXiv:2412.00131, 2024.
+[24] Andreas Blattmann, Tim Dockhorn, Sumith Kulal, Daniel Mendelevitch, Maciej Kilian, Dominik
+Lorenz, Yam Levi, Zion English, Vikram Voleti, Adam Letts, et al. Stable video diffusion: Scaling
+latent video diffusion models to large datasets. arXiv preprint arXiv:2311.15127, 2023.
+[25] Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. Highresolution image synthesis with latent diffusion models. In Proceedings of the IEEE/CVF conference
+on computer vision and pattern recognition, pages 10684–10695, 2022.
+[26] Ali Razavi, Aaron Van den Oord, and Oriol Vinyals. Generating diverse high-fidelity images with
+vq-vae-2. Advances in neural information processing systems, 32, 2019.
+[27] Jiahui Yu, Xin Li, Jing Yu Koh, Han Zhang, Ruoming Pang, James Qin, Alexander Ku, Yuanzhong
+Xu, Jason Baldridge, and Yonghui Wu. Vector-quantized image modeling with improved vqgan. arXiv
+preprint arXiv:2110.04627, 2021.
+[28] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz
+Kaiser, and Illia Polosukhin. Attention is all you need. Advances in neural information processing
+systems, 30, 2017.
+[29] Lifu Wang, Daqing Liu, Xinchen Liu, and Xiaodong He. Scaling down text encoders of text-to-image
+diffusion models. In Proceedings of the Computer Vision and Pattern Recognition Conference, pages
+18424–18433, 2025.
+[30] Zijie J. Wang, Evan Montoya, David Munechika, Haoyang Yang, Benjamin Hoover, and Duen Horng
+Chau. DiffusionDB: A large-scale prompt gallery dataset for text-to-image generative models.
+arXiv:2210.14896 [cs], 2022.
+[31] Christoph Schuhmann, Romain Beaumont, Richard Vencu, Cade W Gordon, Ross Wightman, Mehdi
+Cherti, Theo Coombes, Aarush Katta, Clayton Mullis, Mitchell Wortsman, Patrick Schramowski,
+Srivatsa R Kundurthy, Katherine Crowson, Ludwig Schmidt, Robert Kaczmarczyk, and Jenia Jitsev.
+LAION-5b: An open large-scale dataset for training next generation image-text models. In Thirty-sixth
+Conference on Neural Information Processing Systems Datasets and Benchmarks Track, 2022.
+[32] Kaiyi Huang, Kaiyue Sun, Enze Xie, Zhenguo Li, and Xihui Liu. T2i-compbench: A comprehensive
+benchmark for open-world compositional text-to-image generation. Advances in Neural Information
+Processing Systems, 36:78723–78747, 2023.
+[33] Tsai-Shien Chen, Aliaksandr Siarohin, Willi Menapace, Ekaterina Deyneka, Hsiang-wei Chao,
+Byung Eun Jeon, Yuwei Fang, Hsin-Ying Lee, Jian Ren, Ming-Hsuan Yang, et al. Panda-70m: Captioning 70m videos with multiple cross-modality teachers. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 13320–13331, 2024.
+
+[34] Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang, Tianxing
+Wu, Qingyang Jin, Nattapol Chanpaisit, et al. Vbench: Comprehensive benchmark suite for video
+generative models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 21807–21818, 2024.
+[35] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Weizhu Chen. LoRA: Low-rank adaptation of large language models. In International Conference on
+Learning Representations, 2022.
+[36] Jian Ma, Qirong Peng, Xu Guo, Chen Chen, Haonan Lu, and Zhenyu Yang. X2i: Seamless integration of multimodal understanding into diffusion transformer via attention distillation. arXiv preprint
+arXiv:2503.06134, 2025.
+[37] Tiezheng Zhang, Yitong Li, Yu-cheng Chou, Jieneng Chen, Alan Yuille, Chen Wei, and Junfei Xiao.
+Vision-language-vision auto-encoder: Scalable knowledge distillation from diffusion models. arXiv
+preprint arXiv:2507.07104, 2025.
+[38] Yang Zhao, Yanwu Xu, Zhisheng Xiao, Haolin Jia, and Tingbo Hou. Mobilediffusion: Instant text-toimage generation on mobile devices. arXiv preprint arXiv:2311.16567, 2023.
+[39] Richard Zhang, Phillip Isola, Alexei A Efros, Eli Shechtman, and Oliver Wang. The unreasonable
+effectiveness of deep features as a perceptual metric. In Proceedings of the IEEE conference on
+computer vision and pattern recognition, pages 586–595, 2018.
+[40] Ollin Boer Bohan. Taehv:
+madebyollin/taehv, 2025.
+
+Tiny autoencoder for hunyuan video.
+
+https://github.com/
+
+[41] Jordi Pont-Tuset, Federico Perazzi, Sergi Caelles, Pablo Arbeláez, Alex Sorkine-Hornung, and Luc
+Van Gool. The 2017 davis challenge on video object segmentation. arXiv preprint arXiv:1704.00675,
+2017.
+[42] Jae Kwon and Ethan Buchman. Cosmos whitepaper. A Netw. Distrib. Ledgers, 27:1–32, 2019.
+[43] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam
+Levi, Dominik Lorenz, Axel Sauer, Frederic Boesel, Dustin Podell, Tim Dockhorn, Zion English, Kyle
+Lacey, Alex Goodwin, Yannik Marek, and Robin Rombach. Scaling rectified flow transformers for
+high-resolution image synthesis. arXiv preprint arXiv:2403.03206, 2024.
+[44] Gongfan Fang, Kunjun Li, Xinyin Ma, and Xinchao Wang. Tinyfusion: Diffusion transformers learned
+shallow. In CVPR, 2025.
+[45] Enze Xie, Junsong Chen, Yuyang Zhao, Jincheng Yu, Ligeng Zhu, Chengyue Wu, Yujun Lin, Zhekai
+Zhang, Muyang Li, Junyu Chen, Han Cai, et al. Sana 1.5: Efficient scaling of training-time and
+inference-time compute in linear diffusion transformer, 2025.
+[46] Sharath Turuvekere Sreenivas, Saurav Muralidharan, Raviraj Joshi, Marcin Chochowski, Ameya Sunil
+Mahabaleshwarkar, Gerald Shen, Jiaqi Zeng, Zijia Chen, Yoshi Suhara, Shizhe Diao, et al. Llm pruning
+and distillation in practice: The minitron approach. arXiv preprint arXiv:2408.11796, 2024.
+[47] Jonathan Ho and Tim Salimans. Classifier-free diffusion guidance. arXiv preprint arXiv:2207.12598,
+2022.
+[48] Yaron Lipman, Ricky TQ Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching for
+generative modeling. arXiv preprint arXiv:2210.02747, 2022.
+
+[49] Tianwei Yin, Michaël Gharbi, Richard Zhang, Eli Shechtman, Fredo Durand, William T Freeman,
+and Taesung Park. One-step diffusion with distribution matching distillation. In Proceedings of the
+IEEE/CVF conference on computer vision and pattern recognition, pages 6613–6623, 2024.
+[50] Tim Salimans and Jonathan Ho. Progressive distillation for fast sampling of diffusion models. In ICLR,
+2022.
+[51] Axel Sauer, Dominik Lorenz, Andreas Blattmann, and Robin Rombach. Adversarial diffusion distillation. In European Conference on Computer Vision, pages 87–103. Springer, 2024.
+[52] Zhengyang Geng, Mingyang Deng, Xingjian Bai, J Zico Kolter, and Kaiming He. Mean flows for
+one-step generative modeling. arXiv preprint arXiv:2505.13447, 2025.
+[53] Aapo Hyvärinen. Estimation of non-normalized statistical models by score matching. Journal of
+Machine Learning Research, 6:695–709, 2005.
+[54] Yang Song and Stefano Ermon. Generative modeling by estimating gradients of the data distribution.
+In Advances in Neural Information Processing Systems, volume 32, 2019.
+[55] Eric Heitz, Laurent Belcour, and Thomas Chambon. Iterative 𝛼-(de)blending: a minimalist deterministic diffusion model. In ACM SIGGRAPH 2023 Conference Proceedings, 2023.
+[56] Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight and fast: Learning to generate and
+transfer data with rectified flow. arXiv preprint arXiv:2209.03003, 2022.
+[57] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. arXiv preprint
+arXiv:2006.11239, 2020.
+[58] Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models. In International
+Conference on Learning Representations (ICLR), 2021.
+[59] Yang Song, Jascha Sohl-Dickstein, Diederik P Kingma, Abhishek Kumar, Stefano Ermon, and Ben
+Poole. Score-based generative modeling through stochastic differential equations. In International
+Conference on Learning Representations (ICLR), 2021.
+[60] Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine. Elucidating the design space of diffusionbased generative models. In Advances in Neural Information Processing Systems (NeurIPS), 2022.
+[61] Yatharth Gupta, Vishnu V. Jaddipal, Harish Prabhala, Sayak Paul, and Patrick Von Platen. Progressive
+knowledge distillation of stable diffusion xl using layer level loss, 2024.
+[62] Guillaume Berger, Manik Dhingra, Antoine Mercier, Yashesh Savani, Sunny Panchal, and Fatih Porikli.
+Quicksrnet: Plain single-image super-resolution architecture for faster inference on mobile platforms.
+In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pages 2187–
+2196, 2023.
+[63] Sangeetha Siddegowda, Marios Fournarakis, Markus Nagel, Tijmen Blankevoort, Chirag Patel, and
+Abhijit Khobare. Neural network quantization with ai model efficiency toolkit (aimet), 2022.
+[64] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen Blankevoort. Up or
+down? Adaptive rounding for post-training quantization. In Hal Daumé III and Aarti Singh, editors,
+Proceedings of the 37th International Conference on Machine Learning, volume 119 of Proceedings
+of Machine Learning Research, pages 7197–7206. PMLR, 13–18 Jul 2020.
+[65] Takashi Isobe, He Cui, Dong Zhou, Mengmeng Ge, Dong Li, and Emad Barsoum. Amd-hummingbird:
+Towards an efficient text-to-video model. arXiv preprint arXiv:2503.18559, 2025.
+
+[66] Mohsen Ghafoorian, Denis Korzhenkov, and Amirhossein Habibian. Attention surgery: An efficient
+recipe to linearize your video diffusion transformer. arXiv preprint arXiv:2509.24899, 2025.
+[67] Lifu Wang et al. Distillt5: Vision-guided knowledge distillation for efficient text encoders in diffusion
+models. In CVPR, 2025. https://github.com/LifuWang-66/DistillT5.
+[68] Z. Yang et al. Clip-kd: An empirical study of clip model distillation. arXiv preprint arXiv:2307.12732,
+2024. CVPR 2024.
+[69] Fulong Ye, Guang Liu, Xinya Wu, and Ledell Wu. Altdiffusion: A multilingual text-to-image diffusion
+model. arXiv preprint arXiv:2308.09991, 2024.
+[70] Jonathan Ho, Tim Salimans, Alexey Gritsenko, et al. Imagen video: High definition video generation
+with diffusion models. In arXiv preprint arXiv:2210.02303, 2022.
+[71] Anonymous. Lumiere: Space-time u-net for video generation. arXiv preprint arXiv:2401.12945, 2024.
+[72] Yang Zhang, Er Jin, Yanfei Dong, Ashkan Khakzar, Philip Torr, Johannes Stegmaier, and Kenji
+Kawaguchi. Effortless efficiency: Low-cost pruning of diffusion models. In ICLR, 2025.
+[73] Zhixing Zhang, Yanyu Li, Yushu Wu, Anil Kag, Ivan Skorokhodov, Willi Menapace, Aliaksandr
+Siarohin, Junli Cao, Dimitris Metaxas, Sergey Tulyakov, et al. Sf-v: Single forward video generation
+model. Advances in Neural Information Processing Systems, 37:103599–103618, 2024.
+[74] Yang Song, Chenlin Meng, and Stefano Ermon. Consistency models. arXiv preprint arXiv:2303.01469,
+2023.
+[75] Junsong Chen, Yuyang Zhao, Jincheng Yu, Ruihang Chu, Junyu Chen, Shuai Yang, Xianbang Wang,
+Yicheng Pan, Daquan Zhou, Huan Ling, et al. Sana-video: Efficient video generation with block linear
+diffusion transformer. arXiv preprint arXiv:2509.24695, 2025.
+[76] Elia Peruzzo, Adil Karjauv, Nicu Sebe, Amir Ghodrati, and Amir Habibian. Adaptor: Adaptive
+token reduction for video diffusion transformers. In Proceedings of the Computer Vision and Pattern
+Recognition Conference, pages 6365–6371, 2025.
+[77] Junyu Chen, Wenkun He, Yuchao Gu, Yuyang Zhao, Jincheng Yu, Junsong Chen, Dongyun Zou, Yujun
+Lin, Zhekai Zhang, Muyang Li, et al. Dc-videogen: Efficient video generation with deep compression
+video autoencoder. arXiv preprint arXiv:2509.25182, 2025.
+[78] Aritra Bhowmik, Denis Korzhenkov, Cees GM Snoek, Amirhossein Habibian, and Mohsen Ghafoorian. Moalign: Motion-centric representation alignment for video diffusion models. arXiv preprint
+arXiv:2510.19022, 2025.
+
+

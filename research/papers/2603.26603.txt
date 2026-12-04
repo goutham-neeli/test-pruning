@@ -1,0 +1,1952 @@
+Sustainability Is Not Linear: Quantifying
+Performance, Energy, and Privacy Trade-offs in
+On-Device Intelligence
+Eziyo Ehsani∗ , Luca Giamattei∗ , Ivano Malavolta† , Roberto Pietrantuono∗
+∗ University of Naples Federico II, Naples, Italy
+
+arXiv:2603.26603v2 [cs.SE] 20 May 2026
+
+† Vrije Universiteit Amsterdam, Amsterdam, The Netherlands
+
+may also reduce the carbon footprint associated with centralized
+data centers dedicated to generative inference [2].
+However, moving from cloud infrastructure to mobile
+hardware fundamentally changes the feasibility constraints of
+deploying these models. Smartphones operate under limited
+compute throughput, memory bandwidth, thermal headroom,
+and finite battery capacity. LLM inference is challenging in
+this setting because it combines large memory footprints,
+required to store multi-billion-parameter model weights and
+the growing KV cache, with sustained compute demand during
+autoregressive decoding. This token generation phase is heavily
+memory-bound, meaning that the speed of data transfer
+between RAM and the processor often limits performance
+more than raw computational capacity [3]. The gap between
+processor speed and memory bandwidth makes transferring
+multi-billion-parameter matrices for each generated token a
+major hardware bottleneck [4]. As a result, a model that is
+accurate but drains the battery or triggers thermal throttling can
+become impractical for deployment, regardless of its generative
+quality or theoretical capabilities.
+Understanding these trade-offs requires reliable energy
+profiling, yet accurate power measurement on consumer devices
+remains difficult. Traditional approaches rely on external power
+monitors, such as the Monsoon hardware power monitor [5],
+which provide high-fidelity electrical measurements directly
+from the power source. However, these techniques typically
+require invasive hardware modifications, such as bypassing the
+internal battery, and are therefore not well aligned with evaluI. I NTRODUCTION
+ating intact consumer phones under realistic usage conditions.
+Large Language Models (LLMs) are increasingly being inte- Conversely, software-only estimators based on CPU frequency
+grated into interactive systems that must operate under latency, states are easier to deploy but can be unreliable for longprivacy, and availability constraints. This trend has increased running LLM workloads. Processor frequency is influenced
+interest in edge AI, where inference is executed directly on end- by thermal throttling, operating system power-management
+user devices such as smartphones, wearables, and embedded policies, and background system activity, meaning that static
+systems. For many applications, local execution is not only power models can lose accuracy as the device heats up [6].
+desirable but necessary. Edge inference becomes relevant when As modern mobile operating systems continuously adjust
+network connectivity is unreliable or unavailable, when user voltage and frequency to prevent hardware damage, relying
+data is privacy-sensitive and cannot be transmitted to external only on software heuristics can lead to estimation errors
+cloud servers, or when responses must be delivered with low during sustained inference sessions [7]. Consequently, many
+latency to support interactive use. Furthermore, offloading studies evaluate latency or compression techniques in isolation,
+computation to the edge can reduce cloud infrastructure costs leaving the joint relationship between energy consumption,
+and server-side energy consumption by distributing computation memory feasibility, performance, and generation quality
+across decentralized consumer devices [1]. This decentralization under-explored on mobile hardware.
+
+Abstract—The migration of Large Language Models (LLMs)
+from cloud clusters to edge devices promises enhanced privacy
+and offline accessibility, but this transition encounters a harsh
+reality: the physical constraints of mobile batteries, thermal
+limits, and, most importantly, memory constraints. To navigate
+this landscape, we constructed a replicable and reproducible
+experimental pipeline to profile the complex interplay between
+energy consumption, latency, and quality of LLMs on mobile
+devices.
+We harness this pipeline to conduct an empirical case study on
+a flagship Android device, capturing granular metrics across eight
+LLMs ranging from 0.5B to 9B parameters without requiring
+root access, ensuring our findings reflect realistic user conditions.
+The findings highlight the trade-offs between generation quality,
+performance, power and resource consumption, revealing which
+LLMs offer the best balance across metrics and under different
+conditions. Besides, we uncovered a counter-intuitive quantizationenergy paradox: while modern importance-aware quantization
+successfully reduces memory footprints to fit larger models into
+RAM, we found it yields negligible energy savings compared to
+standard mixed-precision methods. This proves that for battery
+life, the architecture of the model, not its quantization scheme, is
+the decisive factor. We further identified that Mixture-of-Experts
+(MoE) architectures defy the standard size-energy trend, offering
+the storage capacity of a 7B model while maintaining the lower
+energy profile of a 1B to 2B model. Finally, an analysis of
+these multi-objective trade-offs reveals a pragmatic sweet spot of
+mid-sized models, such as Qwen2.5-3B, that effectively balance
+response quality with sustainable energy consumption.
+Index Terms—Large Language Models, Edge AI, Quantization,
+Edge Computing, llama.cpp
+
+In this paper, we address this gap by proposing a reproducible, non-intrusive measurement pipeline that estimates
+workload-attributable energy directly from native system APIs,
+while preserving realistic device behavior. We then use this
+pipeline to conduct an empirical case study evaluating ondevice LLM inference on an unrooted flagship Android device,
+the Samsung Galaxy S25 Ultra. Using llama.cpp as the
+execution runtime [8], we benchmark eight open-source LLMs
+spanning 0.5B to 9B parameters. The selection includes
+both dense architectures and sparse Mixture-of-Experts (MoE)
+architectures. We evaluate these models under two 4-bit
+quantization schemes: the mixed-precision Q4_K_M format
+and the importance-aware IQ4_XS format. We evaluate each
+hardware-software configuration across multiple dimensions,
+including prefill speed, generation speed, overall latency, and
+Time to First Token (TTFT). We also measure resource usage
+through peak memory footprints, evaluate energy efficiency via
+total Joules and Joules per token, and assess output quality
+using both reference-based evaluation with BERTScore [9] and
+reference-free evaluation with G-Eval [10]. The case study
+addressed the following questions:
+Û RQ1 . Is on-device LLM inference practically feasible on
+a flagship smartphone?
+This RQ examines the feasibility of on-device LLM inference
+in a high-end smartphone setting, considering RAM capacity,
+thermal limits, battery capacity, and latency. The objective is to
+determine whether, on the evaluated device, local execution of
+models ranging from 0.5B to 9B parameters can move beyond
+technical feasibility and achieve practical usability without
+hardware failure, severe thermal throttling, or excessive
+user friction.
+Û RQ2 . To what extent does quantization matter for ondevice LLMs?
+RQ2 examines the effect of different compression algorithms
+on mobile hardware. We investigate whether importance-aware
+formats translate into energy savings and latency reductions. By
+contrasting standard mixed-precision methods with codebookbased quantization, the analysis evaluates whether runtime
+weight reconstruction introduces processing overhead that
+offsets theoretical efficiency benefits.
+
+ Contributions to Sustainable Edge Intelligence
+• We provide a methodology for reproducible and replica-
+
+ble energy, performance, resource usage, and quality
+profiling of LLMs on unrooted Android systems, delivering an automated pipeline requiring no rooting or hardware
+modification.a
+• We conduct a joint quality and efficiency analysis through
+an empirical case study on a flagship Android device.
+This analysis investigates the trade-offs among energy,
+speed, resource consumption, and generation quality. It also
+examines how reference-based metrics can misrepresent
+extractive generation behavior and shows how referencefree evaluation protocols complement them by better
+capturing summary quality.
+• We provide a quantization and architecture trade-off
+characterization across model sizes and architectures,
+contrasting dense models with Mixture-of-Experts and
+directly comparing the Q4_K_M and IQ4_XS quantization
+paradigms in terms of latency, energy, and peak memory
+demands.
+a For the sake of Open Science, we provide a replication package including
+the experimental pipeline, raw measurement data, analysis scripts, and
+complete results, available at: https://github.com/eziyoo/LLMs-on-Devices.
+
+Overall, these empirical evaluations provide practical implications for sustainable edge deployment. By analyzing the
+interplay between compression, architecture, and hardware
+constraints, we provide software engineers and researchers
+with guidelines for balancing model scale and quantization
+strategies against battery and thermal constraints on consumer
+mobile devices.
+II. R ELATED W ORK
+This section reviews work related to sustainable on-device
+LLM inference. We organize the discussion around five themes:
+energy efficiency in NLP and deployment strategies, model
+quantization, on-device inference systems, mobile energy
+measurement, and automated experimentation.
+A. Energy Efficiency in NLP and Deployment Strategies
+
+Empirical work on sustainable NLP has examined both
+model-side efficiency techniques and system-side deployment
+choices. The Green AI movement, introduced by Schwartz et
+al. [11], advocated for reporting efficiency metrics alongside
+accuracy during training and inference. Strubell et al. [12]
+Û RQ3 . How do different model sizes and foundational
+highlighted the carbon footprint associated with training and
+architectures affect performance on mobile hardware?
+deploying dense Transformer models, motivating research on
+RQ3 examines how different LLMs perform and how model efficient inference beyond data centers. The computational cost
+size and architecture affect mobile inference during decoding. of Transformer architectures makes energy efficiency a key
+The analysis evaluates how parameter count increases memory requirement for deployment outside cloud environments. Yuan
+traffic and whether sparse architectures, specifically Mixture- et al. [13] studied Knowledge Distillation as a way to reduce
+of-Experts, can decouple active compute from total pa- inference cost at the architectural level. By comparing large
+rameter capacity, thereby changing the expected relationship Transformer models, such as BERT and GPT-2 style architecbetween model size, performance, and energy cost on resource- tures, against distilled variants, they showed that transferring
+constrained devices.
+representations from a large teacher to a compact student
+The paper makes three primary contributions:
+changes the execution profile. They reported that distillation
+
+can reduce energy consumption while improving inference time, low-latency interaction. Early edge inference relied mainly
+showing that it is an effective method for lowering compute on small models or aggressive compression that reduced model
+demand without specialized hardware accelerators.
+capability. More recent runtimes, such as llama.cpp [8],
+Other studies focus on where inference executes. The choice and cross-platform compilation frameworks, such as Apache
+between cloud-based and edge-based execution involves trade- TVM [20], have shown that quantized multi-billion-parameter
+offs between network transmission costs and local computation models can run on consumer devices.
+Benchmarking studies have started to characterize this setting.
+costs. Nguyen et al. [14] compared client-side energy usage
+when fetching LLM-generated content from a remote server Laskaridis et al. [21] measured throughput and latency across
+versus generating equivalent text on-device. Across multiple mobile CPUs and NPUs, emphasizing hardware bottlenecks
+LMs and content lengths, they found remote fetching to be such as limited memory bandwidth and the sequential nature
+more energy-efficient for the client device in most scenarios. of autoregressive decoding. Algorithmic improvements such
+They attributed this energy gap mainly to the high compute cost as FlashAttention by Dao et al. [22] show that input-outputof local autoregressive generation and the correlation between aware inference can reduce memory reads and writes, although
+execution time and total energy consumption on mobile systems. integrating these optimizations into quantized mobile CPU
+This highlights a tension in edge AI: local execution supports kernels remains a systems challenge. While prior work estabprivacy and offline availability, but it increases the local power lishes technical feasibility and characterizes generation speed,
+physical energy consumption is often treated as secondary or
+burden.
+approximated through software estimators. In addition, sparse
+B. Model Quantization for LLMs
+architectures such as Mixture-of-Experts introduce a different
+Running large language models locally is attractive for compute-memory trade-off: they reduce active compute by
+privacy and data sovereignty, but edge deployment is limited routing tokens to selected subnetworks, but require all experts
+by memory, computation, and energy constraints. Abstreiter et to remain resident in memory. This architectural paradigm
+al. [15] evaluated the feasibility of local generative inference on remains under-explored under mobile execution constraints.
+single-board computers using a short-story summarization task.
+They found that while quantization reduces memory overhead, D. Mobile Energy Measurement
+Accurate and reproducible energy measurement on commerresource bottlenecks still affect the on-device user experience.
+Sustained local generation led to noticeable latency, hardware cial smartphones is difficult because of restricted telemetry
+overheating, and high energy consumption, highlighting the access, thermal dynamics, and background operating system
+need for efficiency techniques that improve usability rather activity. Foundational studies such as Carroll and Heiser [23]
+showed that component-level power draw is non-linear and
+than only demonstrating technical feasibility.
+Post-training quantization has become a main enabler of context-dependent. External power monitors, such as the
+on-device LLM deployment. By reducing model weights Monsoon hardware power monitor [5], are often treated as the
+from 16-bit floating-point representations to 8-bit or 4-bit measurement reference because they capture electrical power
+integer formats, quantization mitigates the memory-bandwidth directly at the source with high temporal resolution. However,
+bottleneck that dominates generation. Approaches such as they typically require disassembling the device, bypassing the
+SmoothQuant [16] and GPTQ by Frantar et al. [17] allow internal battery, and using invasive hardware setups. This makes
+multi-billion-parameter models to fit within the memory them difficult to apply in consumer-device studies and can
+budgets of mobile SoCs. Dettmers et al. [18] showed that alter the thermal behavior of the phone, making the setting
+managing activation outliers is important for preventing quality less representative of real-world conditions.
+Software-only approaches estimate energy indirectly by
+degradation at low precision, further complicating deployment.
+More recently, importance-aware methods such as Activation- tracking CPU frequency states and using pre-computed deaware Weight Quantization [19] protect a small subset of vice power models. While scalable, these estimators can be
+sensitive weights using activation statistics from calibration inaccurate for long-running and variable workloads such as
+datasets to reduce quantization error at low bit widths. How- LLM inference. Pathak et al. [24] highlighted the difficulty
+ever, most quantization studies emphasize memory footprint of software-based energy accounting, noting that hidden
+reductions and zero-shot accuracy metrics. The physical effects system-call overheads and hardware tail-states can confound
+of different quantization layouts on mobile CPUs, especially power models. During extended generation tasks, thermal
+sustained energy consumption and decoding latency, are less throttling alters the relationship between frequency and power,
+well characterized. This is particularly relevant for codebook while leakage current increases with processor temperature,
+and indirection-based formats such as IQ4_XS, which require causing static software estimators to diverge from physical
+additional memory lookups and runtime reconstruction during measurements. Recent research has therefore explored native
+on-device APIs, such as Android BatteryManager [25], to
+inference.
+log voltage and current non-intrusively. This approach preserves
+C. On-Device and Edge LLM Inference Systems
+realistic device behavior, but requires careful experimental
+The migration of LLM inference from cloud to edge devices controls, including background process isolation, consistent
+has accelerated due to privacy concerns and the need for screen state management, and repeated runs.
+
+E. Automated Experimentation and Measurement
+
+TABLE I
+E VALUATED MODELS AND ARCHITECTURES .
+
+Ensuring reproducibility is a long-standing challenge in
+empirical mobile systems and software engineering research.
+Model
+Params (B) Arch
+Format
+Ref
+Green software engineering, pioneered by Hindle et al. [26],
+Qwen2-0 5B
+0.494
+Dense
+GGUF
+[35]
+established the need for automated profiling to reveal the
+Qwen2.5-1.5B
+1.5
+Dense
+GGUF
+[36]
+energy behavior of software execution. Mobile operating
+Phi-2
+2.78
+Dense
+GGUF
+[37]
+systems are dynamic, and small environmental variations can
+Qwen2.5-3B
+3.086
+Dense
+GGUF
+[36]
+affect performance profiling. Orchestration frameworks such as
+OLMoE-1B-7B-0125
+6.919
+MoE
+GGUF
+[38]
+Android Runner [27] and Experiment Runner [28] address this
+Qwen2.5-7B
+7.616
+Dense
+GGUF
+[36]
+by automating experiment execution and standardizing data
+Meta-Llama-3.1-8B
+8.03
+Dense
+GGUF
+[39]
+collection. Android Runner targets Android applications and
+Gemma-2-9B
+9.0
+Dense
+GGUF
+[40]
+supports declarative experiment definitions, enabling consistent
+setup and teardown. Experiment Runner generalizes this approach into a platform-agnostic Python framework emphasizing
+selection includes both standard dense Transformer models and
+automation, artifact persistence, and crash recovery.
+Both orchestration systems adopt plugin architectures to in- a sparse Mixture-of-Experts model.
+Candidate models were selected based on their rankings in
+tegrate profilers and measurement tools. For example, Android
+the
+Hugging Face Open LLM Leaderboard [32]. To obtain
+Runner supports mobile-oriented profilers such as Monsoon [5]
+coverage
+across varying computational scales, we selected the
+and Trepn [29], while Experiment Runner is integrated with
+highest-ranked
+model within each approximate one billion
+software-based carbon and energy estimators such as CodeCarparameter
+band
+up
+to the 9B limit. We prioritized instructionbon [30] and EnergiBridge [31]. These frameworks motivate the
+tuned
+base
+variants
+rather than task-specific fine-tunes.
+controls used in our pipeline, including automated initialization,
+Instruction-tuned
+models
+are trained to follow human directions
+repeated execution, workload isolation, thermal cool-down
+and
+engage
+in
+dialogue
+[33],
+[34], making them representative
+periods, and structured artifact collection.
+of
+general-purpose
+on-device
+digital assistants. Models falling
+Positioning of this work. Building on these lines of research,
+within
+the
+4B
+to
+6B
+parameter
+range were excluded because the
+our study provides a joint evaluation of energy consumption,
+publicly
+available
+candidates
+in this band were lower-ranked
+performance, resource usage, and output quality for on-device
+in
+benchmark
+quality
+than
+several
+smaller models, making
+LLM inference. We measure prefill and generation speed,
+them
+less
+informative
+for
+a
+systematic,
+size-based empirical
+time to first token, end-to-end latency, peak memory, energy
+comparison.
+Table
+I
+lists
+all
+evaluated
+models
+along with their
+consumption, and linguistic output quality across multiple
+architectural
+specifications.
+model scales and architectures. We also isolate the effects
+All selected models were executed using the
+of compression by comparing a standard mixed-precision
+llama.cpp
+[8] inference engine, an optimized framework
+4-bit quantization scheme with an importance-aware 4-bit
+designed
+for
+resource-constrained edge environments. A
+scheme, showing the practical limits of algorithmic efficiency
+standard
+7B
+parameter
+model stored in 16-bit floating-point
+optimizations on mobile hardware.
+precision requires over 14 gigabytes of memory, which
+III. M ETHODOLOGY
+exceeds the RAM available to user-space applications on
+This section describes the experimental design used to most flagship smartphones [41]. Therefore, we quantized each
+profile on-device large language model inference in an Android model using the llama-quantize [42] utility into two
+environment. We detail the selected models and quantization widely used 4-bit formats supported by the GGUF ecosystem.
+The first format evaluated is Q4_K_M, a block-wise mixedschemes, the hardware and software configurations, the execution pipeline and reproducibility controls, the energy mea- precision post-training quantization approach. Prior research
+surement and post-processing procedures, and the evaluation shows that uniform quantization below 4 bits in blockmetrics used to quantify system performance and generation wise methods can lead to substantial degradation in model
+quality and increased perplexity, whereas exceeding 6 bits
+quality.
+increases memory usage beyond feasible smartphone RAM
+A. Models and Quantization
+capacities [21], [43]. The Q4_K_M scheme provides a practical
+To capture realistic mobile trade-offs across the current open- architectural balance by preserving the most sensitive parts of
+source ecosystem, we evaluated a diverse set of instruction- the neural network, especially attention layers and feed-forward
+tuned large language models spanning a parameter scale from network components, at higher 6-bit precision. At the same
+0.5B to 9B. This range was selected because models smaller time, it compresses less sensitive and redundant weights to
+than half a billion parameters often lack the reasoning capacity 4-bit precision. This hybrid strategy maintains overall model
+required for meaningful human assistance, whereas models quality and semantic reasoning capabilities while keeping the
+exceeding 9B parameters typically surpass the unified memory memory footprint low enough for on-device deployment.
+limits of contemporary mobile devices, leading to out-ofThe second format evaluated is IQ4_XS, an importancememory errors or reliance on slow storage swap space. Our aware quantization method inspired by activation-aware weight
+
+quantization techniques. Foundational research in this area [19] automated run-to-run reproducibility suitable for empirical
+shows that protecting a small fraction of salient weights, some- software engineering research.
+times as little as one percent of the total parameter count, can
+The testing system comprises three main components. The
+reduce quantization error while still achieving high compression host controller is a dedicated MacBook Air M4 that executes
+ratios. This quantization process begins with calibration data the Experiment-Runner [28] orchestration framework. This
+that is statistically similar to the original training distribution of controller defines experiments, deploys artifacts to the device,
+the model. This data is passed through the network to calculate starts and stops hardware measurements, and collects telemetry
+activation statistics, estimate importance metrics, and form logs. The target device and active inference engine is a Samsung
+a sensitivity map of the model weights. Instead of simply Galaxy S25 Ultra running the Android 16 operating system.
+rounding weights to nearest fixed values, IQ4_XS employs
+We selected this device for three reasons. First, it is
+a codebook-based approach. The most important weights representative of high-end Android hardware, making our
+are assigned discrete values closely matching their original findings relevant to the current class of flagship consumer
+continuous representations to minimize accuracy loss, while smartphones. Second, during preliminary testing, the evaluated
+less important weights undergo more aggressive compression. LLMs failed to run reliably on mid- and low-end devices
+The model stores pointer indices directing to entries in a shared due to insufficient RAM and thermal headroom, confirming
+numerical codebook, which the device runtime references and that a high-end device is required for this parameter range.
+reconstructs dynamically during inference. This methodology Third, the larger unified memory of a flagship device allowed
+allocates precision where it is most needed and reduces the us to evaluate a broader set of models – from 0.5B to 9B
+resident memory footprint. Figures 1 and 2 illustrate the parameters – without triggering out-of-memory terminations,
+structural differences between these two quantization strategies. enabling a more complete comparison. This device executes
+the llama.cpp binary for CPU-only inference, allocating up
+to 8 processing threads to use the heterogeneous multi-core
+architecture of the mobile processor. Finally, the communication interface handles automated device control via Wireless
+Android Debug Bridge (ADB) [44]. This wireless protocol is
+necessary for power profiling, as a physical USB connection
+would introduce charging currents from the host machine and
+corrupt discharge-based energy measurements recorded by
+the device.
+C. Execution Pipeline and Reproducibility Controls
+
+Fig. 1. Q4_K_M: block-wise mixed precision with higher precision for more
+sensitive components.
+
+Fig. 2. IQ4_XS: importance-aware 4-bit quantization using calibration data
+and codebook-based reconstruction.
+
+B. Experimental Setup and Orchestration
+We designed the evaluation framework to reflect a realistic,
+unrooted consumer smartphone setting while maintaining
+
+We structured the methodology as a controlled pipeline
+consisting of a one-time global setup phase, a repeated
+experimental run loop, and a final environmental restoration
+phase (Fig. 3). This design ensures measurement isolation
+across consecutive runs and mitigates environmental confounds,
+such as background OS activity and thermal carry-over from
+previous computations.
+Pre-experiment configuration: Before collecting empirical
+data, we standardize the device state during the one-time setup
+phase. We first define a global configuration table specifying
+the model name, the targeted task type, and 30 repetitions to
+support statistically stable results. The smartphone screen is
+programmatically kept on and locked at minimum brightness.
+This is required because allowing the display to turn off triggers
+Android OS idling behaviors that reduce CPU clock frequencies
+and limit processing throughput to save battery [45], thereby
+skewing latency and energy metrics. Furthermore, background
+activities, such as periodic Google Play services, automated bug
+reporting, and application maintenance tasks, are isolated. This
+prevents unrelated CPU usage spikes and secondary battery
+drains from interfering with our baseline measurements. Finally,
+we clear the system logcat to establish a clean logging
+environment.
+Model deployment and warm-up: We automatically push all
+required LLM files and the llama.cpp execution engine
+
+to the local device storage. An initial warm-up phase is
+then executed. This preliminary inference run prepares device
+memory, populates system caches, stabilizes CPU frequency
+scaling governors, and reduces the impact of cold-start penalties
+on power behavior.
+Experimental loop: Following the one-time global setup,
+the orchestration framework enters an execution loop for each
+defined iteration. Run-level log isolation is enforced by clearing
+the logcat buffer again at the start of each run. If system logs
+were only cleared at the beginning of the experiment, previous
+run data would accumulate, making it difficult to parse, separate,
+and analyze individual trials without data contamination. The
+on-device battery logger is then initialized with a sampling
+rate of 100 milliseconds. This is followed by a spin-up period
+of one to two seconds, which allows the monitoring system to
+stabilize its telemetry reporting before inference begins.
+During the interaction stage, the language model is invoked
+using model-specific instruction templates. This is necessary
+because each model has been fine-tuned on different datasets
+and expects a specific prompt structure to function properly.
+The generated textual outputs are written to the local storage
+of the device. To keep each run isolated from the next, the host
+machine pulls these output files over the wireless network and
+deletes them from the smartphone. Without this cleanup step,
+leftover text files and KV cache artifacts could consume device
+storage, potentially interfering with filesystem performance and
+subsequent telemetry analysis.
+Post-run collection and restoration: Once generation concludes, the battery logger and active system profilers are
+terminated. All recorded time-series logs containing device
+temperature, current, voltage, and synchronized timestamps are
+pulled back to the host controller. In the final data population
+stage, raw performance metrics and textual responses are
+consolidated into a structured CSV file for downstream evaluation. After all scheduled runs complete, an after-experiment
+phase restores the smartphone to its normal operating state
+by terminating lingering monitoring services, clearing residual
+experiment logs, and resetting the screen timeout and system
+configurations to their original defaults.
+Reproducibility parameters. We fixed decoding and runtime
+parameters to ensure comparability across trials. The maximum
+output generation length is bounded to 100 tokens, as variable
+generation lengths would skew total energy measurements and
+make cross-model comparisons invalid. The context window
+size is set to 512 tokens, generation temperature is fixed at 0 to
+force deterministic greedy decoding, and the inference process
+uses 8 CPU threads. To manage thermal dynamics and prevent
+heat accumulation, a 200-second cool-down period is enforced
+between runs, allowing the passive cooling of the smartphone
+chassis to return the processor to a baseline temperature.
+Furthermore, the internal battery range is maintained between
+80 percent and 100 percent charge, evaluating one model per
+testing round. This prevents voltage drops that occur at lower
+charge levels, such as the shift from 4.4 V at full charge to lower
+thresholds, ensuring models are evaluated under comparable
+electrical conditions. The input prompt text is fixed, though
+
+Phase 1: One-Time Setup
+Configure experiment
+Screen on
+Background isolation
+Deploy & Warm-up
+
+1) Start Run
+Clear logcat
+2) Start Measurement
+Start logger (100ms)
++ 2s spin-up
+3) Run Inference
+llama.cpp (local output)
+4) Stop Measurement
+Stop logger
+
+next run
+
+5) Collect & Cleanup
+Pull logs/outputs
+Delete device artifacts
+6) Cool-Down
+200s pause
+
+Fig. 3. Controlled execution pipeline. Setup is executed once; measurement and
+inference are repeated per run with run-level isolation and thermal management.
+
+the exact token count varies between 93 and 119 tokens across
+models due to vocabulary and tokenizer differences.
+D. Energy Measurement and Post-Processing
+Accurate power profiling on consumer smartphones presents
+methodological challenges due to restricted telemetry access
+and tightly integrated hardware. Three paradigms exist, each
+with trade-offs between measurement fidelity and realistic device behavior. External hardware monitors such as Monsoon [5]
+offer circuit-level precision but require invasive battery bypass,
+altering the device’s thermal characteristics and undermining
+realistic operating conditions. ADB-based extraction is less
+invasive but blocked by kernel-level security policies on modern
+Android devices, making it impractical without root access [46].
+We intentionally avoided rooting to preserve realistic stock
+software conditions.
+To overcome these limitations, we adopted an on-device
+background monitoring application leveraging the native Android BatteryManager API [25], [47]. We developed a dedicated
+logging service installed directly on the target smartphone as a
+standard internal application; the Android security framework
+permits this telemetry without requiring root access. During the
+execution pipeline, the orchestration framework triggers this
+application to measure energy consumption alongside inference.
+This method preserves realistic deployment conditions. This
+application periodically logs battery voltage, current, temperature, and Unix timestamps at a 100-millisecond sampling
+interval. A brief spin-up period of one to two seconds allows
+the monitor to stabilize before inference begins. Logs are
+retrieved by the host controller after each run completes to
+avoid interfering with the measurement window (Fig. 4).
+
+provides a robust evaluation of semantic quality, particularly for
+summarization tasks where vocabulary and sentence structure
+may vary while the underlying meaning remains consistent.
+However, during evaluation, we observed a recurring limitation of reference-based metrics when applied across diverse
+model sizes. Smaller models frequently achieved higher semantic similarity scores than larger counterparts, even when human
+inspection revealed summaries of lower quality and readability.
+This occurred because smaller models tended to copy large,
+contiguous portions of the source text with limited restructuring
+or abstraction. Because BERTScore measures semantic similarFig. 4. Measurement workflow. A user-space monitoring app logs voltage,
+current, and temperature at fixed intervals while llama.cpp runs on-device. ity, outputs that closely resemble the original source text can
+receive high scores. In contrast, larger models were more likely
+Logs are pulled to the host after each run.
+to paraphrase, logically restructure sentences, and produce more
+natural summaries. Although these outputs were often better
+Following data collection, we isolate the energy attributable in readability and abstraction, they occasionally received lower
+to the language model. Instantaneous gross power is computed BERTScore values because they diverged from the wording of
+by multiplying the sampled voltage and current at each time the reference material. This revealed that the metric favored
+step. Because an idle smartphone draws background power, extractive behavior over abstractive summarization, biasing the
+we perform a baseline subtraction. We recorded the device evaluation toward less capable models [48]. Consequently,
+in an idle state for two hours under matched environmental to address this metric bias, we relied on reference-free
+conditions, with the screen on at minimum brightness and qualitative evaluation to capture coherence, faithfulness, and
+no foreground workload, and subtract the mean baseline overall summary quality beyond surface-level similarity. We
+power Pbaseline from the gross signal to isolate net inference implemented an LLM-based judging mechanism inspired by
+power. Finally, total energy per run is computed by integrating the G-Eval method [10]. In this setup, a capable language
+net power using trapezoidal integration. With N samples at model independently assesses the quality of each generated
+timestamps {tn }, the total Joules consumed are:
+response according to predefined criteria without relying on
+a gold reference. The evaluation pipeline scores generated
+N
+−1
+X
+Pnet (tn ) + Pnet (tn+1 )
+responses based on faithfulness, to ensure the summary reflects
+E=
+· (tn+1 − tn ).
+2
+the factual source content; relevance, to confirm the response
+n=0
+focuses on critical information rather than trivial details; and
+E. Evaluation Metrics
+coherence, to verify that the text is logically structured and
+We report results across multiple dimensions, including flows naturally. These dimensions are combined into an overall
+hardware performance, resource usage, energy efficiency, and quality score reported as the final evaluation metric [10].
+semantic output quality.
+We statistically analyze per-run measurements based on the
+Performance metrics include prefill speed measured in tokens 30 repetitions recorded per condition. Normality across the
+per second, which represents prompt processing throughput. dataset is assessed using the Shapiro-Wilk test. Because power
+Because prefill processes the input sequence in parallel, it profiling and latency distributions on mobile operating systems
+primarily reflects the computational capacity of the device. are consistently non-normal, we employ non-parametric tests.
+We also measure generation speed in tokens per second We use the Friedman test for omnibus comparisons across all
+for autoregressive decoding throughput. Because decoding is models, and paired Wilcoxon signed-rank tests combined with
+sequential, it is strongly bound by the memory bandwidth the Holm-Bonferroni correction for post-hoc multi-model and
+of the device. Additionally, we track Time to First Token to quantization rankings.
+measure startup latency until the initial token appears, and
+end-to-end latency for the combined duration of the prefill and
+IV. R ESULTS
+generation phases. Efficiency metrics comprise total integrated
+energy measured in Joules, energy consumed per generated
+To make the connection between the empirical results and
+token, and peak memory measured in gigabytes, encompassing the research questions explicit, we organize the findings as
+model weights, the dynamic KV cache, and runtime buffers.
+follows. Section IV-A addresses RQ1 by examining whether
+Output quality is assessed through two complementary on-device LLM deployment is practically feasible in terms
+tracks using both reference-based and reference-free evalu- of throughput, latency, energy consumption, and user-facing
+ation methodologies. For reference-based evaluation, we use responsiveness. Section IV-B addresses RQ2 by isolating the
+BERTScore [9]. Instead of relying on exact word overlap effects of the two 4-bit quantization formats on memory, speed,
+metrics, BERTScore uses contextual embeddings to measure latency, and energy. Section IV-C addresses RQ3 by analyzing
+semantic similarity between the generated response of a model how model scale and architecture, including dense and Mixtureand a human-authored gold-standard reference summary. This of-Experts models, affect performance and efficiency on mobile
+
+hardware. Section IV-D summarizes the practical deployment
+implications emerging from the three research questions.
+As for the statistical analysis, we first assess the assumption
+of normality for all five key performance and efficiency metrics
+using the Shapiro-Wilk test, detailed in Table II. As anticipated
+in Section III, the p-value is significantly less than the 0.05 for
+every evaluated metric, rejecting the null hypothesis of normally
+distributed samples. Consequently, we rely exclusively on nonparametric tests for all subsequent analyses.
+TABLE II
+S HAPIRO –W ILK TEST RESULTS .
+
+Metric
+Generation Speed
+Energy Consumption
+Memory Usage
+Latency
+Time to First Token
+
+W-Statistic
+0.7375
+0.8800
+0.8885
+0.8540
+0.8574
+
+p-value
+3.1716e-19
+7.7721e-13
+2.6160e-12
+2.6560e-14
+4.0479e-14
+
+A. RQ1: Feasibility of Efficient On-Device LLM Deployment
+
+requires loading the entirety of the model weights from the
+system RAM into the limited L1 and L2 caches of the mobile
+CPU, creating a severe memory bandwidth bottleneck that
+mobile systems, constrained by low-power LPDDR memory
+interfaces, are poorly equipped to handle [52].
+2) Latency: Figure 6 visualizes the total inference latency,
+decomposed into the initial prefill time and the subsequent
+generation time. Each bar represents the median end-to-end
+latency required to produce a sequence of up to 100 output
+tokens.
+Latency breakdown and user experience: Absolute latency
+increases substantially and non-linearly with model size. The
+graphical breakdown illustrates that the autoregressive generation phase dominates the total latency budget, especially for the
+larger models, which aligns with the sequential, memory-bound
+nature of the decoding process. This has direct implications
+for practical human deployment. Established guidelines in
+human-computer interaction dictate that interaction latencies
+exceeding 200 milliseconds rapidly become perceptible to
+human users, and systemic delays extending beyond two to
+three seconds disrupt natural conversational flow and cause
+cognitive friction [53], [54]. As results demonstrate, several of
+the larger models, such as the 8B and 9B variants, exhibit endto-end latencies extending well beyond 10 seconds per query.
+Consequently, while these models are technically feasible to
+execute on an unrooted mobile device, they are practically
+unusable for real-time, interactive digital assistant applications where immediate responsiveness is the paramount design
+requirement.
+
+1) Throughput: We measure performance across two distinct operational phases of LLM inference: prompt processing
+throughput, referred to as the prefill phase, and autoregressive
+decoding throughput, referred to as the generation phase.
+Figure 5 demonstrates a large and consistent performance
+separation between these two computational phases across all
+evaluated neural architectures and both quantization schemes.
+Prefill versus generation dynamics: Across all hardware and
+3) Total Energy and Practical Usability: Beyond raw
+software configurations, prefill throughput exceeds generation
+execution
+speed, practical feasibility on mobile hardware also
+throughput. This discrepancy is deeply rooted in the underlying
+depends
+on
+the energy required to complete an inference request.
+mathematics of the Transformer architecture. The prefill
+A
+model
+that
+can technically run on the device may still
+phase processes the entire input sequence simultaneously,
+be
+unsuitable
+for
+real-world deployment if each interaction
+allowing the inference engine to utilize optimized, parallel
+consumes
+excessive
+battery or if the required computation
+matrix-matrix multiplications to efficiently populate the initial
+increases
+heat
+and
+trigger
+throttling. The latency analysis is
+Key-Value cache [49]. In contrast, the generation phase is
+complemented
+with
+total
+energy
+consumption and energy-perinherently sequential. Each newly generated token depends
+token
+measurements.
+on all previously generated tokens, forcing the system to
+Hereafter, we evaluate both the initial startup energy cost,
+rely on memory-bound matrix-vector multiplications. This
+which
+is closely correlated with Time to First Token, and
+sequential dependency prevents parallel execution across the
+the
+sustained
+energy efficiency, quantified as physical Joules
+sequence length, pushing the processor into the memory wall,
+consumed
+per
+generated token. Figure 7 maps the relationship
+a phenomenon where the speed of data transfer from RAM
+between
+initial
+latency and sustained energy cost across the
+dictates performance rather than the arithmetic speed of the
+entire
+spectrum
+of models and both quantization schemes.
+CPU [50]. This increases the end-to-end runtime and establishes
+the generation phase as the dominant bottleneck and the primary
+Larger neural architectures exhibit both higher startup latencontributor to total inference time for any moderately long cies and elevated energy costs per token. For example, the Metaoutput sequence.
+Llama-3.1-8B configuration demonstrates severe startup latency
+Scaling with model size: As anticipated by theoretical and high energy cost per token when compared to the smaller
+computational complexity bounds and established scaling models. Similarly, the Gemma-2-9B model exhibits energy
+laws [51], smaller models consistently achieve much higher costs that are consistent with its computational complexity,
+throughput, while larger multi-billion parameter models execute parameter count, and memory bandwidth demands. In contrast,
+slower under both 4-bit quantization formats. This downward the smaller models, notably Qwen2-0.5B, manage to produce
+trend directly reflects the increased compute requirements and the first token almost instantaneously and consume a fraction of
+memory traffic associated with larger parameter counts and the energy per token, positioning them as viable candidates for
+larger intermediate attention states. Every generated token latency-sensitive and battery-constrained mobile applications.
+
+60
+Q4 K M
+IQ4 XS
+
+Generation Speed (tokens/s)
+
+Prefill Speed (tokens/s)
+
+200
+
+150
+
+100
+
+50
+
+Q4 K M
+IQ4 XS
+
+50
+40
+30
+20
+10
+
+0
+
+Q
+
+Q
+
+Q
+w
+e
+Q n20
+w
+en .5B
+2.
+51.
+5B
+O
+P
+LM Qw hioE en2 2
+.5
+-1
+B- -3B
+7B
+Q -01
+w
+en 25
+2.
+5
+Ll
+am -7B
+a3
+.1
+G
+em -8B
+m
+a2
+-9
+B
+
+w
+en
+20
+w
+en .5B
+2.
+51.
+5B
+O
+P
+LM Qw hioE en2 2
+.5
+-1
+B- -3B
+7B
+Q -01
+w
+en 25
+2.
+5
+Ll
+am -7B
+a3
+.1
+G
+em -8B
+m
+a2
+-9
+B
+
+0
+
+(b) Generation Speed
+
+(a) Prefill Speed
+
+Fig. 5. Throughput across models and quantization schemes. Prefill benefits from parallel processing of the prompt, whereas generation is slower due to
+autoregressive decoding and higher per-token overhead.
+
+30
+
+4
+
+Latency (s)
+
+20
+15
+10
+
+Q4 K M (Time)
+IQ4 XS (Time)
+Q4 K M (Energy)
+IQ4 XS (Energy)
+
+6
+
+3
+
+2
+
+4
+
+2
+
+1
+
+0
+
+0
+
+Energy per Token (Joules)
+
+25
+
+8
+
+Time to First Token (s)
+
+Prefill Q4 K M
+Generation Q4 K M
+Prefill IQ4 XS
+Generation IQ4 XS
+
+Fig. 6. Inference latency breakdown.
+
+en
+2
+Q
+w
+
+Ph
+Q
+O
+LM we i-2
+n2
+oE
+.5
+-1
+-3
+BB
+7B
+-0
+Q
+w 125
+en
+2.
+5Ll
+am 7B
+a3
+.1
+G
+em 8B
+m
+a2
+-9
+B
+
+Q
+w
+
+e
+Q n2-0
+w
+en .5B
+2.
+51.
+5B
+P
+O
+LM Qw hioE en2 2
+.5
+-1
+B- -3B
+7B
+Q -01
+w
+en 25
+2.
+5
+Ll
+am -7B
+a3
+.1
+G
+em -8B
+m
+a2
+-9
+B
+
+0
+
+-0
+Q
+w
+en .5B
+2.
+51.
+5B
+
+5
+
+Fig. 7. Comparison of Time to First Token (Bars, Left Axis) and Energy per
+Token (Lines, Right Axis).
+
+B. RQ2: Impact of Quantization on On-Device LLMs
+Û Answer to RQ1 . On-device LLM deployment is technically feasible on a flagship smartphone across the evaluated
+0.5B–9B range, since all models ran successfully without
+hardware failure or out-of-memory errors. However, practical
+feasibility is limited to smaller and mid-sized models.
+Models up to approximately 3B parameters offer acceptable
+generation speed and latency for interactive use, whereas
+larger dense models remain technically executable but are
+unsuitable for real-time assistant scenarios because of high
+latency and energy cost.
+
+The limited impact of quantization format: Across the vast
+majority of evaluated models, the measured energy and speed
+differences between the standard Q4_K_M format and the complex IQ4_XS format are modest, especially when compared
+to the disparities between different model families and overall
+parameter scales. This suggests a critical architectural insight.
+Under CPU-only inference on contemporary mobile hardware,
+the baseline model architecture and the overall volume of active
+arithmetic compute dominate physical energy consumption far
+more than the specific algorithmic choice between these two
+
+distinct 4-bit compression formats. The computational overhead token [56]. This dynamic, input-dependent routing reduces the
+required to unpack and reconstruct the codebook indices in active computational burden per token relative to standard
+IQ4_XS introduces significant branching and cache lookup dense models of a similar total size. Consequently, despite
+penalties [55]. These processor inefficiencies appear to offset occupying the storage footprint of a large model, OLMoE-1Bthe theoretical energy savings gained by moving fewer total 7B produces a processing throughput that closely mirrors the
+bytes across the system bus from RAM.
+performance of much smaller dense models in the one to two
+Energy distributions and thermal stability: Figure 8 billion parameter class. This beneficial algorithmic sparsity
+visualizes the complete per-run energy distributions using effect appears consistently in both the prefill and generation
+violin plots. These distributions reinforce the scaling trends throughput results.
+Energy versus quality trade-off: Figure 9a visually demonfor dense models and highlight the MoE deviation, showing
+OLMoE-1B-7B clustering tightly alongside the 1.5B and strates that the highest-quality configurations are linked to
+3B dense models in absolute energy draw, despite its large the most energy-consuming execution profiles. Gemma-2-9B
+resident weight capacity. Across all evaluated models, the achieves the best generative quality but demands a substantial
+two quantization variants produce broadly similar distribution energy budget for a portable device. However, we observe
+shapes and internal variances. This variance spread indicates that raw parameter count alone does not strictly dictate the
+that while thermal throttling and background operating system quality outcome. For instance, Qwen2.5-7B manages to achieve
+scheduling introduce some expected run-to-run noise over 30 better quality while consuming measurably less total energy
+repetitions, the aggregate physical energy behavior of the device than Meta-Llama-3.1-8B. This indicates that base architectural
+design choices, tokenizer efficiency, and pre-training dataset
+remains stable and bounded.
+Quantization effects and statistical reality: To quantify the quality influence the ultimate shape of the quality and efficiency
+impact of the selected quantization formats, we compare the frontier.
+Total energy and the role of architecture: Figure 9b
+paired Q4_K_M and IQ4_XS runs using the Wilcoxon signedrank test. Table III summarizes the results. While the codebook- illustrates that total physical energy consumption increases
+based IQ4_XS achieves a statistical victory in minimizing almost exponentially with model scale for standard dense
+peak memory usage, the structurally simpler Q4_K_M achieves architectures. A single inference run utilizing Gemma-2-9B
+significant victories across all critical dynamic operational routinely exceeds 300 Joules, whereas the efficient Qwen2metrics, including generation speed, overall latency, and total 0.5B operates near 50 Joules for the same summarization task.
+A notable deviation from this size-based scaling law is the
+physical energy consumption.
+MoE model. OLMoE-1B-7B consumes an amount of energy
+that is comparable to much smaller dense models, despite
+TABLE III
+W ILCOXON SIGNED - RANK TEST RESULTS FOR QUANTIZATION COMPARISON . harboring a large total parameter count. This confirms that
+the reduced active compute per token achieved through sparse
+Metric
+W
+p-value
+Winner
+expert routing translates into physical battery savings on
+Generation Speed
+11179 0.00423 Q4_K_M
+the hardware level.
+Energy Consumption
+8967
+3.36e-07 Q4_K_M
+Speed versus quality trade-off: Figure 9c reveals a strict
+Memory Usage
+0
+2.82e-41 IQ4_XS
+Pareto frontier governing the general trend. Higher generation
+Latency
+2966
+1.32e-26 Q4_K_M
+speed almost universally corresponds to lower cognitive quality
+Time to First Token
+899
+2.24e-36 Q4_K_M
+as measured by the G-Eval framework. Faster models naturally
+tend to be much smaller in capacity, which improves physical
+efficiency metrics but limits their internal representations,
+Û Answer to RQ2 . While IQ4_XS reliably reduces peak
+hindering their ability to produce deep abstraction, logical
+memory, it confers no meaningful advantage in energy or
+restructuring, and high semantic coherence in complex summaspeed. The runtime overhead of codebook reconstruction
+rization outputs. Conversely, massive models achieve superior
+offsets its theoretical efficiency gains, and Q4_K_M wins
+semantic quality at the cost of reduced throughput and rapid
+on all dynamic operational metrics. Quantization format
+battery drain.
+therefore matters when fitting a model into RAM, but the
+Model effects and multi-comparison rankings: To test
+choice between these two 4-bit schemes has negligible
+whether the choice of the language model significantly impacts
+consequences for battery life or generation throughput.
+the observed performance and efficiency metrics, we use the
+Friedman omnibus test (Table IV). Across all evaluated metrics,
+C. RQ3: Impact of Model Size and Architecture
+the p-values provide evidence of significant differences across
+Dense versus Mixture-of-Experts architectures: We observe at least two models.
+a distinct and favorable operational behavior for the sparse
+For post-hoc analysis, we run multiple pairwise Wilcoxon
+Mixture-of-Experts model, OLMoE-1B-7B. Although this signed-rank tests combined with the Holm-Bonferroni correcspecific architecture possesses a total parameter count nearing tion to control the family-wise error rate across dozens of
+seven billion, the internal routing mechanism ensures that only simultaneous statistical comparisons. Table IV also reports
+a selected subset of neural experts is actively engaged per the mean ranks resulting from the Wilcoxon test, where a
+
+Fig. 8. Total energy per run across models and quantization schemes. Distributions summarize 30 repetitions per configuration.
+
+lower numerical rank indicates superior performance. The ultracompact Qwen2-0.5B consistently dominates the board, ranking
+best across all latency and efficiency-related metrics. Qwen2.51.5B and the sparse OLMoE-1B-7B form a competitive and
+tightly clustered second tier. The massive dense models,
+specifically Meta-Llama-3.1-8B and Gemma-2-9B, rank at the
+bottom, statistically reflecting their high latency, large memory
+footprints, and high energy costs. However, from a practical
+systems deployment perspective, it is critical to emphasize that
+while Qwen2-0.5B dominates the energy, performance, and
+memory trade-offs, it incurs a severe and measurable penalty
+in terms of actual cognitive generation quality, as reflected in
+its substantially lower G-Eval scores.
+
+techniques. Third, while advanced codebook quantization like
+IQ4_XS operates as an effective tool for fitting massive
+parameter arrays into constrained RAM footprints, it introduces
+processing overhead that prevents it from translating memory
+savings into actual battery life savings relative to simpler
+block-wise schemes like Q4_K_M. Finally, sparse Mixtureof-Experts architectures break traditional dense scaling laws,
+offering a distinct and advantageous physical efficiency profile.
+This architecture effectively provides the cognitive reasoning
+capacity of a massive model with the active computational
+energy draw of a much smaller one.
+
+Û Answer to RQ3 . For dense models, all five metrics
+degrade monotonically with parameter count, confirming
+that scale is the primary cost driver. The exception is
+OLMoE-1B-7B, which ranks second in both generation speed
+and energy despite its 7B total parameter count, clustering
+alongside 1B–2B dense models. This confirms that active
+compute per token, rather than total model capacity, governs
+physical efficiency on mobile hardware, and that sparse MoE
+architectures offer a distinct operating point on the sizeenergy frontier.
+
+Based directly on these empirical trade-offs, we can extract actionable deployment paradigms tailored to specific
+engineering constraints. If an application demands top-tier
+cognitive reasoning and the target device possesses abundant
+RAM alongside substantial thermal dissipation headroom, large
+dense models like Gemma-2-9B are mandatory. However,
+developers must accept rapid battery degradation and noticeable
+latency penalties. Conversely, if strict battery preservation and
+immediate interactivity are the primary constraints, deploying
+distilled models in the 0.5B to 1.5B class provides the only
+viable engineering path, accepting a known and significant
+penalty in complex summarization and reasoning quality. For
+balanced, general-purpose consumer applications that require
+acceptable, human-like quality without rendering the smartphone unusable due to heat or latency, mid-sized dense models
+in the 3B parameter range, or efficient sparse architectures
+like OLMoE, represent the optimal engineering sweet spot.
+These configurations deliver manageable thermal and energy
+footprints, reasonable user responsiveness, and robust reasoning
+capabilities.
+
+D. Summary of Practical Deployment Implications
+Synthesizing the above-reported data, the empirical results
+dictate several rules for mobile language model inference. First,
+the memory-bound autoregressive generation phase dominates
+end-to-end latency and physical energy draw, dwarfing the
+prompt prefill phase. Second, baseline neural architecture
+and aggregate parameter scale shape the energy and speed
+profiles more strongly than advanced post-training compression
+
+60
+Generation Speed (tokens/s)
+
+1
+
+G-Eval Score
+
+0.8
+0.6
+0.4
+0.2
+0
+
+Model
+
+IQ4 XS
+
+Gemma2-9B
+
+Q4 K M
+
+Llama3.1-8B
+Qwen2.5-7B
+
+40
+
+OLMoE-1B-7B
+Qwen2.5-3B
+Phi-2
+Qwen2.5-1.5B
+
+20
+
+Qwen2-0.5B
+
+0
+0
+
+50
+
+100
+
+150
+
+200
+
+250
+
+300
+
+350
+
+0
+
+100
+
+150
+
+200
+
+250
+
+Total Energy Consumption (Joules)
+
+(a) Energy vs. Quality
+
+(b) Energy vs. Speed
+
+1
+
+1
+
+0.8
+
+0.8
+
+0.6
+0.4
+
+0
+
+0
+20
+
+40
+
+(c) Speed vs. Quality
+
+60
+
+350
+
+0.4
+0.2
+
+Generation Speed (tokens/s)
+
+300
+
+0.6
+
+0.2
+
+0
+
+50
+
+Total Energy Consumption (Joules)
+
+G-Eval Score
+
+G-Eval Score
+
+Quantization
+
+0
+
+1
+
+2
+
+3
+
+4
+
+5
+
+Model Size (GB)
+
+(d) Size vs. Quality
+
+Fig. 9. Multi-objective trade-offs across models and quantization schemes.
+
+within limited mobile RAM, rather than acting as tools for
+extending battery life.
+This section further interprets the main empirical findings and
+For software engineering applications where battery preserdiscusses their implications for on-device LLM deployment.
+vation and responsiveness are the primary objectives, selecting
+a smaller model or a more efficient architecture yields larger
+A. The Quantization–Energy Paradox: Memory Savings Do energetic gains than switching between two 4-bit quantization
+Not Equal Battery Savings
+formats. Conversely, if the main constraint is fitting a capable
+A central finding of our empirical evaluation is that the choice model into a restricted memory budget, IQ4_XS remains a
+between 4-bit quantization formats, specifically Q4_K_M versus viable choice, provided the developer accepts the overhead of
+IQ4_XS, has a limited effect on total energy consumption. runtime weight reconstruction.
+This contrasts with the larger energy differences induced by
+baseline model size and foundational neural architecture. While B. The Promise and Constraint of Mixture-of-Experts Arthe importance-aware IQ4_XS format reduces peak memory chitectures
+usage, it does not provide energy savings and often exhibits
+The evaluated sparse Mixture-of-Experts model, OLMoEslightly higher end-to-end latency during the generation phase. 1B-7B, demonstrates a distinctive mobile operational profile.
+Under CPU-only inference, the dominant energy cost per Despite a 7B resident weight capacity, its latency and energy
+token arises from arithmetic compute, memory traffic, and track those of 1B–2B dense models. This pattern aligns with the
+runtime kernel behavior [57]. Formats such as IQ4_XS require MoE inference mechanism, where a routing network activates
+codebook lookups and runtime weight reconstruction before only a subset of experts per token [60], effectively decoupling
+each matrix multiplication, disrupting memory access patterns parameter count from inference latency [61].
+and introducing pipeline stalls that offset the savings from
+This decoupling is attractive for mobile deployment because
+transferring fewer bytes [58], [59]. We therefore interpret it enables higher model capacity without paying the full comIQ4_XS and similar compression schemes primarily as ca- putational cost of dense scaling. However, the MoE paradigm
+pacity enablers: they make larger models technically feasible introduces a constraint for smartphones: all experts must
+V. D ISCUSSION
+
+TABLE IV
+F RIEDMAN T EST (O MNIBUS ) & PAIRWISE W ILCOXON SIGNED - RANK T EST (H OLM –B ONFERRONI CORRECTED ) FOR M ODEL C OMPARISONS .
+
+Model
+Friedman χ2
+Global p-value
+Qwen2-0.5B
+Qwen2.5-1.5B
+Phi-2
+Qwen2.5-3B
+OLMoE-1B-7B
+Qwen2.5-7B
+Meta-Llama-3.1-8B
+Gemma-2-9B
+
+Generation
+413.07
+3.7573e-85
+1.00
+2.93
+4.07
+4.93
+2.07
+6.33
+6.67
+8.00
+
+Energy
+415.83
+9.5526e-86
+1.00
+2.95
+4.02
+4.98
+2.05
+6.08
+6.98
+7.93
+
+remain loaded in memory at all times, placing pressure on
+the unified memory shared across CPU, GPU, and background
+processes [62].
+MoE architectures can offer favorable speed and energy
+characteristics only if the target device has sufficient RAM to
+store the complete expert set alongside the Key-Value cache
+and runtime buffers. They are therefore currently most suitable
+for flagship devices with large RAM budgets. For broader
+device ecosystems, smaller dense models remain the more
+practical option.
+
+Memory
+420.00
+1.2227e-86
+1.00
+2.00
+3.00
+4.00
+5.00
+6.00
+7.00
+8.00
+
+Latency
+417.78
+3.6554e-86
+1.00
+2.93
+4.01
+4.98
+2.07
+6.03
+6.97
+8.00
+
+TTFT
+415.46
+1.1513e-85
+1.00
+2.95
+4.08
+4.92
+2.05
+6.00
+7.88
+7.12
+
+28°C). Real-world deployments will encounter broader thermal
+variation.
+This suggests that production-ready on-device assistants
+should incorporate thermal-aware control policies, such as
+switching to a smaller fallback model at thermal thresholds
+or reducing generation length to limit battery drain and OS
+termination.
+VI. L IMITATIONS
+
+Although the experimental methodology was designed to be
+reproducible and representative of an unrooted consumer-device
+C. Power Profiling on Consumer Smartphones: Accuracy setting, several architectural and methodological limitations
+versus Practicality
+affect the generalizability of the findings and the fidelity of the
+Energy measurement on consumer smartphones involves a physical measurements. These limitations should be considered
+trade-off between fidelity and realistic operating conditions. when interpreting the empirical results.
+External monitors such as Monsoon [5] offer circuit-level
+A. Restricted Access to Low-Level Power Telemetry
+accuracy but require invasive hardware modification that alters
+A straightforward approach to high-fidelity power profiling
+thermal behavior and undermines realistic operating conditions.
+Software estimators are easy to deploy but can diverge from would be to read instantaneous battery voltage and current
+physical reality during sustained LLM workloads, as CPU directly through the Android Debug Bridge. In practice,
+frequency states fluctuate under thermal throttling and static however, modern Android security architectures and kernelpower models fail to capture the resulting thermal-electrical level policies restrict access to many low-level electrical signals
+feedback [63], [64]. Our native BatteryManager-based for non-privileged users, partly to prevent side-channel attacks
+approach trades some absolute electrical accuracy for practical and unauthorized hardware telemetry extraction. As detailed
+reproducibility under realistic operating conditions, which is a by Yan et al. [67], malicious actors can exploit high-resolution
+central requirement for comparative studies of mobile inference. power traces to infer sensitive user activities or cryptographic
+information, prompting operating system vendors to restrict
+D. Thermal Dynamics and Throttling as a Hardware Con- these diagnostic interfaces. On contemporary flagship devices,
+straint
+detailed micro-ampere current and precise voltage readings are
+Thermal behavior is not merely a secondary artifact of generally unavailable to external debugging clients unless the
+computation; it is a hardware constraint for sustained on- operating system is rooted.
+device generative AI. Consumer smartphones rely on passive
+Rooting the smartphone would provide the administrative
+cooling through glass and metal chassis. As the device heats access required for deeper telemetry, but this approach was
+under continuous matrix multiplications, hardware governors avoided for two methodological reasons. First, rooting modifies
+reduce CPU clock frequencies to remain within thermal design the operating system and often requires custom kernels that
+limits [65]. Because total energy is the integral of power over may alter native power-management behavior, CPU frequency
+time, throttling-induced latency increases can raise total energy scaling governors, and manufacturer-defined thermal throttling
+drain, especially for longer sessions where heat accumulates thresholds. These modifications would undermine the goal of
+in the chassis [66]. We mitigated this in our study via 200- evaluating inference under realistic stock-device conditions.
+second cool-down periods and temperature monitoring (22– Second, rooting a flagship device can trip hardware security
+
+fuses, void warranties, and disable system functionalities, making this methodology difficult to replicate for many researchers
+or practitioners. Therefore, our energy measurements rely
+on user-space telemetry acquired through the native Android
+BatteryManager APIs [47]. While this software-based approach supports practical reproducibility and preserves realistic
+device behavior, its sampling frequency and absolute precision
+may be lower than invasive external hardware instrumentation.
+B. Single-Device Hardware Scope
+We designed this research framework as an empirical case
+study centered on a single flagship smartphone, the Samsung
+Galaxy S25 Ultra. In empirical software engineering terms, this
+framing defines the scope of the conclusions: our objective is to
+derive grounded insights and hypotheses for broader validation,
+rather than to claim universal statistical generalizability [68].
+Although this mobile platform is representative of highend Android hardware, the results should be interpreted as
+case-study evidence of plausible recurring patterns, rather
+than as device-independent estimates. Quantitative results
+and exact energy values will vary on phones with different
+architectural characteristics. Devices with different systems-onchip, narrower memory buses, less efficient cache hierarchies,
+lower RAM capacity, older battery chemistry, or weaker passive
+cooling may exhibit different performance profiles. In particular,
+mid-range or lower-end edge devices are likely to experience
+stronger memory pressure during inference. This limitation
+can force the operating system to page memory to flash
+storage, trigger earlier thermal throttling, and reduce sustained
+token throughput [69]. These hardware bottlenecks would shift
+the observed speed, energy, and quality frontier downward,
+making the deployment of larger models impractical on budget
+hardware.
+
+aware IQ4_XS, evaluated within the llama.cpp and GGUF
+software ecosystem. We do not evaluate more aggressive
+compression or optimization techniques, such as sub-4-bit or
+ternary quantization, structured pruning, knowledge distillation,
+or speculative decoding. These techniques could alter latency
+and energy trade-offs, but they introduce additional constraints.
+For example, aggressive sub-byte compression can degrade the
+semantic coherence of models below ten billion parameters,
+limiting their usefulness for human assistance. Speculative
+decoding, which uses a smaller draft model to predict tokens
+for a larger target model, may reduce apparent latency for
+the user but could increase total energy consumption if two
+neural networks must remain resident in memory and execute
+jointly [70].
+E. Environmental and Runtime Variability
+Despite the experimental controls, including background
+process isolation, a restricted battery range, and enforced
+thermal cool-down intervals, commercial consumer devices
+exhibit operational variability. This variance can arise from
+operating system thread scheduling, residual background services, cellular network polling, battery health, and ambient
+temperature fluctuations.
+These factors can introduce run-to-run electrical noise and
+may influence the absolute energy values recorded by the
+telemetry system. For instance, as a lithium-ion battery ages, its
+internal electrical resistance increases, causing voltage to drop
+more under sustained computational load [71]. Our repeatedrun design and non-parametric statistical analysis mitigate this
+noise when drawing comparative conclusions between the tested
+models. Nevertheless, some baseline variance remains inherent
+to empirical performance measurement on unrooted physical
+edge devices.
+
+C. Workload and Task Specificity
+We evaluate the language models using a single bounded docVII. C ONCLUSIONS AND F UTURE W ORK
+ument summarization task. The evaluation uses a fixed decoding
+This paper presented a reproducible pipeline for profiling
+configuration, namely greedy decoding with temperature set to
+on-device
+LLM inference on an unrooted Android smartphone,
+zero and a maximum generation length of 100 output tokens.
+jointly
+evaluating
+performance, energy, memory, and output
+This standardization is necessary to ensure comparability across
+quality
+across
+eight
+models (0.5B–9B parameters) and two
+models and configurations, but other generative workloads may
+4-bit
+quantization
+schemes
+[72]. The results show that model
+yield different execution profiles.
+architecture
+and
+active
+compute
+dominate physical efficiency:
+Alternative applications, such as multi-turn dialogue, toolsparse
+MoE
+models
+approach
+the
+energy profile of much
+augmented agentic prompting, long-form creative generation,
+smaller
+dense
+models,
+importance-aware
+quantization reduces
+code synthesis, or chain-of-thought reasoning, impose different
+memory
+but
+not
+energy,
+and
+mid-sized
+models around 3B
+demands on mobile hardware. For example, long-form outputs
+parameters
+represent
+the
+best
+trade-off
+for
+interactive daily
+force the internal Key-Value cache of the model to grow
+use.
+Achieving
+sustainable
+edge
+intelligence
+requires treating
+linearly with each generated token. As analyzed by Pope
+energy
+and
+thermal
+constraints
+as
+first-class
+design
+objectives
+et al. [3], this cache expansion consumes mobile RAM and
+alongside
+accuracy,
+in
+line
+with
+the
+broader
+imperatives
+of
+increases memory bandwidth pressure, extending the time spent
+green
+AI
+[73].
+in the autoregressive decoding phase. Consequently, sustained
+Future work should explore three directions. First, the
+workloads may amplify energy drain and thermal throttling
+evaluation
+should be expanded across heterogeneous mobile
+beyond the boundaries observed in this summarization study.
+hardware, including NPUs, mobile GPUs, and devices from
+D. Quantization Scope
+different market segments, as well as across workloads such as
+Our investigation focuses on two common 4-bit quantization long-context generation, multi-turn dialogue, code generation,
+formats, namely the block-wise Q4_K_M and the importance- and tool use [74]. This would improve generalizability and
+
+support the definition of standardized mobile LLM energy
+benchmarks.
+Second, our findings suggest directions for the design of
+LLMs and SLMs intended for mobile deployment. The limited
+energy benefit of IQ4_XS indicates that memory reduction
+alone is not sufficient: quantization formats should be codesigned with mobile inference kernels to reduce reconstruction overhead, irregular memory access, and cache pressure.
+Similarly, the behavior of the MoE model suggests that sparse
+architectures may offer a promising path for decoupling model
+capacity from active compute, provided that their resident
+memory footprint remains compatible with mobile RAM
+constraints. More broadly, we should investigate mobile-native
+model design, rather than only adapting cloud-oriented LLMs
+to mobile constraints.
+Third, future work should also investigate runtime adaptation
+mechanisms for practical deployment. Adaptive thermal-aware
+orchestration policies, such as dynamically routing requests to
+smaller fallback models or adjusting generation length based
+on live temperature and battery state, could extend the usable
+operating range of on-device LLMs [75]. Fully native on-device
+benchmarking, without host-side ADB control, would further
+enable profiling under realistic interaction patterns, including
+background app switching and prolonged multi-turn sessions.
+VIII. D ECLARATIONS
+Data availability. For the sake of Open Science, we provide
+a replication package including the experimental pipeline,
+raw measurement data, analysis scripts, and complete results,
+available at: https://github.com/eziyoo/LLMs-on-Devices.
+ACKNOWLEDGMENTS
+This project has received funding from the European Union’s
+Horizon 2020 research and innovation programme under
+the Marie Skłodowska-Curie grant agreement No 871342
+“uDEVOPS”.
+R EFERENCES
+[1] W. Shi, J. Cao, Q. Zhang, Y. Li, and L. Xu, “Edge computing: Vision and
+challenges,” IEEE Internet of Things Journal, vol. 3, no. 5, pp. 637–646,
+2016.
+[2] C.-J. Wu, R. Raghavendra, U. Gupta, B. Acun, N. Ardalani, K. Maeng,
+G. Chang, F. Aga, J. Huang, C. Bai et al., “Sustainable AI: Environmental
+implications, challenges and opportunities,” Proceedings of Machine
+Learning and Systems, vol. 4, pp. 795–813, 2022.
+[3] R. Pope, S. Douglas, A. Chowdhery, J. Devlin, J. Bradbury, J. Heek,
+K. Xiao, S. Agrawal, and J. Dean, “Efficiently scaling transformer
+inference,” Proceedings of Machine Learning and Systems, vol. 5, 2023.
+[4] R. Y. Aminabadi, S. Rajbhandari, A. A. Awan, C. Li, D. Li, E. Zheng,
+O. Ruwase, S. Smith, M. Zhang, J. Fang et al., “DeepSpeed-inference:
+enabling efficient inference of transformer models at unprecedented scale,”
+in SC22: International Conference for High Performance Computing,
+Networking, Storage and Analysis. IEEE, 2022, pp. 1–15.
+[5] Monsoon Solutions, Inc., High Voltage Power Monitor (P/N: AAA10F)
+User Manual, Monsoon Solutions, Inc., Bellevue, WA, USA, 2024.
+[Online]. Available: https://www.msoon.com/high-voltage-power-monitor
+[6] J. C. McCullough, Y. Agarwal, J. Chandrashekar, S. Kuppuswamy, A. C.
+Snoeren, and R. K. Gupta, “Evaluating the effectiveness of model-based
+power characterization,” in Proceedings of the 2011 USENIX Annual
+Technical Conference (USENIX ATC ’11), 2011.
+
+[7] C. Yoon, D. Kim, W. Jung, C. Kang, and H. Cha, “AppScope: Application
+energy metering framework for Android smartphones using kernel activity
+monitoring,” in Proceedings of the 2012 USENIX Annual Technical
+Conference (USENIX ATC ’12), 2012.
+[8] G. Gerganov and llama.cpp contributors, “llama.cpp: LLM inference in
+C/C++,” https://github.com/ggml-org/llama.cpp, 2023.
+[9] T. Zhang, V. Kishore, F. Wu, K. Q. Weinberger, and Y. Artzi,
+“BERTScore: Evaluating text generation with BERT,” in Proceedings
+of the 8th International Conference on Learning Representations
+(ICLR), Addis Ababa, Ethiopia, Apr 2020. [Online]. Available:
+https://openreview.net/forum?id=SkeHuCVFDr
+[10] Y. Liu, D. Iter, Y. Xu, S. Wang, R. Xu, and C. Zhu, “G-Eval:
+NLG evaluation using GPT-4 with better human alignment,” in
+Proceedings of the 2023 Conference on Empirical Methods in
+Natural Language Processing (EMNLP). Singapore: Association
+for Computational Linguistics, Dec 2023, pp. 2511–2522. [Online].
+Available: https://aclanthology.org/2023.emnlp-main.153
+[11] R. Schwartz, J. Dodge, N. A. Smith, and O. Etzioni, “Green AI,”
+Communications of the ACM, vol. 63, no. 12, pp. 54–63, 2020.
+[12] E. Strubell, A. Ganesh, and A. McCallum, “Energy and policy considerations for deep learning in NLP,” in Proceedings of the 57th Annual
+Meeting of the Association for Computational Linguistics, 2019, pp.
+3645–3650.
+[13] Y. Yuan, J. Zhang, Z. Zhang, K. Chen, J. Shi, V. Stoico, and I. Malavolta,
+“The impact of knowledge distillation on the energy consumption and
+runtime efficiency of nlp models,” in Proceedings of the 2024 IEEE/ACM
+3rd International Conference on AI Engineering - Software Engineering
+for AI (CAIN ’24). Lisbon, Portugal: ACM, 2024.
+[14] V. Nguyen, V. Dhopate, H. Huynh, H. Bouhlal, A. Annengala, G. L.
+Scoccia, M. Martinez, V. Stoico, and I. Malavolta, “On-device or
+remote? on the energy efficiency of fetching llm-generated content,”
+in Proceedings of the 2025 IEEE/ACM 4th International Conference on
+AI Engineering - Software Engineering for AI (CAIN ’25). IEEE, 2025,
+pp. 72–82.
+[15] M. Abstreiter, “Sometimes painful but certainly promising: Feasibility
+and trade-offs of language model inference at the edge,” in Proceedings
+of the 4th Workshop on Machine Learning and Systems (EuroMLSys
+’24). Athens, Greece: ACM, 2024, pp. 1–8. [Online]. Available:
+https://doi.org/10.1145/3642970.3655835
+[16] G. Xiao, J. Lin, F. Seide, S. Han et al., “Smoothquant: Accurate
+and efficient post-training quantization for large language models,” in
+Proceedings of the 40th International Conference on Machine Learning
+(ICML), 2023.
+[17] E. Frantar, S. Ashkboos, T. Hoefler, and D. Alistarh, “GPTQ: Accurate
+post-training quantization for generative pre-trained transformers,” in
+Proceedings of the 11th International Conference on Learning Representations (ICLR), 2023.
+[18] T. Dettmers, M. Lewis, Y. Belkada, and L. Zettlemoyer, “LLM.int8():
+8-bit matrix multiplication for transformers at scale,” in Proceedings
+of the 36th International Conference on Neural Information Processing
+Systems (NeurIPS ’22), vol. 35, 2022, pp. 30 318–30 332.
+[19] J. Lin, J. Tang, H. Tang, S. Yang, W.-M. Chen, W.-C. Wang, G. Xiao,
+X. Dang, C. Gan, and S. Han, “AWQ: Activation-aware weight
+quantization for LLM compression and acceleration,” in Proceedings
+of the 7th MLSys Conference (MLSys 2024), 2024, santa Clara, CA.
+[Online]. Available: https://arxiv.org/abs/2306.00978
+[20] T. Chen, T. Moreau, Z. Jiang, L. Zheng, E. Yan, H. Shen, M. Cowan,
+L. Wang, Y. Hu, L. Ceze et al., “TVM: An automated end-to-end
+optimizing compiler for deep learning,” in Proceedings of the 13th
+USENIX Symposium on Operating Systems Design and Implementation
+(OSDI ’18), 2018, pp. 578–594.
+[21] S. Laskaridis, K. Katevas, L. Minto, and H. Haddadi, “MELTing Point:
+Mobile evaluation of language transformers,” in Proceedings of the 30th
+Annual International Conference on Mobile Computing and Networking
+(MobiCom ’24). Washington D.C., USA: ACM, Nov 2024, pp. 890–907.
+[Online]. Available: https://doi.org/10.1145/3636534.3690668
+[22] T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. Ré, “FlashAttention: Fast
+and memory-efficient exact attention with IO-awareness,” in Proceedings
+of the 36th International Conference on Neural Information Processing
+Systems (NeurIPS ’22), vol. 35, 2022, pp. 16 344–16 359.
+[23] A. Carroll and G. Heiser, “An analysis of power consumption in a
+smartphone,” in Proceedings of the 2010 USENIX Annual Technical
+Conference (USENIX ATC ’10), vol. 14, Boston, MA, 2010, pp. 21–21.
+
+[24] A. Pathak, Y. C. Hu, and M. Zhang, “Where is the energy spent inside
+my app? Fine grained energy accounting on smartphones with Eprof,” in
+Proceedings of the 7th ACM European Conference on Computer Systems
+(EuroSys ’11), 2011, pp. 29–42.
+[25] S2-group, “Batterymanager-companion: Companion app for the batterymanager plugin for android-runner,” https://github.com/S2-group/
+batterymanager-companion/, 2024.
+[26] A. Hindle, A. Wilson, K. Rasmussen, E. J. Jedwab, R. Godfrey, and
+P. Sweeney, “Green mining: investigating power consumption across
+versions,” in Proceedings of the 34th International Conference on
+Software Engineering (ICSE ’12). IEEE, 2012, pp. 1305–1308.
+[27] I. Malavolta, E. M. Grua, C.-Y. Lam, R. de Vries, F. Tan, E. Zielinski,
+M. Peters, and L. Kaandorp, “A framework for the automatic execution
+of measurement-based experiments on android devices,” in Proceedings
+of the 35th IEEE/ACM International Conference on Automated Software
+Engineering (ASE ’20). ACM/IEEE, 2020.
+[28] M. Karsten, A. C. Dragomir, R. Apsan, V. Stoico, and I. Malavolta,
+“Experiment Runner: A tool for the automatic orchestration of experiments
+targeting software systems,” Science of Computer Programming, vol.
+239, p. 103415, Jan 2025.
+[29] Qualcomm Technologies, Inc., “Trepn power profiler,” Qualcomm
+Developer Network, 2024, accessed: 2026-02-12. [Online]. Available:
+https://developer.qualcomm.com/forums/software/trepn-power-profiler
+[30] V. Schmidt, K. Goyal, A. Joshi, B. Feld, L. Conell, N. Laskaris, D. Blank,
+J. Wilson, S. Friedler, and S. Luccioni, “Codecarbon: Estimate and track
+carbon emissions from machine learning computing,” 2021.
+[31] J. Sallou, L. Cruz, and T. Durieux, “Energibridge: Empowering software sustainability through cross-platform energy measurement,” arXiv
+preprint arXiv:2312.13897, 2023.
+[32] E. Beeching, C. Fourrier, N. Habib, S. Han, N. Lambert, N. Rajani,
+O. Sanseviero, L. Tunstall, and T. Wolf, “Open LLM Leaderboard,”
+Hugging Face Space, 2023. [Online]. Available: https://huggingface.co/
+spaces/open-llm-leaderboard/open llm leaderboard
+[33] L. Ouyang, J. Wu, X. Jiang, D. Almeida, C. Wainwright, P. Mishkin,
+C. Zhang, S. Agarwal, K. Slama, A. Ray et al., “Training language
+models to follow instructions with human feedback,” in Proceedings of
+the 36th International Conference on Neural Information Processing
+Systems (NeurIPS ’22), vol. 35, 2022, pp. 27 730–27 744.
+[34] J. Wei, M. Bosma, V. Y. Zhao, K. Guu, A. W. Yu, B. Lester, N. Du,
+A. M. Dai, and Q. V. Le, “Finetuned language models are zero-shot
+learners,” in Proceedings of the 9th International Conference on Learning
+Representations (ICLR), 2021.
+[35] A. Yang, B. Yang, B. Hui, B. Zheng, B. Yu, C. Zhou, C. Li,
+C. Li, D. Liu, F. Huang et al., “Qwen2 technical report,”
+arXiv preprint arXiv:2407.10671, 2024. [Online]. Available: https:
+//arxiv.org/abs/2407.10671
+[36] Qwen Team, “Qwen2.5 technical report,” arXiv preprint
+arXiv:2412.15115, 2024. [Online]. Available: https://arxiv.org/abs/
+2412.15115
+[37] M. Javaheripi and S. Bubeck, “Phi-2: The surprising power of
+small language models,” Microsoft Research Blog, Dec 2023.
+[Online]. Available: https://www.microsoft.com/en-us/research/blog/
+phi-2-the-surprising-power-of-small-language-models/
+[38] N. Muennighoff, L. Soldaini, D. Groeneveld, K. Lo, J. Morrison, S. Min,
+W. Shi, P. Walsh, O. Tafjord, N. Lambert et al., “OLMoE: Open
+mixture-of-experts language models,” arXiv preprint arXiv:2409.02060,
+2024. [Online]. Available: https://arxiv.org/abs/2409.02060
+[39] A. Dubey, A. Jauhri, A. Pandey, A. Kadian, A. Al-Dahle, A. Letak,
+A. Mathur, A. Schelten, A. Yang, A. Fan et al., “The Llama 3 herd of
+models,” arXiv preprint arXiv:2407.21783, 2024. [Online]. Available:
+https://arxiv.org/abs/2407.21783
+[40] G. DeepMind, “Gemma 2: Improving open language models at
+a practical size,” arXiv preprint arXiv:2408.00118, 2024. [Online].
+Available: https://arxiv.org/abs/2408.00118
+[41] A. Ignatov, R. Timofte, W. Chou, K. Wang, M. Wu, T. Hartley, and
+L. Van Gool, “AI benchmark: Running deep neural networks on Android
+smartphones,” in Proceedings of the European Conference on Computer
+Vision (ECCV) Workshops, 2018, pp. 0–0.
+[42] G. Gerganov and llama.cpp contributors, “llama.cpp quantize tool,”
+2023, accessed: 2026-02-08. [Online]. Available: https://github.com/
+ggml-org/llama.cpp/tree/master/examples/quantize
+[43] T. Dettmers, M. Lewis, S. Shleifer, and L. Zettlemoyer, “8-bit
+optimizers via block-wise quantization,” in International Conference
+
+on Learning Representations, 2022. [Online]. Available: https:
+//arxiv.org/abs/2110.02861
+[44] Google, “Android Debug Bridge (ADB),” 2024, accessed: 2026-02-12.
+[Online]. Available: https://developer.android.com/tools/adb
+[45] M. A. Hoque, M. Siekkinen, and J. K. Nurminen, “Understanding the
+energy consumption of Android app idle states,” Pervasive and Mobile
+Computing, vol. 24, pp. 68–86, 2015.
+[46] M. Li, Y. Gao, S. F. Al-Sarawi, and D. Abbott, “Power side-channel
+attacks on mobile devices: A survey,” IEEE Access, vol. 10, pp. 6718–
+6736, 2022.
+[47] Google, “Android BatteryManager API reference,” 2024, accessed:
+2026-02-08. [Online]. Available: https://developer.android.com/reference/
+android/os/BatteryManager
+[48] A. R. Fabbri, W. Kryściński, B. McCann, C. Xiong, R. Socher,
+and D. Radev, “SummEval: Re-evaluating summarization evaluation,”
+Transactions of the Association for Computational Linguistics, vol. 9,
+pp. 391–409, 2021.
+[49] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E.
+Gonzalez, H. Zhang, and C. Re, “Efficient memory management for
+large language model serving with PagedAttention,” in Proceedings of
+the 29th Symposium on Operating Systems Principles (SOSP ’23), 2023,
+pp. 611–626.
+[50] W. A. Wulf and S. A. McKee, “Hitting the memory wall: implications
+of the obvious,” ACM SIGARCH Computer Architecture News, vol. 23,
+no. 1, pp. 20–24, 1995.
+[51] J. Kaplan, S. McCandlish, T. Henighan, T. B. Brown, B. Chess, R. Child,
+S. Gray, A. Radford, J. Wu, and D. Amodei, “Scaling laws for neural
+language models,” arXiv preprint arXiv:2001.08361, 2020.
+[52] R. David, J. Duke, A. Jain, V. J. Reddi, N. Jeffries, J. Li, N. Krentz,
+T. Cruesoe, and P. Warden, “TensorFlow Lite Micro: Embedded machine
+learning for TinyML systems,” Proceedings of Machine Learning and
+Systems, vol. 3, pp. 800–811, 2021.
+[53] R. B. Miller, “Response time in man-computer conversational transactions,” in Proceedings of the fall joint computer conference, part I, 1968,
+pp. 267–277.
+[54] J. Nielsen, Usability engineering. Morgan Kaufmann, 1993.
+[55] S. Han, H. Mao, and W. J. Dally, “Deep compression: Compressing
+deep neural networks with pruning, trained quantization and Huffman
+coding,” in Proceedings of the 3rd International Conference on Learning
+Representations (ICLR), 2015.
+[56] N. Shazeer, A. Mirhoseini, K. Maziarz, A. Davis, Q. Le, G. Hinton,
+and J. Dean, “Outrageously large neural networks: The sparsely-gated
+mixture-of-experts layer,” arXiv preprint arXiv:1701.06538, 2017.
+[57] A. Gholami, S. Kim, Z. Dong, Z. Yao, M. W. Mahoney, and K. Keutzer,
+“A survey of quantization methods for efficient neural network inference,”
+arXiv preprint arXiv:2103.13630, 2021.
+[58] M. Nagel, M. Fournarakis, R. A. Amjad, Y. Bondarenko, M. Van Baalen,
+and T. Blankevoort, “A white paper on neural network quantization,”
+arXiv preprint arXiv:2106.08295, 2021.
+[59] S. Kim, A. Gholami, Z. Yao, M. W. Mahoney, and K. Keutzer, “IBERT: Integer-only BERT quantization,” in Proceedings of the 38th
+International Conference on Machine Learning (ICML). PMLR, 2021,
+pp. 5506–5518.
+[60] W. Fedus, B. Zoph, and N. Shazeer, “Switch transformers: Scaling to
+trillion parameter models with simple and efficient sparsity,” Journal of
+Machine Learning Research, vol. 23, no. 120, pp. 1–39, 2022.
+[61] Y. Zhou, T. Lei, H. Liu, N. Du, Y. Huang, V. Zhao, A. M. Dai, Q. V.
+Le, J. Laudon et al., “Mixture-of-experts with expert choice routing,” in
+Proceedings of the 36th International Conference on Neural Information
+Processing Systems (NeurIPS ’22), vol. 35, 2022, pp. 7103–7114.
+[62] T. Gale, D. Narayanan, C. Young, and M. Zaharia, “MegaBlocks:
+Efficient sparse training with mixture-of-experts,” Proceedings of Machine
+Learning and Systems, vol. 5, pp. 288–304, 2023.
+[63] K. Skadron, M. R. Stan, W. Huang, S. Velusamy, K. Sankaranarayanan,
+and D. Tarjan, “Temperature-aware microarchitecture,” ACM SIGARCH
+Computer Architecture News, vol. 32, no. 2, pp. 2–13, 2004.
+[64] V. Keller, R. Lachaize, V. Gramoli et al., “Power and energy characterization of ARM processors,” in Proceedings of the 2014 IEEE International
+Symposium on Performance Analysis of Systems and Software (ISPASS).
+IEEE, 2014, pp. 116–126.
+[65] H. Esmaeilzadeh, E. Blem, R. St. Amant, K. Sankaralingam, and
+D. Burger, “Dark silicon and the end of multicore scaling,” IEEE Micro,
+vol. 32, no. 3, pp. 122–134, 2011.
+
+[66] Y. Wang, Y. Li, X. Zheng, and H. Liu, “Towards sustainable AI: a
+comprehensive study of carbon footprints in large language models,”
+arXiv preprint arXiv:2310.03093, 2023.
+[67] C. Yan, X. Ji, K. Wang, Q. Jiang, Z. Jin, and W. Xu, “Understanding and
+mitigating the security risks of voice-driven interfaces,” in Proceedings
+of the 29th USENIX Security Symposium (USENIX Security 20), 2020,
+pp. 2625–2642.
+[68] P. Runeson and M. Höst, “Guidelines for conducting and reporting case
+study research in software engineering,” Empirical Software Engineering,
+vol. 14, no. 2, pp. 131–164, 2009.
+[69] V. Gogte, W. Wang, A. Kolli, and T. F. Wenisch, “Software wear
+management for persistent memories,” in Proceedings of the 17th USENIX
+Conference on File and Storage Technologies (FAST ’19), 2019, pp. 45–
+58.
+[70] Y. Leviathan, M. Kalman, and Y. Matias, “Fast inference from transformers via speculative decoding,” in Proceedings of the 40th International
+Conference on Machine Learning (ICML). PMLR, 2023, pp. 19 274–
+19 286.
+[71] S. Pelletier, O. Jabali, G. Laporte, and M. Veneroni, “Lithium-ion battery
+degradation: what you need to know,” Physical Chemistry Chemical
+Physics, vol. 19, no. 32, pp. 21 231–21 245, 2017.
+[72] V. J. Reddi, C. Cheng, D. Kanter, P. Mattson, G. Schmuelling, C.-J. Wu,
+B. Anderson, M. Maximov, T. Choudhury, D. Gregg et al., “MLPerf
+inference benchmark,” ACM SIGARCH Computer Architecture News,
+vol. 48, no. 1, pp. 50–65, 2020.
+[73] D. Patterson, J. Gonzalez, Q. Le, C. Liang, L.-M. Munguia, D. Rothchild,
+D. So, M. Texier, and J. Dean, “Carbon emissions and large neural
+network training,” arXiv preprint arXiv:2104.10350, 2021.
+[74] G. Xiao, Y. Tian, B. Chen, S. Han, and M. Lewis, “Efficient streaming
+language models with attention sinks,” in Proceedings of the 12th
+International Conference on Learning Representations (ICLR), 2023.
+[75] L. Chen, M. Zaharia, and J. Zou, “FrugalGPT: How to use large language
+models while reducing cost and improving performance,” arXiv preprint
+arXiv:2305.05176, 2023.
+
+

@@ -1,0 +1,3792 @@
+arXiv:2610.40039v1 [cs.PF] 29 Oct 2026
+
+How Far Are We From On-Device VLM Inference? A
+Measurement Study on Edge NPUs
+HUAN YANG, Central South University, China
+SHIQI JIANG, Microsoft Research, China
+YU MAO, Central South University, China
+CHUANYUE XIONG, Central South University, China
+DEYU ZHANG∗ , Central South University, China
+Diverse optimizations spanning model architecture, inference runtime, and hardware acceleration have
+been proposed for on-device vision-language model (VLM) deployment on edge NPUs. Still, cross-layer
+coordination of VLM execution on edge NPUs remains largely underexplored. This paper presents an empirical
+measurement study across six representative VLMs, three real-world edge platforms, and ten multimodal
+benchmarks. Our evaluation drills down from end-to-end application-level latency and thermal traces down
+to low-level kernel-scale execution behaviors, challenging several widely held community assumptions. First,
+softmax dominates attention costs; even lookup-table-based softmax optimizations cannot eliminate pipeline
+bubbles that severely underutilize NPU matrix units. Second, theoretical speedups from linear attention vanish
+under real-NPU execution due to prohibitive tensor-rearrangement overhead. Third, no hardware backend
+universally dominates autoregressive decoding: attention-tensor-shaped parallelism dictates NPU efficiency
+and shifts the CPU-NPU performance balance. We further find task-specific Sweet Resolutions for VLMs,
+which deliver meaningful accuracy gains at only modest latency overhead. Complementing these findings,
+we provide actionable cross-layer recommendations for hardware architects, runtime developers, and model
+designers.
+
+1
+
+Introduction
+
+On-device inference for vision-language models (VLMs) is emerging as a dominant trend in the
+development of intelligent edge devices [40]. On one hand, human-agent interaction is rapidly
+evolving beyond text-only communication to incorporate visual and acoustic signals, enabling
+more natural and immersive multimodal interaction. On the other hand, running VLMs locally
+could reduce the privacy risks associated with uploading user data to cloud servers, as all such data
+are processed and stored on devices [39]. Beyond that, on-device inference could also potentially
+provide a more responsive user experience by avoiding cloud communication delays.
+Driven by this trend, researchers have explored a wide range of approaches, including new
+hardware designs to improve the computational capabilities of edge devices and optimizations
+to model architectures and inference runtimes to address resource constraints. These efforts aim
+to enable efficient on-device VLM inference. For example, in hardware design, modern mobile
+NPUs are integrated into systems-on-chip (SoCs) and include dedicated accelerators optimized for
+matrix computations [72]. These accelerators execute the computationally intensive general matrix
+multiplication (GEMM) operations in Transformers, offloading from general-purpose processors, i.e.,
+CPUs and mobile GPUs. In model design, new architectures, e.g., those based on linear attention [22],
+have also been proposed. Linear attention reduces the quadratic computational cost of full attention
+and replaces its growing KV cache with a fixed-size recurrent state. In kernel implementation, tiled
+∗ Corresponding author.
+
+Authors’ Contact Information: Huan Yang, yanghuan9812@csu.edu.cn, Central South University, Changsha, China; Shiqi
+Jiang, shijiang@microsoft.com, Microsoft Research, Shanghai, China; Yu Mao, maoyu26@csu.edu.cn, Central South University, Changsha, China; Chuanyue Xiong, cyxiong@csu.edu.cn, Central South University, Changsha, China; Deyu Zhang,
+zdy876@csu.edu.cn, Central South University, Changsha, China.
+
+2
+
+Yang et al.
+
+attention kernels such as FlashAttention improve memory access efficiency and on-chip cache
+reuse [13].
+Despite these considerable advances across areas, a critical open question remains: how far are
+we from practical on-device VLM inference? Prior measurement studies [24, 63] have sought
+to provide a first look at the end-to-end LLM inference performance on edge. However, few studies
+systematically examine models, inference runtimes, and hardware specifications in detail, analyze
+kernel-level performance, and identify performance gaps and their root causes. Such analyses are
+particularly scarce for vision-language models, which introduce vision-preprocessing overhead
+and multimodal execution patterns absent in text-only LLMs.
+To this end, in this paper, we conduct thorough measurements over six popular VLM models
+on typical modern edge NPUs, as described in § 4. We observe that memory capacity may not
+be a barrier to VLM deployment on edge devices, as recent devices provide sufficient unified
+memory and this capacity could be readily expanded. However, end-to-end inference latency
+remains prohibitive for real-world deployment. In addition, sustained heavy computation during
+continuous inference causes substantial heat accumulation, triggering severe thermal throttling
+and degrading performance. Based on our observations, we argue that all these limitations stem
+from a core bottleneck: poor coordination among model architecture designs, inference runtime
+optimizations, and hardware utilization.
+To systematically dissect the cross-layer efficiency issue, unlike prior work, we adopt a kernelcentric perspective. Kernels form a critical intermediate layer that connects high-level model
+architectures to low-level hardware implementations, where we could ultimately reveal the effects
+of poor cross-layer coordination. In this paper, we begin by investigating kernel-level bottlenecks
+in the prefill and decoding phases to formulate and answer our first two research questions (RQs):
+• RQ1 (§ 5): Which kernel-level factors govern NPU efficiency during vision encoding and
+prefill?
+• RQ2 (§ 6): Which kernel-level factors determine whether the CPU or NPU performs better
+during autoregressive decoding?
+Besides that, we also identify and investigate a VLM-specific performance lever for balancing
+task accuracy and inference latency:
+• RQ3 (§ 7): Which input resolutions yield substantial gains in task accuracy with modest
+TTFT overhead?
+To answer RQ1, we perform kernel-level profiling of vision encoding and prefill on edge NPUs
+to identify the main efficiency bottlenecks (§ 5). For RQ2, we compare kernel-level latency between
+CPU and NPU backends during autoregressive decoding and investigate how attention shapes and
+K/V context length affect their relative performance (§ 6). For RQ3, we characterize how input
+preprocessing strategies affect TTFT and identify task-specific sweet resolutions to guide input
+resolution selection across multiple widely-used benchmarks (§ 7).
+Our kernel-driven profiling yields several counterintuitive empirical insights. We identify critical
+cross-layer bottlenecks that limit NPU-accelerated VLM performance and characterize how the
+attention-related hardware parallelism affects the relative performance of CPU and NPU backends
+during autoregressive decoding. We also identify task-specific sweet resolutions that yield substantial accuracy gains with modest TTFT overhead, providing practical guidance on selecting input
+resolutions for VLM deployment on edge devices.
+We summarize our main contributions as follows:
+• Kernel-centric measurement methodology. We build an end-to-end evaluation framework
+for edge-NPU VLM inference combining kernel profiling, latency/thermal characterization,
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+3
+
+and accuracy assessment, with systematic experiments over six VLMs, three platforms, and
+ten multimodal benchmarks.
+• Counter-intuitive hardware profiling results. Real-device measurements uncover cross-layer
+bottlenecks and revise prevailing assumptions: softmax, not GEMM, dominates attention
+overhead and causes NPU pipeline bubbles; tensor-layout overhead erases theoretical
+linear-attention gains; attention tensor parallelism controls CPU–NPU relative decode
+performance.
+• Deployment insight: task-specific sweet resolutions. We discover task-specific Sweet Resolutions for VLMs, improving accuracy under modest growth of latency overhead.
+• Actionable cross-layer suggestions. We provide empirically grounded optimization recommendations for hardware, runtime, and VLM developers to support cross-layer co-design.
+The rest of this paper is organized as follows. Section 2 provides the necessary background. Section 3 details our evaluation setup and measurement protocols. Section 4 summarizes NPU inference
+throughput, memory footprints and thermal behaviors. Section 5 analyzes NPU bottlenecks during
+vision encoding and prefill. Section 6 examines performance differences between CPU and NPU
+backends during decoding. Section 7 investigates resolution-dependent latency–accuracy trade-offs
+and introduces Sweet Resolutions. Section 8 presents cross-layer suggestions for hardware, runtime,
+and model developers. Section 9 reviews related work. Section 10 discusses the limitations of our
+study. Finally, Section 11 concludes the paper.
+2
+
+Background
+
+VLM inference performance on edge NPUs is jointly governed by model architecture, the inference
+runtime and the hardware specifications. These three layers determine the computational workload,
+its implementation, and its mapping to specialized compute units, respectively. In this section, we
+provide the background on each layer.
+2.1
+
+Model Architectures of VLMs
+
+2.1.1 Encoder-based and encoder-free VLMs. Most current VLMs adopt an encoder-based architecture, in which a dedicated vision encoder, e.g., ViT, extracts visual features from input images, and
+a projection module aligns these features with the input representation space of the LLM backbone [12, 34, 58]. This architecture leverages pre-trained visual representations and allows vision
+and language components to be selected independently [12, 14]. However, vision encoders often
+impose substantial computational and memory overhead, particularly on resource-constrained
+edge devices. For instance, the ViT-based vision encoder and projector in Qwen3.5-2B together
+contain over 330M parameters, as reported in Table 1. Representative encoder-based VLMs include
+Qwen3.5, Gemma4, SmolVLM2, and InternVL3.5 [15, 36, 47, 60].
+Recently, several encoder-free VLMs have been proposed [14, 35]. These models replace the
+standalone vision encoder with a lightweight embedding module and process visual and textual
+tokens within a shared multimodal backbone. Integrating visual feature extraction into the backbone
+eliminates the separate vision-encoding stage and can reduce encoding overhead. Representative
+models include NEO1.5 and Mono-InternVL [14, 35].
+2.1.2 Attention Mechanisms in VLMs. Beyond the high-level architectural differences between
+encoder-based and encoder-free designs, VLMs employ distinct attention mechanisms, which are
+major determinants of inference performance. Two mechanisms are widely adopted: full attention
+and linear attention.
+Full attention computes query–key scores over all positions permitted by the attention mask,
+applies softmax normalization, and aggregates the corresponding values; this procedure is known
+
+4
+
+Yang et al.
+
+as scaled dot-product attention (SDPA) [59]. FlashAttention [13] optimizes SDPA by tiling and
+online softmax to reduce intermediate memory traffic without materializing the full attention
+matrix. VLMs, such as SmolVLM2 and InternVL3.5 [36, 60], adopt full attention mechanism.
+Linear attention avoids the quadratic computational cost and growing KV cache of full attention
+by compressing past context into a fixed-size recurrent state [22]. Gated DeltaNet (GDN) is one
+such variant [65]. Qwen3.5 [47], for instance, combines GDN with full-attention layers to enable
+efficient long-context processing.
+2.2
+
+Hardware on Edge Devices
+
+2.2.1 Asynchronous Computation on NPUs. Edge NPUs accelerate neural-network inference through
+specialized compute units for matrix computation and non-matrix processing [3, 21, 28, 37, 44, 50].
+These units can execute asynchronously, overlapping computation and data movement when
+hardware capabilities and data dependencies permit. Figure 1 illustrates two representative designs:
+Qualcomm Hexagon [44] and Rockchip RKNPU [50].
+Hexagon v79 (SM8750 / HTP0)
+
+NPU Core (RK3588)
+PC
+
+Program Control
+
+Scalar Q6
+scalar ld/st
+
+HVX ×6
+
+Matrix Engine
+
+Vector Register File
+
+~722 GB/s
+
+L1I / L1D
+
+Vector Tightly Coupled Memory
+
+~180 GB/s
+
+L2 Cache: 1 MB
+
+~133 GB/s
+
+VTCM: 8 MB
+
+16–32 KB
+
+NPUOP register writes
+
+HMX ×1
+CNA
+
+CORE
+
+DPU
+
+PPU
+
+Convolution Neural
+Network Accelerator
+
+MAC array (multiply-accumulate)
++ CACC (convolution accumulator)
+
+Data Processing Unit
+affine + LUT + requant
+
+Planar Processing Unit
+pooling
+
+Conv buffer 384 KB
+
+SRAM
+
+12 banks × 32 KB
+
+Static Random-Access Memory
+
+~63 GB/s
+~30 GB/s
+
+DDMA
+
+DDR
+
+(a) Qualcomm Hexagon v79 (SM8750).
+
+SDMA
+
+DDR
+feature / weight / output
+
+DDR to / from DDMA / SDMA
+
+(b) Rockchip RKNPU (RK3588).
+
+Fig. 1. On-device inference backends: (a) the Hexagon v79 HTP and (b) the RK3588 NPU core.
+
+The Hexagon and RKNPU designs shown in Figures 1a and 1b include hardware units that
+serve three main roles. Scheduling is handled by Hexagon’s scalar Q6 core and RKNPU’s PC task
+controller, which coordinate their respective execution pipelines [44, 50]. Matrix computation is
+accelerated by Hexagon’s HMX and RKNPU’s CNA pipeline [43, 50]. Non-matrix processing is
+handled by Hexagon’s programmable HVX vector unit, which supports softmax, normalization, and
+elementwise operations, and RKNPU’s specialized DPU, which supports elementwise operations
+and lookup-table-based activations [44, 50].
+These units can overlap matrix computation, non-matrix processing, and memory transfers when
+hardware capabilities and data dependencies permit. For example, a matrix engine may process one
+tile while a non-matrix unit processes results from an earlier tile. On Hexagon, DMA transfers data
+between main memory and vector tightly coupled memory (VTCM), enabling data movement to
+overlap with computation [44]. Scheduling and synchronization coordinate these operations and
+ensure that inputs are ready before use. Thus, inference latency depends not only on peak compute
+throughput, but also on workload distribution across units, memory bandwidth, and the overlap
+achieved between computation and data movement.
+2.2.2 Attention Execution on NPUs. Scheduling units dispatch attention tasks; matrix and nonmatrix units compute and exchange intermediate results. Below, we outline SDPA, FlashAttention,
+and GDN execution on RKNPU and Hexagon.
+Full attention. On RKNPU, CNA executes attention matrix products, while DPU supports
+elementwise processing [49, 50]. On Hexagon, FlashAttention uses HMX for matrix products and
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+5
+
+HVX for online softmax and output updates, with computation and data transfers overlapped
+across tiles when dependencies permit [41, 43].
+Linear attention. On Hexagon, the evaluated token-by-token GDN implementation updates
+recurrent states on HVX, whereas the chunk-based kernel combines HMX GEMMs with HVX
+processing [41, 43, 71]. Recurrent state dependencies constrain overlap between successive updates.
+2.3
+
+On-Device Inference Runtime for VLMs
+
+The inference runtime maps model operations to hardware-specific kernels and coordinates execution. Image preprocessing adjusts resolution, strongly shaping the VLM’s visual workload.
+2.3.1 Visual Preprocessing. During inference, VLMs typically retain the visual preprocessing
+pipeline used during pretraining to avoid accuracy degradation. Three common strategies i.e.,
+fixed-resolution, dynamic-resolution, and tile-based preprocessing, shape the visual workload and
+inference latency, as detailed below.
+With fixed-resolution preprocessing, images are resized to a preset size, keeping visual-patch and
+visual-token counts constant across input resolutions. With dynamic resolution, inputs are resized
+to approximately preserve their original aspect ratios within a predefined pixel or token budget.
+Larger images yield more patches and visual tokens until the budget is reached [14, 47]. With
+tile-based preprocessing, input images are resized to a grid whose tile count is chosen according to
+their resolution and aspect ratio, then cropped into fixed-size tiles using a multi-crop procedure. A
+downscaled global thumbnail may also be included. The visual sequence length remains constant
+for a fixed tile count and increases as additional tiles are introduced [35, 60].
+2.3.2 Edge Inference Frameworks. Edge inference frameworks enable the full VLM pipeline, including visual embedding generation, multimodal prefill, and autoregressive decoding, on specific
+hardware platforms. State-of-the-art frameworks for edge devices include llama.cpp [16], MNN [20],
+GenieX [41], and RKLLM [49].
+llama.cpp is a general-purpose inference framework that supports CPU, GPU, and Qualcomm
+NPU backends through ggml [16]. MNN provides highly optimized inference implementations for
+Arm CPUs and mobile GPUs [20]. GenieX is a Qualcomm runtime optimized for the Hexagon NPU,
+mapping model graphs to hardware-specific implementations [41]. RKLLM is an inference stack
+optimized for the RKNPU [49].
+In the following sections, we evaluate inference performance using MNN for its state-of-the-art
+on-device CPU/GPU execution [20], and GenieX and RKLLM for their hardware-specific NPU
+optimizations targeting Qualcomm Hexagon and Rockchip RKNPU, respectively [41, 49].
+3
+
+Methodology
+
+To answer RQ1 and RQ2, we evaluate diverse model designs and compare NPU execution with
+CPU and GPU baselines. To answer RQ3, we combine resolution-dependent task accuracy with
+latency measurements. Accordingly, § 3.1 defines the model and task coverage, § 3.2 specifies the
+deployment platforms and inference configurations, and § 3.3 establishes shared protocols for
+accuracy and performance measurements.
+3.1
+
+Models and Tasks
+
+This subsection defines the six VLMs under test, summarized in Table 1, and the ten evaluation
+benchmarks with their scoring metrics.
+3.1.1 Models. To study widely used VLMs suitable for edge deployment, we select six representative models with nominal sizes of roughly 500M–3B [14, 15, 35, 36, 47, 60], spanning different
+
+6
+
+Yang et al.
+
+Table 1. The six VLMs under test. Full Attention denotes softmax-based attention; counts following × give
+backbone layers. Preprocessing categories follow the default huggingface/transformers configuration for
+square inputs [61].
+Model
+
+Architecture
+
+Qwen3.5-2B
+Gemma4-E2B
+InternVL3.5-1B
+SmolVLM2-500M
+NEO1.5-2B
+Mono-InternVL-2B
+
+Encoder-based
+Encoder-based
+Encoder-based
+Encoder-based
+Encoder-free
+Encoder-free
+
+Encoder Size (M) Backbone Size (B) Attention
+331.417
+168.545
+309.265
+98.230
+9.178
+14.249
+
+1.943
+4.647
+0.752
+0.409
+2.887
+3.097
+
+Preprocessing
+
+Full Attention ×6 + Linear Attention ×18
+Full Attention ×35
+Full Attention ×28
+Full Attention ×32
+Full Attention ×40
+Full Attention ×24
+
+Dynamic
+Fixed
+Tile-based
+Fixed
+Dynamic
+Tile-based
+
+Table 2. Hardware used in the measurement. VTCM denotes vector tightly coupled memory. Hexagon HTP
+v79 unit counts reflect our measurements on the OnePlus 13T.
+
+SoC
+CPU
+GPU
+NPU
+
+RAM
+
+OnePlus 13T
+
+Rhino Pi-X1
+
+Orange Pi 5 Plus
+
+Qualcomm SM8750
+2×Oryon Prime + 6×Oryon Perf.
+Adreno 830
+Hexagon HTP v79
+(Q6 scalar + 6 HVX + 1 HMX)
+VTCM 8 MiB
+16 GB
+
+Qualcomm QCS8550
+1×GoldPlus + 2×Gold + 3×Silver
+Adreno 740
+Hexagon HTP v73
+(Q6 scalar + 4 HVX + 1 HMX)
+VTCM 8 MiB
+16 GB
+
+Rockchip RK3588
+4×A76 + 4×A55
+Mali-G610 MP4
+RKNPU
+(CNA + DPU + PPU)×3
+16 GB
+
+visual-preprocessing strategies, model architectures, and attention architectures. Table 1 summarizes the selected models. We deploy each model using the inference framework and quantization
+profile supported by each device. For encoder-free models, the encoder parameter count includes
+visual embeddings and input-side projections.
+3.1.2 Tasks and Metrics. We evaluate both model inference latency and accuracy across a broad
+range of tasks using 10 widely used multimodal benchmarks from lmms-eval [70], listed below.
+Tasks. The 47,374 labeled questions span multimodal reasoning (MMMU [67]), perception
+(MMStar [10]), science QA (SQA-Img, ScienceQA’s image-only subset [33]), real-world QA (RealWorldQA [62]), text recognition (OCRBench [32]), mathematical reasoning (MathKangaroo [18]),
+multilingual text-centric QA (MTVQA [54]), web-page understanding (VisualWebBench [30]),
+spatial understanding (ViewSpatial [25]), and scene understanding (MME-RealWorld [73]).
+Metrics. We follow the standard evaluation protocol for each benchmark. OCRBench uses its
+official 0–100 aggregate score. VisualWebBench takes the unweighted mean of seven subset scores,
+using accuracy, ROUGE-L, or F1 as appropriate. MME-RealWorld reports sample-weighted accuracy
+(Avg) and the unweighted mean accuracy across subtasks (Avg-C).
+3.2
+
+Hardware and Inference Frameworks
+
+Next, we introduce the devices, inference frameworks, and quantization settings used in our
+measurement study.
+3.2.1 Devices. To study how NPU architecture and deployment platform affect on-device VLM
+inference, we select three platforms spanning two generations of Qualcomm Hexagon NPUs and
+an alternative NPU architecture, as summarized in Table 2. Qualcomm’s Snapdragon 8 series is a
+representative platform for on-device AI, a market in which Qualcomm accounted for 58% of global
+SoC shipments in 2025 [19]. Within this family, we select Hexagon v73, used in Snapdragon 8 Gen
+2 and the embedded QCS8550 platform, and Hexagon v79, used in Snapdragon 8 Elite [45, 46]. The
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+7
+
+Hexagon v73 configuration combines Q6 scalar control, four programmable HVX vector units, and
+one HMX matrix accelerator, with 8 MiB of VTCM supporting on-chip data reuse. The Hexagon v79
+configuration increases the HVX count from four to six, while retaining one HMX unit and 8 MiB
+of VTCM, as summarized in Table 2. Selecting both therefore captures an established Hexagon
+configuration and its subsequent expansion of vector resources across smartphone and embedded
+deployments. To complement this generational comparison, we include the RK3588-based Orange
+Pi 5 Plus, whose RKNPU uses specialized CNA, DPU, and PPU units [50].
+3.2.2 Inference Frameworks and Quantization. To evaluate on-device inference on CPUs, GPUs,
+and NPUs, we select the best-performing inference framework for each backend in 2026.
+Inference frameworks. We use MNN 3.6.1 [20] for CPU and OpenCL GPU baselines, GenieX
+0.7.0 [41] with ggml-hexagon for Qualcomm Hexagon, and RKLLM 1.3.1 [49] for Rockchip RKNPU.
+We ensure that all operators in the evaluated models run on the target hardware, i.e., the NPU or
+GPU, without CPU fallback.
+Quantization. For MNN, we use INT8 for the vision module and 4-bit HQQ for the LLM
+module [7, 20]. For GenieX, we use the GGUF weight format [16], with Q4_0 for the LLM module
+and Q8_0 for the vision module, except for NEO1.5’s convolutional vision module, which remains
+in F16. For RKLLM, we use INT8 for both weights and activations [49].
+3.3
+
+Measurement Pipeline
+
+We measure latency, memory usage, and therController
+Devices
+mal behaviour to assess on-device VLM effiHost Device
+ciency, and evaluate accuracy on public bench...
+RhinoPi X1
+marks using the same deployment configuraModel
+HuggingFace
+tions. All evaluations use the setup in Figure 2,
+Dataset
+OrangePi 5 +
+comprising a controller host and the three deMMMU OCRBench MTVQA MME-RealWorld
+ViewSpatial
+ModelScope MMStar RealWorldQA
+vices in Table 2.
+VisualWebBench
+Mathkangaroo
+SQA-IMG
+OnePlus 13T
+For latency measurements, we configure
+each backend to run at its highest target
+frequency: CPUs at 4.32/3.53 GHz on One- Fig. 2. Measurement pipeline: the host fetches models
+Plus 13T, 3.2/2.8/2.0 GHz on Rhino Pi-X1, and and datasets, deploys them via SSH/ADB, and collects
+2.304/1.8 GHz on Orange Pi 5 Plus; the Rhino inference outputs and runtime measurements.
+GPU at 680 MHz; and the Orange Pi GPU/NPU
+at 1.0 GHz. We use synchronous single-request execution, with 2 s between runs. Each process
+loads one model, and the measurement excludes process startup and model loading.
+We measure vision-encoding throughput (megapixels/s, MP/s), prefill throughput (input tokens/s),
+and decode throughput (output tokens/s) in separate tests, varying image resolution, input sequence
+length, and initial context length, respectively. Vision-encoding throughput is the input image’s
+megapixel count divided by its encoding latency. Sequence and context lengths are based on
+actual token counts. We monitor memory usage during prefill by sampling process and system
+counters through Linux procfs, and thermal behaviour during inference by sampling temperatures
+through Linux thermal sysfs [55], both at a target interval of 100 ms. On the OnePlus 13T, NPU-zone
+temperature is the maximum reading across the HVX/HMX thermal sensors at each sampling point,
+while skin-zone temperature represents the device’s exterior surface temperature [4] and is reported
+as the maximum reading across the selected skin thermal sensors. For each configuration, we
+perform three warm-up runs followed by ten measured runs and report the mean of the measured
+results.
+Model / Dataset source
+
+Qwen3.5
+
+Gemma4
+
+InternVL3.5
+
+8
+
+Yang et al.
+
+4
+
+VLM Inference Performance on Edge NPUs at a Glance
+
+Before presenting the detailed kernel-level performance analysis, we first examine on-device
+VLM inference in two real-world workloads: GUI interaction and video understanding. For both
+workloads, we measure NPU inference speed and memory footprint across six VLMs (Qwen3.5-2B,
+Gemma4-E2B, InternVL3.5-1B, SmolVLM2-500M, NEO1.5-2B-SFT, and Mono-InternVL-2B) and
+characterize thermal behaviour using Qwen3.5-2B as a representative case. For GUI interaction,
+we use the MAI-UI Wi-Fi navigation example [56]. This workload comprises five inference turns,
+each taking one to three screenshots and a textual action history as input to generate the next
+action or a completion response. For video understanding, we use a video-summarization workload
+following the VideoXum input configuration [29], processing 512 frames at 224×224 resolution
+sampled at 1 FPS before generating a summary. Figure 3 reports vision encoding, prefill, and decode
+throughput across the six models. Figure 4 shows temperature traces during Qwen3.5-2B inference
+on the OnePlus 13T using GenieX for the two workloads. Figure 5 reports the deployed LLM weight
+sizes and KV-cache budgets.
+NEO1.5-2B-SFT
+
+1008²
+
+0
+
+1024
+
+Input resolution (px)
+
+16.6
+
+5.7
+
+3.5
+
+6.9
+
+6.1
+
+11.4
+
+19.7
+
+7.1
+
+4.6
+
+11.7
+
+8.2
+
+5.9
+
+11.2
+6.1
+
+8.8
+
+11.5
+
+16.9
+7.2
+
+8.1
+
+12.1
+
+22.9
+
+26.7
+
+29.3
+
+20.9
+12.9
+
+8.4
+
+12.4
+
+14.5
+
+7.7
+
+18.4
+
+16.0
+
+12.7
+
+12.5
+
+39.9
+
+35.5
+
+24.6
+
+24.3
+
+16.3
+9.1
+
+21.7
+
+12.9
+
+19.2
+
+12.7
+
+48.0
+
+41.2
+
+25.4
+
+24.4
+
+22.9
+
+18.6
+
+10.5
+
+12.9
+
+27.1
+12.9
+25.5
+
+25.4
+
+12.4
+
+22.1
+
+36.9
+13.1
+
+13.2
+
+24.6
+13.6
+
+29.3
+
+44.6
+
+35.1
+
+13.8
+105.7
+
+4096
+
+0
+
+1024
+
+Text prompt length (tokens)
+
+2048
+
+3072
+
+25.1
+
+13.2
+
+29.0
+
+15.5
+
+42.2
+
+31.6
+
+17.6
+
+20.0
+
+36.6
+
+64.6
+
+87.0
+45.1
+
+25.7
+
+25.5
+
+21.9
+
+512
+
+37.7
+
+79.9
+25.7
+
+50
+
+26.2
+
+2088.5
+318.7
+
+3502.8
+
+3072
+
+100
+
+2898.9
+
+1522.8
+
+2295.2
+
+1051.8
+
+325.1
+
+3921.5
+
+2048
+
+3192.0
+
+1491.4
+
+1040.9
+
+330.7
+
+2487.5
+
+4394.1
+
+3642.2
+
+OnePlus 13T (Hexagon v79)
+
+1691.6
+
+1067.4
+
+336.0
+
+2615.1
+
+4952.0
+
+4005.1
+
+2749.8
+
+512
+
+1686.7
+
+1057.4
+
+4178.2
+
+338.2
+
+2000
+
+896²
+
+20
+
+13.2
+
+134.0
+
+939.7
+
+1390.7
+
+40
+
+1166.5
+
+599.0
+
+1002.3
+136.5
+
+475.3
+
+1545.2
+
+1266.3
+
+623.8
+
+478.4
+
+139.9
+
+1094.0
+
+1719.4
+
+1445.9
+
+651.3
+
+143.7
+
+482.4
+
+1161.9
+
+1919.4
+
+1205.0
+
+673.2
+
+1670.3
+
+Rhino Pi-X1 (Hexagon v73)
+1585.8
+
+2119.7
+
+4000
+
+1539.0
+
+6000
+
+1018.0
+
+0.55
+
+1.02
+
+672²
+
+10
+
+0
+
+OnePlus 13T (Hexagon v79)
+0.55
+0.39
+
+448²
+
+0.45
+0.25
+0.34
+
+224²
+
+0.74
+0.79
+0.45
+0.61
+
+0.70
+
+0.77
+
+0.70
+0.20
+0.11
+
+0.47
+0.05
+0.03
+0.19
+
+0.0
+
+7.7
+
+300.5
+
+20
+198.1
+
+594.5
+
+451.1
+
+418.0
+
+369.0
+
+182.0
+
+254.3
+
+643.0
+
+601.2
+
+599.2
+
+233.3
+
+928.7
+
+761.7
+
+382.2
+
+280.8
+
+675.4
+
+303.5
+
+1275.7
+
+915.7
+468.7
+
+694.3
+
+371.2
+
+501.6
+
+Decode throughput (tokens/s)
+30
+
+0
+
+OnePlus 13T (Hexagon v79)
+1.0
+
+Mono-InternVL-2B
+
+Orange Pi 5 Plus (RKNPU)
+
+350.4
+
+1330.6
+
+378.8
+
+699.7
+
+399.2
+
+1015.3
+
+484.2
+
+1000
+
+650.5
+
+2000
+
+5075.9
+
+0.0
+
+0.5
+
+InternVL3.5-1B
+
+0
+
+Rhino Pi-X1 (Hexagon v73)
+
+477.5
+
+0.53
+0.28
+
+0.34
+0.42
+
+0.23
+0.30
+
+0.37
+
+0
+3000
+
+0.30
+0.19
+
+0.2
+
+0.24
+0.13
+0.17
+
+0.32
+0.11
+0.06
+
+0.25
+0.03
+0.01
+0.09
+
+0.4
+
+0.38
+
+Rhino Pi-X1 (Hexagon v73)
+
+0.6
+
+1000
+500
+
+0.00
+
+145.2
+
+0.14
+0.05
+
+0.08
+
+0.12
+0.07
+0.08
+
+1500
+
+0.04
+
+0.05
+
+0.05
+
+0.01
+0.00
+0.03
+
+0.03
+0.02
+
+0.10
+
+0.08
+0.06
+0.04
+0.05
+
+0.10
+
+0.12
+
+0.14
+
+0.15
+
+SmolVLM2-500M
+
+LLM prefill throughput (tokens/s)
+
+7.0
+
+Gemma4-E2B-it
+
+Orange Pi 5 Plus (RKNPU)
+
+11.4
+
+Qwen3.5-2B
+
+Vision encode throughput (MP/s)
+Orange Pi 5 Plus (RKNPU)
+
+4096
+
+Context length (tokens)
+
+Fig. 3. Vision-encoding, prefill, and decode throughput of six VLMs across three NPU stacks. Vision inputs:
+224–1008 pixels per side; prefill inputs and initial decode contexts: 512–4096 tokens. Colours identify models;
+RKLLM and GenieX use RKNPU and Hexagon, respectively.
+
+Temperature (°C)
+
+Vision encode
+
+LLM prefill
+
+LLM decode
+
+NPU zone temperature
+
+Skin temperature
+
+Multi-turn agent calls
+
+43 °C
+
+Video understanding
+
+100
+
+50
+0
+
+25
+
+50
+
+75
+
+100
+
+125
+
+150
+
+175 0
+
+20
+
+40
+
+60
+
+80
+
+100
+
+120
+
+140
+
+160
+
+Time (s)
+
+Fig. 4. NPU-zone and skin-zone temperatures of Qwen3.5-2B on the OnePlus 13T with GenieX during five
+inference turns in the MAI-UI Wi-Fi navigation task with 1080×2400 screenshots [56] and video understanding
+on VideoXum with 512 frames at 224×224 and 512 output tokens [29]. The dashed line marks a 43◦ C surfacetemperature reference [11].
+
+Memory footprint. Current edge devices provide sufficient unified memory for the tested VLMs,
+with 12 GB or more of DRAM becoming common in high-end smartphones [57]. LLM weights and
+the KV cache are major contributors to the inference memory footprint.
+Figure 5 shows the size of each model’s deployed LLM weight file, which depends strongly on
+quantization settings. With GenieX Q4_0, sizes range from 0.2 GiB for SmolVLM2-500M to 2.5 GiB
+for Gemma4-E2B. For the same models, RKLLM INT8 exports are larger, ranging from 0.5 GiB to
+7.4 GiB, respectively.
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+9
+
+2.0
+1.6
+
+40
+
+96
+
+112
+
+160
+
+0.5
+0.2
+
+0.9
+0.4
+
+2.8
+1.5
+
+7.4
+
+2.5
+
+2.8
+
+1.0
+
+12
+
+6
+
+Vision encode throughput (MP/s)
+
+LLM prefill throughput (tok/s)
+
+KV-cache memory Weight memory
+(KiB/token)
+(GiB)
+
+The KV-cache size depends on context length and per-token
+RKLLM INT8
+GenieX Q4
+memory usage. Excluding fixed states, FP16 KV-cache usage per
+5
+token varies by more than an order of magnitude across models:
+6 KiB/token for Gemma4-E2B, 12 KiB/token for Qwen3.5-2B, and
+0
+160 KiB/token for NEO1.5-2B-SFT, whose 40 full-attention layers
+200
+each maintain a 4 KiB/token FP16 cache. At a 16K-token context,
+the growing KV cache alone occupies approximately 2.5 GiB for
+100
+NEO1.5-2B-SFT and 1.8 GiB for InternVL3.5-1B, but only 0.1 GiB
+for Gemma4-E2B.
+0 5
+. ma4 nVL M2 1.5 ono
+O
+L
+r
+en3
+M
+Inference speed. Figure 3 reports NPU throughput. Across
+Qw Gem Inte molV NE
+S
+three NPUs, Qwen3.5-2B and NEO1.5-2B-SFT average 729 and
+Fig. 5. LLM weight sizes (top) and
+254 input tokens/s for prefill, and 16.7 and 11.4 output tokens/s FP16 KV-cache memory per token
+for decoding, respectively. The total latency of the workload also (bottom).
+depends on visual and textual input length, output length, and the
+inference turns. For the Wi-Fi navigation workload, Qwen3.5-2B
+on the OnePlus 13T using GenieX takes up to 37.4 s per turn and 146.4 s across the five inference
+turns, including vision encoding, prefill, and decoding, as shown by the stage intervals in Figure 4.
+For the VideoXum workload with 512 input frames and a 512-token summary, Figure 4 shows
+that Qwen3.5-2B on OnePlus 13T using GenieX spends 97.6 s on vision encoding and prefill before
+decoding begins and 120.3 s in total to generate the summary. For the same video workload, NEO1.52B-SFT takes 153.3 s of model inference on OnePlus 13T. These results indicate that current NPU
+throughput remains insufficient for fast responses in these workloads.
+Thermal behaviour. We also measure temperature changes
+0.46
+200
+LLM prefill (tok/s)
+Vision encode (MP/s) 0.44
+during inference. As shown in Figure 4, during Qwen3.5-2B infer180
+0.42
+ence on the OnePlus 13T’s Hexagon v79 NPU using GenieX for
+160
+0.40
+GUI interaction, NPU-zone temperatures rapidly reach approx0.38
+140
+imately 95◦ C during the first vision-encoding stage and peak at
+0.36
+107◦ C in subsequent turns, as the high-resolution GUI screen120
+0.34
+shots impose substantial vision-encoding and prefill workloads.
+100
+0.32
+In contrast, NPU-zone temperatures remain mostly around 50–
+75
+80
+85
+90
+95
+100
+◦
+65 C while processing the low-resolution frames for the video
+NPU zone temperature (°C, mean)
+understanding task, before rising to approximately 78◦ C during Fig. 6. Stage throughput versus
+decoding. Heat generated by sustained computation spreads to mean NPU-zone temperature durthe device body, raising skin-zone temperatures. Skin-zone tem- ing MAI-UI.
+peratures continue to rise across successive execution phases,
+peaking at approximately 69◦ C for the GUI task and 55◦ C for the video understanding task.
+This heat accumulation also degrades sustained inference performance. Figure 6 shows that
+throughput during vision encoding and prefill decreases as the NPU heats up during the MAI-UI
+workload. At high temperatures, thermal throttling lowers the NPU’s operating frequency, reducing
+throughput in both stages.
+Our measurements of two on-device VLM applications show that the tested devices have sufficient
+memory for inference, but latency and thermal management limit deployment. We therefore
+examine how model architecture, framework runtime, and NPU execution characteristics affect
+inference efficiency and discuss deployment implications.
+In § 5, we analyze kernel bottlenecks in vision encoding and prefill; in § 6, we examine how
+attention affects CPU/NPU decoding efficiency; and in § 7, we study model and input resolution
+selection based on accuracy and latency.
+
+10
+
+Yang et al.
+
+×2242
+
+Matmul
+
+Conv
+
+Attention
+
+×4482
+
+×6722
+
+×8962
+
+Linear Attention
+×10082
+
+Norm
+
+256
+
+512
+
+Elementwise
+
+Reduction
+
+1024
+
+3072
+
+Vision encode
+
+2048
+
+4096
+
+LLM prefill
+RKNPU
+
+100
+
+0
+100
+
+Hexagon v79 Hexagon v73
+
+Latency share (%)
+
+50
+
+50
+0
+100
+50
+0
+
+Qwen3.5
+
+Gemma4
+
+SmolVLM2
+
+InternVL3.5
+
+Qwen3.5
+
+Gemma4
+
+SmolVLM2
+
+InternVL3.5
+
+NEO1.5
+
+Mono-InternVL
+
+Fig. 7. We profile compute-intensive kernel latency shares in vision encoding and LLM prefill under a single
+request on three NPUs: OnePlus 13T Hexagon v79, Rhino Pi-X1 Hexagon v73, and Orange Pi 5 Plus RKNPU.
+Each row corresponds to one NPU. The left half reports vision encoding for the four encoder-based models.
+The right half reports LLM prefill for all six models. We test image resolutions from 224×224 to 1008×1008
+and prefill input lengths from 256 to 4096 tokens to cover different workload intensities.
+
+5
+
+Vision Encoding and Prefill Efficiency on Edge NPUs
+
+Prior work identifies the NPU as an efficient accelerator for compute-intensive workloads in ondevice inference, including vision encoding and LLM prefill [8, 38, 64]. The high latency of vision
+encoding and prefill measured in § 4 motivates our RQ1: Which kernel-level factors govern NPU
+efficiency during vision encoding and prefill?
+Figure 7 shows profiled kernel latency by image resolution and prefill length. Full attention
+contributes up to 89.4% for Qwen3.5-2B vision encoding on RKNPU and 66.5–70.3% for SmolVLM2500M prefill on Hexagon. Linear attention (GDN) contributes 54.5–61.7% for Qwen3.5-2B prefill
+on Hexagon v73/v79 over 256–4096 input tokens. Full-attention latency rises with resolution and
+prefill length; GDN’s latency share remains nearly constant over the tested lengths.
+These observations motivate a detailed analysis of the execution of full attention (§ 5.1) and
+linear attention (§ 5.2) on edge NPUs.
+5.1
+
+Softmax Limits Full-Attention Efficiency on NPUs
+
+To identify the factors limiting full-attention efficiency on edge NPUs, we analyze two common
+implementations: the FlashAttention kernel in GenieX’s Hexagon backend [13] and the scaled
+dot-product attention (SDPA) implementation in RKLLM for RKNPU [59]. We find that softmax
+limits full-attention performance in both implementations. Specifically, it saturates the compute
+capacity of Hexagon’s HVX unit (§ 5.1.1) and forms a bottleneck on RKNPU (§ 5.1.2). In § 5.1.2, we
+further examine how the imbalance between softmax and matrix computation leaves NPU matrix
+engines idle. We also discuss why this underutilization persists during inference with a batch size
+of one, which is typical on edge devices, and how it can be potentially avoided.
+5.1.1 HVX Limits FlashAttention Performance. On Hexagon NPUs, the Hexagon Matrix eXtensions
+(HMX) compute multiple dot products in parallel and retain partial sums in dedicated accumulators [43]. The Hexagon Vector eXtensions (HVX) accelerate elementwise operations, reductions,
+and data rearrangement using wide single-instruction, multiple-data (SIMD) instructions that process multiple elements in parallel and rearrange them within and across vectors [42]. In GenieX’s
+FlashAttention implementation, Q6 coordinates data movement and schedules asynchronous execution on HMX and HVX, overlapping their work across tiles. HMX computes attention scores and
+multiplies attention weights by the values, while HVX computes softmax and writes back completed
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+11
+
+Q/K/V pack (HVX)
+Softmax (HVX)
+Epilogue (HVX)
+
+103
+
+QKT / P·V (HMX)
+Total (Full Attention)
+
+5000
+
+619 GOPS HVX (6 context)
+2048
+
+S=3072~16384
+~526.6 GOPS
+
+512
+
+102
+
+192
+64
+
+FA softmax (33 op/element)
+
+0
+
+0.2
+
+3k
+
+2k
+
+2
+
+1k
+
+51
+
+8
+19
+2
+25
+6
+
+12
+
+64
+
+101
+
+0.5
+
+1
+
+2
+
+4
+
+10
+
+Arithmetic intensity (operation/byte)
+
+Atomic ops / softmax element
+
+10000
+
+Throughput (GOPS)
+
+Execute Latency (us)
+
+output tiles in parallel with HMX computation [41]. Data dependencies constrain this overlap: HMX
+must wait for inputs produced by HVX, and the slower unit limits pipeline throughput. Therefore,
+we examine which unit limits the performance of the attention kernel.
+20
+
+20
+
+10
+
+Add / sub
+Multiply
+Convert
+Max / compare / select
+Shift / shift-add
+Permute
+Broadcast
+
+9
+
+2
+
+2
+
+Scale &
+reorder
+
+Convert &
+row sum
+
+0
+Center & Exponential
+clamp
+(exp2)
+
+Sequence length (tokens)
+
+(a) Softmax dominates FA latency
+
+(b) Softmax GOPS roofline
+
+(c) Atomic ops from disassembly
+
+Fig. 8. FlashAttention on the Hexagon HTP v79. The full kernel is profiled during text prefill as the input
+sequence length grows from 64 to 3072 tokens, and the softmax used for the roofline is swept over sequence
+lengths of 64–16384 tokens, with the latency of each point taken as the median of 60 repeated executions.
+
+Softmax execution on HVX is compute-bound, limiting FlashAttention performance.
+Figure 8a shows the latency breakdown of matrix computation, softmax computation, and output
+processing within a FlashAttention kernel during prefill on Hexagon v79. As shown, Softmax
+dominates the total kernel latency, particularly at longer input lengths. For an input of 1024 tokens,
+softmax on HVX takes 1.87 ms out of the 2.76 ms kernel latency, compared with only 0.28 ms for
+matrix computation on HMX. The proportion of total kernel latency spent on softmax rises from
+67.9% to 71.0% as the input length increases to 3072 tokens.
+Figure 8b shows the roofline model for HVX on Hexagon v79 alongside softmax throughput.
+The results clearly show that softmax execution on HVX is compute-bound. Specifically, softmax
+throughput increases as the sequence length grows from 64 to 3072 tokens, then plateaus at
+approximately 526.6 GOPS for sequence lengths up to 16384 tokens, reaching 85% of the 619 GOPS
+HVX compute ceiling. Because HMX depends on the softmax output to compute the attention
+output, compute-bound softmax execution on HVX limits overall FlashAttention performance
+despite HMX’s high compute capacity.
+The lack of native exponential instructions makes HVX the bottleneck in FlashAttention. Equation 1 gives the softmax formulation:
+p=
+
+exp(s − max(s))
+,
+sum(exp(s − max(s)))
+
+(1)
+
+where s denotes a row of attention scores and p denotes the corresponding normalized attention weights. Softmax subtracts the row maximum from each score, computes the exponential
+elementwise, and divides each result by the sum of the exponentials.
+HVX lacks native exponential instructions, so GenieX implements exp2 using vector instructions,
+which expresses the input as 𝑥 = 𝑘 + 𝑟 , where 𝑘 is an integer and 𝑟 is the fractional part, so
+2𝑥 = 2𝑘 2𝑟 ≈ 2𝑘 𝑃 (𝑟 ). Starting from 𝑎 6 , it evaluates 𝑃 (𝑟 ) = 𝑎 0 + 𝑎 1𝑟 + · · · + 𝑎 6𝑟 6 by repeatedly
+multiplying by 𝑟 and adding the next coefficient, using six multiplications and six additions. It then
+adjusts the FP16 exponent bits to scale the result by 2𝑘 . Figure 8c shows our disassembly results:
+polynomial evaluation and exponent adjustment account for 20 of the 33 operations per softmax
+element. For longer sequences, these repeated operations push HVX toward its compute limit,
+making softmax the bottleneck in FlashAttention.
+
+12
+
+Yang et al.
+
+Finding #1: Softmax is the execution bottleneck for FlashAttention on Hexagon v79. It drives
+softmax to 85% of the measured HVX compute roof, making HVX compute capacity limit FlashAttention performance.
+
+% of full attention time
+
+5.1.2 From Softmax Bottlenecks to NPU Pipeline Bubbles. Prior work has explored accelerating
+softmax on CPUs [17] and dedicated compute units [50] by replacing expensive exponential
+computation with lookup table (LUT) operations [6, 53, 74]. However, we find that reducing the
+cost of exponential computation alone does not necessarily eliminate the end-to-end throughput
+bottleneck in full attention. We use RKNPU as a case study and analyze its attention latency
+breakdown, focusing on softmax execution using the hardware LUT built into its DPU [50].
+Figure 9 shows the latency breakdown of full attention on
+80
+438.9 ms
+RKNPU. The CNA (Convolution Neural Network Accelerator)
+performs matrix computation, while the DPU (Data Processing
+40
+66.5%
+Unit) performs table lookups for softmax computation. Despite
+111.4 ms
+109.7 ms
+16.9%
+16.6%
+using a dedicated compute unit, softmax remains the bottleneck
+0
+Memory
+access
+CNA
+matmul
+DPU
+(softmax)
+in attention execution. Specifically, softmax computation on the
+DPU accounts for 66.5% of the step latency, compared with 16.9%
+Fig. 9. Full-attention step time
+for matrix multiplications on the CNA.
+share on the RK3588 RKNPU [50]
+More importantly, the workload imbalance between the maby unit: CNA matmul, DPU (softtrix and non-matrix compute units limits end-to-end attention max), and memory reads and
+throughput in the asynchronous execution pipeline. Softmax com- writes.
+putation can delay the inputs required by the matrix engine. If no
+independent matrix work is ready, the engine remains idle while waiting for these inputs. We refer
+to this dependency-induced idle interval as a pipeline bubble. Such bubbles can also arise on other
+NPUs, i.e., Hexagon with separate matrix and non-matrix execution units [3, 21, 27, 28, 31, 37, 48, 52].
+1
+
+Tile Load & Prepare
+
+HMX Tile Prep (HVX)
+
+2
+
+(DDR → VTCM)
+
+VTCM
+
+3
+
+QKT (HMX)
+
+4
+
+Masked Softmax (HVX)
+
+PV (HMX)
+
+5
+
+6
+6 a HVX
+
+2 Q Q interleave
+
+DMA / L2 fetch
+
+2 K K transpose + interleave
+
+DDR
+
+2 V V column-tile interleave
+
+Matmul
+
+S tile = q tile
+
+P tile = Softmax(
+
+T
+
+· k tile
+
+S tile
+
+√d
+
+Matmul
+
++ M)
+
+Normalize & Store
+−1
+
+D = diag(1 /ℓ )
+
+6 b HMX O norm = D
+
+−1
+
+· O acc
+
+O tile = P tile · v tile
+6 c HVX
+
+Deinterleave & Store
+
+Repeat for next tile on KV axis
+Iter KV tile 0
+
+Q6 Scheduling
+
+1
+
+0
+
+2Q
+
+0
+
+2K
+
+3
+
+0
+
+0
+
+2V
+
+HMX Engine
+
+HVX Workers
+
+Iter KV tile 1
+1
+
+2K
+
+3
+
+0
+
+3
+
+2 Q
+
+0
+
+2 K
+
+0
+
+2 V
+
+1
+
+2 K
+
+1
+
+4
+
+3
+
+4
+
+0
+
+1
+
+2V
+
+3
+
+2
+
+Iter KV tile 2
+5
+
+0
+
+4
+
+1
+
+2
+
+softmax
+
+3
+
+2V
+
+Bubble
+
+1
+
+0
+
+2
+
+2K
+
+2K
+
+3
+
+1
+
+2 V
+
+2
+
+2 K
+
+2
+
+3
+
+5
+
+4
+
+1
+
+3
+
+5
+
+1
+
+0
+
+softmax
+
+4
+
+Final epilogue
+
+…
+
+2
+
+Bubble
+
+2
+
+2 V
+
+3
+
+3
+
+2 K
+
+5
+
+3
+
+5
+
+4
+
+2
+
+1
+
+N
+
+…
+
+softmax
+
+6a
+
+5
+
+…
+
+6b
+
+N
+
+6 a
+
+6c
+
+6 b
+
+6 c
+
+Fig. 10. FlashAttention pipeline on the Hexagon NPU. Top: six execution stages. Bottom: a schematic schedule
+showing Q6 dispatch and overlapping HMX/HVX execution across successive KV tiles. HMX completes its
+ready matrix tasks and then waits for HVX softmax outputs, creating pipeline bubbles.
+
+Figure 10 illustrates the deployed Hexagon FlashAttention pipeline. Q6 schedules HMX matrix
+computation and HVX vector computation asynchronously, allowing execution to overlap across
+tiles. HMX completes its ready matrix tasks before HVX finishes softmax and produces the inputs
+for the next dependent matrix task. Operand preparation for another tile is also queued behind the
+same HVX work. HMX therefore remains idle, creating a pipeline bubble that recurs across tiles.
+Pipeline bubbles pose a unique challenge for edge VLM inference. Cloud serving systems commonly use request- or iteration-level batching to improve hardware utilization [1, 23, 66]. Multiple
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+13
+
+concurrent requests provide independent work that can help hide bubbles when the runtime permits overlap. Edge inference, however, typically uses a small batch size, often just one request.
+Optimizations developed for cloud serving may therefore not transfer directly to edge inference.
+Our observations suggest that future edge NPU designs could benefit from dedicated softmax
+acceleration and better workload balance between matrix and non-matrix compute units to improve
+end-to-end attention performance.
+Common Belief: Lookup-table softmax relieves the NPU’s attention bottleneck and compute
+pressure [17].
+Finding #2: Hardware LUT softmax alone cannot eliminate NPU pipeline bubbles. Workload
+imbalance between matrix and non-matrix units causes idle stalls: on RKNPU DPU LUT-based
+softmax dominates latency, while on Hexagon HMX waits for HVX softmax results. These bubbles
+waste matrix-engine resources and persist for single-request edge inference, highlighting the need
+for balanced throughput between softmax and matrix computation for high attention efficiency.
+5.2
+
+Inefficient Linear Attention on Edge NPU
+
+11.43 ×
+
+Hexagon v79
+
+6.32 ×
+
+4
+
+Hexagon v73
+
+2.74 ×
+
+2
+
+Faster than GPU
+
+1
+
+0.70 ×
+
+0.5
+
+Slower than GPU
+0.29 ×
+
+102
+
+6
+
+4
+
+HVX (FP32)
+HMX (FP16 GDN kernel)
+GPU MNN fp16
+
+6.42 ×
+
+5
+
+101
+
+3
+2
+
+convert
+load
+MPY
+HMX util.
+
+ALU
+store
+pack
+HVX Inst.
+
+4
+3
+2
+
+1
+
+1
+
+0.25
+0.125
+
+0
+Matmul/Conv
+
+Full Attn
+
+GDN
+
+64
+
+128
+
+256
+
+512
+
+1024
+
+Sequence Length
+
+(a) Operator speedup
+
+(b) GDN latency
+
+2048
+
+HVX Inst. Count (M)
+
+8
+
+HMX util %
+
+16
+
+latency (ms)
+
+Speedup (Hexagon / Adreno)
+
+Linear attention [22] represents token history with a fixed-size recurrent state matrix, avoiding a
+growing KV cache and improving memory and computational scaling. This makes it promising for
+edge devices with limited memory and compute. However, we find that these algorithmic gains
+might not always improve NPU performance.
+
+0
+64
+
+128
+
+256
+
+512
+
+1024
+
+2048
+
+Sequence Length
+
+(c) HMX/HVX profiling
+
+Fig. 11. GDN text prefill on Hexagon. Adreno is the GPU baseline; (c) profiles the FP16 HMX kernel.
+
+5.2.1 Linear Attention Underperforms on Hexagon. We study linear-attention execution on NPUs
+using GenieX’s Gated DeltaNet (GDN) as a representative implementation [65]. On Hexagon,
+the compiled GDN kernels execute either token-by-token vector recurrence on HVX or chunked
+GEMM-based recurrence on HMX. Specifically, the FP32 implementation uses token-by-token vector
+recurrence, whereas the FP16 implementation uses chunked GEMM-based recurrence [71] with a
+multiplication-only approximation. We evaluate both implementations and use linear-attention
+performance on Adreno mobile GPUs as a baseline for comparison. Figure 11 illustrates the results.
+At a sequence length of 1024 tokens, Figure 11a shows that Hexagon NPUs accelerate matrix
+multiplication and convolution by 6.3–11.4× and full attention by 2.7–6.4× over the Adreno GPU
+baseline. In contrast, the HVX GDN kernel delivers approximately 30% and 71% lower throughput
+on Hexagon v79 and v73, respectively, relative to MNN OpenCL’s chunked GEMM-based GDN
+implementation on Adreno.
+Figure 11b further shows that the FP16 GDN kernel on HMX still cannot close the performance
+gap. Across sequence lengths of 64–2048 tokens, its latency is approximately 990% to 1867% higher
+than that of MNN OpenCL’s FP16 GDN implementation on the Adreno GPU.
+
+14
+
+Yang et al.
+
+Activation–Weight GEMM
+Activation
+S × C in
+
+FP16
+
+Weight
+
+Cout × Cin
+
+FP16
+
+Double-Activation GEMM
+Activation 1
+
+HMX
+
+A · WT → O
+
+acc
+
+FP16
+
+FP16
+
+O
+
+Activation 2
+
+FP16
+
+FP16
+
+S × C out
+
+HMX
+
+A1 · (A2T)T → Oacc
+
+S × C in
+
+Cin × Cout
+
+FP16
+
+HVX Transpose A2
+Cin × Cout → Cout × Cin
+
+O
+
+S × C out
+
+FP16
+
+Fig. 12. Two HMX GEMM data flows. Left: activation–weight GEMM 𝐴 · 𝑊 ⊤ → 𝑂 with fixed model weights
+that can be packed offline and reused. Right: GDN double-activation GEMM 𝐴1 · 𝐴2 → 𝑂, where both
+operands are activations; because the HMX transposes its second operand automatically, 𝐴2 must be pretransposed by the HVX from 𝐶 in × 𝐶 out to 𝐶 out × 𝐶 in before every GEMM. Shapes are shown at the paper-level
+FP16 algorithm view.
+
+Common Belief: GDN’s fixed-size state should make its attention layers more efficient than full
+attention in long contexts [65].
+Finding #3: On the Hexagon NPUs, GDN runs slower than the Adreno GPU even though full
+attention is accelerated: at a sequence length of 1024 tokens, GDN achieves only 0.29–0.70×
+speedup relative to the GPU, versus 2.7–6.4× for full attention, as Figure 11a shows. The FP16 HMX
+kernel stays close to the FP32 HVX recurrence, and both exceed GPU latency across sequence
+lengths of 64–2048 tokens, as Figure 11b shows.
+5.2.2 Tensor layout transformations on HVX limit GDN performance on NPUs. Both the HMX kernel
+on the NPU and the OpenCL kernel on the GPU use chunked GEMM computations, yet their
+GDN latencies differ substantially. To explain this gap, Figure 12 contrasts a GEMM using model
+weights that remain fixed during inference with GDN’s double-activation GEMMs, both mapped to
+HMX. The runtime operands of these double-activation GEMMs require additional tensor layout
+transformations on HVX.
+For a GEMM that maps 𝑀 input vectors of length 𝐶 in to 𝑀 output vectors of length 𝐶 out , HMX
+expects operand shapes of 𝑀 × 𝐶 in and 𝐶 out × 𝐶 in [43]. In a standard linear layer, these input
+vectors are the token representations processed together. The model weights remain fixed during
+inference, so they can be converted and packed offline, then reused during inference, as illustrated
+in Figure 12 (left). However, GDN’s chunked recurrence introduces many double-activation GEMMs,
+as shown in Figure 12 (right). Activations for later chunks depend on outputs from earlier chunks,
+so 𝐴2 cannot be prepared offline. Instead, HVX must transpose 𝐴2 from 𝐶 in × 𝐶 out to 𝐶 out × 𝐶 in at
+runtime. As a result, HMX utilization is only 3.8–3.9%, while HVX instruction counts rise roughly
+linearly with sequence length and are dominated by conversion, ALU, and load/store operations, as
+demonstrated in Figure 11c.
+Finding #4: The GDN HMX kernel on Hexagon NPU suffers from HVX-side bottlenecking.
+Although the chunked matrix representation is offloaded to HMX, HVX is forced to transpose
+and repack the second operand ahead of each GEMM invocation. Consequently, HMX utilization
+falls to just 3.8–3.9%, and HVX overhead dominates kernel execution time (Figure 11c).
+Opportunity: Where the recurrence’s data dependencies allow, asynchronous HMX/HVX execution can overlap HVX transposition for one activation operand with HMX GEMM computation
+on another.
+6
+
+Decoding Efficiency on Edge NPUs
+
+Prefill processes input tokens in parallel using matrix–matrix multiplications (GEMMs), whereas
+decoding with a batch size of one generates tokens sequentially through repeated matrix–vector
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+15
+
+multiplications (GEMVs). Each decoding step accesses model weights and attention states, generating substantial memory traffic and making memory bandwidth a key performance constraint
+on edge devices. Therefore, prior work favors CPUs over GPUs or NPUs for such memory-bound
+workloads on edge devices [8, 63, 69].
+However, our results show that neither the CPU nor the NPU consistently provides faster
+decoding across models, as shown in Figure 13. This motivates RQ2: Which kernel-level factors
+determine whether the CPU or NPU performs better during autoregressive decoding? In § 6.1, we use
+module-level CPU/NPU profiles to explain why the faster backend varies across models. In § 6.2,
+we analyze how attention configurations affect execution efficiency on the two backends.
+
+3072
+
+12.6
+
+5.7
+
+6.1
+
+4.9
+
+3.5
+
+34.5
+
+18.5
+
+20.5
+
+14.5
+
+19.7
+
+25.1
+
+13.2
+
+16.0
+
+8.7
+
+7.7
+
+7.8
+
+27.0
+
+53.2
+
+35.5
+
+37.4
+
+60.5
+
+39.9
+
+24.3
+
+32.3
+
+24.6
+
+10.4
+
+29.0
+
+27.1
+
+41.2
+
+15.5
+
+4096
+
+9.3
+
+46.0
+
+74.5
+
+48.0
+
+24.4
+
+33.7
+
+25.4
+
+11.8
+
+31.6
+
+18.4
+
+12.5
+
+26.5
+
+13.0
+
+12.7
+
+22.8
+
+16.3
+
+19.2
+
+10.7
+
+4096
+
+9.1
+
+36.1
+
+62.7
+
+21.7
+
+12.9
+
+27.2
+
+14.4
+
+12.7
+
+18.6
+
+13.1
+
+10.5
+
+25.5
+31.4
+
+17.6
+
+13.2
+
+2048
+
+16.6
+
+6.9
+
+17.5
+
+11.4
+
+8.0
+
+14.7
+
+7.1
+
+8.2
+
+6.2
+
+4.6
+
+42.3
+
+22.7
+
+19.7
+
+5.9
+
+17.8
+
+11.7
+
+8.9
+
+17.2
+
+8.8
+
+8.0
+
+6.1
+
+51.3
+22.9
+
+29.3
+47.2
+59.3
+
+NPU (hatched)
+
+3072
+42.2
+
+95.0
+
+64.6
+
+25.4
+
+37.4
+
+25.5
+
+18.0
+
+39.2
+
+36.6
+
+45.1
+
+20.0
+
+19.2
+
+81.0
+
+2048
+
+1024
+
+CPU (solid)
+
+3072
+
+22.9
+
+76.4
+27.1
+
+12.9
+
+27.9
+
+15.9
+
+12.9
+
+29.8
+
+22.1
+
+29.3
+
+16.0
+
+12.4
+
+61.1
+
+95.7
+36.9
+
+13.2
+127.0
+25.7
+
+39.7
+
+25.5
+
+22.7
+
+Mono-InternVL-2B
+
+2048
+
+1024
+87.0
+
+28.6
+
+17.8
+
+13.1
+
+24.6
+
+31.9
+38.3
+
+37.7
+
+11.2
+
+7.0
+
+18.0
+
+11.5
+
+9.7
+
+19.8
+
+11.4
+
+16.9
+
+10.6
+
+26.7
+8.1
+
+18.9
+
+12.1
+
+10.6
+
+20.9
+
+12.9
+
+12.1
+
+8.4
+
+20.9
+35.1
+
+18.1
+
+13.6
+
+79.9
+21.9
+
+22.4
+
+512
+
+7.2
+
+64.4
+
+73.6
+71.3
+91.9
+
+138.2
+25.7
+
+41.1
+
+26.2
+
+46.6
+
+29.3
+7.7
+13.8
+
+44.6
+
+111.9
+
+0
+
+23.4
+
+100
+
+1024
+
+512
+105.7
+
+12.4
+
+11.2
+
+19.2
+29.0
+
+18.7
+
+13.2
+
+0
+200
+
+512
+
+NEO1.5-2B-SFT
+
+OnePlus 13T
+
+100
+
+InternVL3.5-1B
+
+Rhino Pi-X1
+
+Decode throughput (tokens/s)
+
+0
+
+SmolVLM2-500M
+
+Orange Pi 5 Plus
+
+50
+
+Gemma4-E2B-it
+
+39.7
+
+Qwen3.5-2B
+100
+
+4096
+
+Fig. 13. Decode-only throughput over 32 output tokens after text-only prefill with 512–4096-token initial
+contexts (linear scale).
+
+6.1
+
+CPU Does Not Always Lead in Decoding
+
+Figure 13 shows that neither backend consistently decodes faster across the tested deployments.
+With the context length of 4096, SmolVLM2-500M achieves 60.5 tokens/s on two Oryon Prime CPU
+cores using MNN while 39.9 tokens/s on the Hexagon NPU using GenieX. For Gemma4-E2B, the
+NPU is faster: 24.3 tokens/s and 10.4 tokens/s on the CPU.
+We then profile the attention and FFN components of decoding. Figure 14 shows the latency
+of each component summed across all decoder layers per output token. We find that FFN latency
+varies relatively little with context length and remains comparable between the CPU and NPU,
+whereas attention latency differs more substantially between the two backends. For example, with a
+context length of 4096 tokens, SmolVLM2-500M exhibits a CPU/NPU latency gap of 7.4 ms/token for
+attention but only 0.1 ms/token for FFN. The CPU executes this model’s attention faster, whereas the
+NPU executes Gemma4-E2B’s attention faster. These results identify attention execution efficiency
+as a key factor in decoding performance differences between CPUs and NPUs. We therefore ask
+why attention during decoding is slower on NPUs for some models but faster for others. To this end,
+in § 6.2, we examine the execution details of grouped-query attention (GQA) on NPUs, a widely
+used mechanism that can improve autoregressive decoding efficiency by sharing key and value
+heads within each group of query heads.
+6.2
+
+Limited Matrix Parallelism Constrains NPU Attention Efficiency
+
+During autoregressive decoding, the model generates one output token at each step. Each GQA
+group contains 𝐺 query heads with head dimension 𝑑 that share a key head and a value head over
+a context of 𝐶 tokens [2]. Full attention combines query–key scoring and value aggregation, with
+𝑓 applying score scaling, masking, and softmax:
+O = 𝑓 (QK⊤ ) V,
+
+Q ∈ R𝐺 ×𝑑 ,
+
+K, V ∈ R𝐶 ×𝑑 ,
+
+(2)
+
+16
+
+Yang et al.
+
+Module latency (ms/token)
+
+Sliding Attention
+
+Full Attention
+
+FFN
+
+GenieX NPU
+
+MNN CPU
+
+75
+20
+50
+10
+
+25
+0
+
+512
+
+1024
+
+2048
+
+3072
+
+0
+
+4096
+
+512
+
+1024
+
+Context length (Gemma4-E2B-it)
+
+2048
+
+3072
+
+4096
+
+Context length (SmolVLM2-500M)
+
+Fig. 14. CPU/NPU attention and FFN latency per decode token on OnePlus 13T.
+SmolVLM2
+4
+
+CPU Latency:NPU Latency
+
+2
+1
+0.5
+
+InternVL/Mono/NEO
+
+Qwen3.5-2B
+
+Rhino Pi-X1 (HTP v73)
+
+8
+4
+
+NPU run faster
+
+2
+
+64
+
+d=64, H=5
+d=128, H=8
+d=256, H=2
+d=512, H=1
+
+H=5, G=3
+H=8, G=2
+
+128
+
+256
+
+512
+
+1024
+
+H=2, G=4
+H=1, G=8
+
+2
+1
+0.5
+
+sweep config
+
+Rhino Pi-X1 (HTP v73)
+
+2048
+
+0.5
+0.25
+
+1
+
+head_dim(d)
+4
+
+original config
+
+1
+
+CPU run faster
+
+0.25
+32
+
+Gemma4 full
+
+2
+
+4
+
+8
+
+16
+
+32
+
+num_attention_heads/num_key_value_heads(G)
+
+Rhino Pi-X1 (HTP v73)
+
+4
+
+NPU run faster
+
+OnePlus 13T (HTP v79)
+
+2
+1
+
+CPU run faster
+
+0.5
+128
+
+256
+
+512
+
+1024
+
+context length(C)
+
+2048
+
+4096
+
+8192
+
+128
+
+256
+
+512
+
+1024
+
+2048
+
+4096
+
+8192
+
+context length(C)
+
+Fig. 15. CPU/NPU latency ratio for single-token full attention. Top: 𝑑 (left) and 𝐺 (right) sweeps on Rhino
+Pi-X1 at 𝐶 = 4096, holding other head parameters fixed; solid and dashed curves denote HMX and HVX.
+Bottom: 𝐶 sweeps on Rhino Pi-X1 (left) and OnePlus 13T (right); InternVL3.5-1B, Mono-InternVL-2B, and
+NEO1.5-2B share a curve owing to identical attention shapes. Stars and circles mark original shapes and
+controlled variants. Ratios above one favour the NPU; below one, the CPU.
+
+Together, 𝐺, 𝑑 and 𝐶 determine the available matrix parallelism.
+Matrix parallelism during decoding comes from both the model’s attention architecture and the
+current context size. The head dimension 𝑑 and GQA group size 𝐺 are determined by the model
+architecture. Figure 15 shows how these architectural parameters affect HMX-based attention
+performance relative to the CPU: larger 𝑑 provides wider matrix operands, while larger 𝐺 allows
+more query heads to be processed in parallel using shared K/V data. These properties favour HMX
+execution in Gemma4-E2B (𝑑 = 512, 𝐺 = 8). For a given model, the context size 𝐶 varies across
+requests and grows as output tokens are generated; longer contexts provide more K/V tiles to
+sustain matrix execution. The context sweeps in Figure 15 show that Qwen3.5-2B’s attention is
+faster on the CPU at short contexts but faster on the NPU at longer contexts, even though its 𝑑 and
+𝐺 remain unchanged.
+In contrast, the CPU advantage observed for SmolVLM2, InternVL3.5-1B, Mono-InternVL-2B,
+and NEO1.5-2B is also tied to GenieX’s kernel selection. With 𝑑 < 192, the measured GenieX
+implementation dispatches their decode FlashAttention to HVX [41]. This limits the use of matrix
+parallelism across 𝑑, 𝐺, and 𝐶, leaving the NPU’s HMX matrix acceleration unexploited.
+These observations suggest an opportunity to dynamically route attention computation during
+decoding between CPU and NPU backends based on the workload. Workloads with greater matrix
+parallelism could be routed to the NPU for HMX-accelerated execution, whereas those with limited
+matrix parallelism or restricted to HVX execution on the NPU could be routed to the CPU. From
+a kernel-level perspective, selecting the optimal attention backend for autoregressive decoding
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+17
+
+therefore requires a performance model that quantifies matrix computation efficiency and compares
+hardware utilization across the CPU and NPU.
+Common Belief: The CPU dominates the NPU in decode throughput [8].
+Finding #5(a): Neither hardware backend consistently achieves superior decode throughput.
+Attention efficiency accounts for a large fraction of the CPU–NPU throughput gap, whereas FFN
+latency remains comparable across the profiled models, as illustrated in Figures 13 and 14.
+Finding #5(b): NPU attention efficiency depends on the matrix parallelism exposed by 𝑑, 𝐺, and
+𝐶. Larger head dimensions, groups, and contexts can favour HMX-accelerated NPU execution;
+small shapes favour the CPU, as shown in Figure 15. This performance crossover is contingent on
+hardware compute capability, memory bandwidth, and runtime-specific implementation details.
+7
+
+Input Resolution as a Lever for Edge VLM Performance
+
+While § 5 and § 6 identify kernel-level factors governing inference efficiency on NPUs, this section
+examines input resolution as an overlooked lever that strongly affects end-to-end VLM inference
+performance on edge devices. In practice, input images are typically processed at the default
+resolution specified in the model configuration. However, the accuracy gains from higher resolution
+depend on the task, while its TTFT cost depends on preprocessing and the inference stack.
+Motivated by this observation, we pose RQ3: Which input resolutions yield substantial gains
+in task accuracy with modest TTFT overhead? We first examine how resolution affects the visual
+workload in § 7.1, then define and evaluate task-specific Sweet Resolutions in § 7.2.
+7.1
+
+Input Resolution Matters
+
+As described in § 2.3.1, a VLM’s preprocessing Table 3. Visual-token counts for LLM prefill on
+typically rescales images to a fixed size, par- square inputs (112–1008 pixels); each cell retitions them into tiles, or retains variable di- ports the visual-token count. Counts follow each
+mensions within a pixel budget. These rules checkpoint’s official preprocessing, verified with
+determine the images actually processed by the huggingface/transformers 5.5.4 [61].
+model and map the requested resolution to the
+visual-patch count for vision encoding and the
+Visual tokens
+112 224 336 448 672 784 1008
+visual-token count passed to the LLM backbone Model
+for prefill. Although the default configuration Qwen3.5-2B
+49 64 100 196 441 576 1024
+ensures input compatibility, selecting a resolu- NEO1.5-2B
+49 64 100 196 441 576 1024
+256 256 256 256 256 256 256
+tion for deployment also requires considering Gemma4-E2B
+SmolVLM2-500M 1088 1088 1088 1088 1088 1088 1088
+the task and target device.
+InternVL3.5-1B
+256 256 256 256 1280 1280 2560
+From the perspective of inference latency, Mono-InternVL-2B 256 256 256 256 1280 1280 2560
+input resolution and the preprocessing strategy
+largely determine the prefill workload. Table 3
+shows how each model’s preprocessing strategy maps square single-image inputs to visual-token
+counts. Fixed-size preprocessing, e.g., Gemma4-E2B and SmolVLM2-500M, keeps the visual-token
+count constant; tile-based preprocessing, e.g., InternVL3.5-1B and Mono-InternVL-2B, increases
+it at tile boundaries; and dynamic preprocessing, e.g., Qwen3.5-2B and NEO1.5-2B-SFT, yields
+visual-token counts that are positively correlated with input resolution. More specifically, Qwen3.52B’s visual-token count rises from 64 at 224×224 pixels to 1024 at 1008×1008 pixels, a sixteenfold
+increase. In contrast, InternVL3.5-1B has 1280 visual tokens at both 672×672 and 784×784 pixels.
+From the perspective of task accuracy, input resolution can strongly affect VLM accuracy on
+specific tasks. For example, high-resolution screenshots for GUI agents and multi-frame video
+
+18
+
+Yang et al.
+
+inputs make resolution selection particularly important, as illustrated by the workloads in Figure 4.
+Screen understanding requires fine-grained details, such as small text and interface elements, so
+higher resolution can be helpful. In contrast, video understanding involves processing multiple
+frames and reasoning about causal relationships across them, so increasing per-frame resolution
+may offer less benefit.
+Input resolution is therefore an important lever for balancing task accuracy and inference latency.
+7.2
+
+Sweet Resolution
+
+For a given task and inference stack (model, framework, and hardware), a Sweet Resolution refers
+to a tested input resolution that yields substantial accuracy gains while incurring modest TTFT
+overhead under a fixed text-prompt length.
+To identify sweet resolutions, we evaluate six VLMs with native preprocessing, comparing TTFT
+across device–backend stacks in Figure 16 with accuracy on the ten benchmarks of § 3.1 in Figure 17.
+The visual-token counts in Table 3 help explain the measured TTFT trends. Within a measured
+TTFT plateau, we retain the tested input with the highest task accuracy; when TTFT rises with
+resolution, we compare the accuracy gains with the additional TTFT relative to lower-resolution
+tested inputs on the same inference stack.
+Orange Pi 5 Plus · Mali GPU
+Qwen3.5-2B
+
+Rhino Pi-X1 · Adreno GPU
+
+104
+
+OnePlus 13T · NPU
+
+104
+
+104
+
+104
+
+104
+
+10
+
+103
+
+3
+
+896
+
+1008
+
+768
+
+672
+
+512
+
+448
+
+224
+
+896
+
+1008
+
+768
+
+672
+
+512
+
+448
+
+224
+
+896
+
+1008
+
+768
+
+672
+
+512
+
+448
+
+224
+
+896
+
+1008
+
+768
+
+672
+
+512
+
+896
+
+1008
+
+768
+
+672
+
+512
+
+448
+
+103
+
+224
+
+896
+
+1008
+
+103
+
+104
+
+103
+
+103
+
+768
+
+103
+103
+
+104
+
+104
+
+104
+
+672
+
+10
+
+103
+
+103
+
+Mono-InternVL-2B
+
+103
+
+1034
+
+103
+
+NEO1.5-2B-SFT
+
+512
+
+104
+
+104
+104
+
+103
+
+InternVL3.5-1B
+
+448
+
+103
+103
+
+104
+
+104
+
+224
+
+103
+
+103
+
+SmolVLM2-500M
+
+448
+
+104
+104
+
+Rhino Pi-X1 · NPU
+
+103
+104
+
+224
+
+TTFT (ms, log scale)
+
+Gemma4-E2B-it
+
+105
+
+Orange Pi 5 Plus · RKNN NPU
+104
+
+103
+
+103
+
+104
+105
+
+OnePlus 13T · Adreno GPU
+
+104
+
+104
+
+Fig. 16. Single-image TTFT versus input resolution for six VLMs across six device×accelerator stacks. The x
+axis is the resolution in pixels (224–1008), and all measurements use the fixed short prompt “Describe the
+image.” SmolVLM2-500M and Gemma4-E2B stay flat, Qwen3.5-2B and NEO1.5-2B rise continuously, and
+InternVL3.5-1B and Mono-InternVL-2B exhibit plateaus within each tile-count interval.
+
+Accuracy (%)
+
+Qwen3.5-2B
+
+Gemma4-E2B-it
+
+50
+40
+30
+112 224 336 448
+
+672 784
+
+70
+
+50
+
+60
+
+40
+
+50
+
+30
+
+40
+
+1008
+
+112 224 336 448
+
+MMMU
+Accuracy (%)
+
+SmolVLM2-500M
+
+60
+
+672 784
+
+1008
+
+60
+
+672 784
+
+1008
+
+672 784
+
+SQA-IMG
+
+1008
+
+672 784
+
+1008
+
+1008
+
+112 224 336 448
+
+672 784
+
+1008
+
+MathKangaroo
+40
+
+20
+
+20
+
+OCRBench
+
+672 784
+
+ViewSpatial
+
+30
+
+112 224 336 448
+
+16
+112 224 336 448
+
+30
+30
+
+10
+
+10
+112 224 336 448
+
+18
+
+20
+
+40
+
+40
+
+20
+
+30
+
+RealWorldQA
+
+60
+
+NEO1.5-2B-SFT
+22
+
+40
+
+50
+
+80
+
+80
+
+Mono-InternVL-2B
+
+50
+
+112 224 336 448
+
+MMStar
+
+100
+
+InternVL3.5-1B
+
+20
+10
+
+0
+112 224 336 448
+
+672 784
+
+VisualWebBench
+
+1008
+
+112 224 336 448
+
+672 784
+
+MTVQA
+
+1008
+
+112 224 336 448
+
+672 784
+
+1008
+
+MME-RealWorld
+
+Fig. 17. Task accuracy versus input resolution for six VLMs across the ten task categories in § 3.1, comprising
+47,374 labeled questions. Each panel corresponds to one task, named on its x axis; the x axis is the input
+resolution, expressed as the longest edge in pixels (112–1008).
+
+Figure 16 shows flat, staircase, and continuously rising TTFT curves under fixed, tile-based,
+and dynamic preprocessing, respectively, consistent with prior work [5, 58]. Figure 17 shows
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+19
+
+that accuracy can improve within a TTFT plateau, particularly on detail-sensitive tasks such as
+text recognition. Accuracy gains diminish on many tasks, whereas VisualWebBench continues to
+improve at the largest tested input.
+For example, on MME-RealWorld, InternVL3.5-1B reaches 32.5% accuracy at 784 pixels, compared
+to 30.7% at 672 pixels (Figure 17). Table 3 reports identical visual-token counts for 672 and 784 pixels,
+with a token increase at 1008 pixels. This plateau-and-jump pattern matches the tile-based TTFT
+staircases shown in Figure 16. Treating 784 pixels as the Sweet Resolution, we secure this accuracy
+gain at only modest TTFT overhead. With fixed preprocessing such as SmolVLM2-500M, the
+highest-accuracy tested input within the measured TTFT plateau may occur below the maximum
+resolution. With dynamic preprocessing such as Qwen3.5-2B, TTFT increases with resolution, so
+candidates are compared by both their accuracy gains and TTFT costs.
+These comparisons can guide resolution selection on the target inference stack according to the
+task’s accuracy needs and TTFT budget.
+Finding #6: A Sweet Resolution offers substantial task accuracy gains with modest TTFT overhead.
+Selection is task-specific and guided by both the accuracy and measured TTFT curves. For
+fixed- and tile-based preprocessing, the visual-token counts in Table 3 help explain the observed
+TTFT plateaus; the highest-accuracy tested input within a plateau is a candidate. For dynamic
+preprocessing, accuracy gains must be considered alongside the increasing TTFT.
+8
+
+Suggestions for Developers
+
+Our findings show the mismatches among model architectures, runtime implementations, and NPU
+capabilities limit on-device VLM inference efficiency. We therefore recommend:
+For hardware: (1) Add dedicated NPU hardware support for softmax exponentiation, balancing
+throughput with the matrix engine (§ 5.1). (2) Enable flexible HMX operand layouts or hardware-assisted layout conversion to reduce runtime overhead (§ 5.2.2). (3) Balance vector and matrix unit
+throughput on edge NPUs. Mismatches create pipeline bubbles, leaving one unit idle while the
+other becomes the bottleneck (§ 5.1.2).
+For inference runtime: (1) To mitigate pipeline bubbles, accelerate softmax and overlap independent matrix/vector work where data dependencies permit (§ 5.1.2). (2) Select CPU or NPU
+backends and matrix or vector kernels according to available parallelism to align computation
+with hardware capabilities and mitigate hardware underutilization. (3) Locate task-specific Sweet
+Resolutions, securing meaningful accuracy gains at modest TTFT overhead.
+For model architecture: (1) When designing full and linear attention, account for the target
+edge NPU’s operand-layout constraints and available parallelism, rather than relying solely on
+theoretical algorithmic complexity (§§ 5.2 and 5.1). (2) Explore attention and normalization designs
+that replace transcendental operations such as exponentiation with efficient edge-NPU operations.
+Compare these model-level alternatives with lookup-table implementations for task accuracy and
+on-device latency (§ 5.1).
+9
+
+Related Work
+
+On-device inference benchmarking. A rich body of benchmarking work evaluates large-model
+inference on heterogeneous mobile hardware. MELT [24], Xiao et al. [63], and PowerBench [8]
+characterize end-to-end performance and resource consumption for LLMs across devices and
+runtimes. Li et al. [26], HeteroInfer [9], and LLMs-Eval [69] provide stage-level NPU analysis and
+heterogeneous backend-selection guidance. Phase Matters [38] further profiles VLM phase-wise
+behaviour and thermal characteristics on a mobile SoC. Most existing measurements remain at
+end-to-end or stage granularity and lack a kernel-centric view to expose cross-layer mismatches
+
+20
+
+Yang et al.
+
+between VLM algorithms, runtime kernels, and edge-NPU hardware. Our work addresses this
+gap via kernel-oriented profiling across two distinct NPU architectures (Hexagon and RKNPU),
+identifying bottlenecks stemming from insufficient cross-layer coordination.
+Attention and softmax optimization. FlashAttention [13], FlashAttention-3/4 [51, 68], and
+MAS-Attention [52] optimize attention via tiling, memory reuse, and asynchronous execution,
+primarily targeting GPUs. For edge-NPU scenarios, EXAQ [53], IntAttention [74], and Hao et al. [17]
+propose softmax optimizations including quantization and lookup-table schemes. HA-NPU [72]
+restructures dataflows to mitigate layout overhead for hybrid-attention models on NPUs. These
+works focus on designing new algorithms or custom kernels for performance gains. By contrast,
+we profile unmodified production inference stacks and uncover real-world bottlenecks such as
+softmax-induced pipeline bubbles and heavy tensor-layout overhead, which originate from poor
+cross-layer coordination between model logic, inference runtime, and NPU hardware units.
+10
+
+Limitations and Future Work
+
+Architectural scope and generalizable insights. This work conducts systematic kernel-centric
+evaluations on commodity edge NPUs with decoupled matrix and vector execution units, covering
+representative Hexagon and RKNPU hardware and production-grade inference runtimes. While our
+key findings regarding compute unit imbalance, pipeline bubbles, and operand layout overheads
+are grounded in these practical deployment stacks, further validation is required to generalize
+them to radically different NPU architectures. Within this practical scope, our revealed cross-layer
+mismatches provide solid architectural insights to guide future hardware and runtime design.
+Extending efficiency evaluation for future thermal-aware deployment. Our evaluation
+focuses on latency and throughput. The temperature traces in § 4 show heat buildup in selected
+workloads but do not systematically assess power or thermal efficiency. Future work will measure
+power draw, energy per inference, and sustained performance under thermal constraints to examine
+their trade-offs with end-to-end latency.
+Foundations for future NPU performance modeling. Our empirical measurements lay the
+groundwork for building predictive models that capture how workload shapes, operand layouts,
+data movement, and cross-dependencies between matrix and vector computations govern NPU
+latency and hardware utilization. Future research could develop and validate such performance
+models across diverse devices and inference runtimes to inform hardware-architecture design,
+kernel-level optimizations, and real-world deployment choices.
+11
+
+Conclusion
+
+We empirically characterize on-device VLM inference on commodity edge NPUs and expose crosslayer mismatches across models, runtimes, and hardware. In vision encoding and prefill, softmax
+dominates execution and triggers matrix-unit pipeline bubbles, which LUT-based softmax cannot
+fully resolve. Linear attention implementations such as GDN lose their theoretical benefits from
+costly runtime tensor-layout transformations. For autoregressive decode, CPU and NPU have
+no universal winner: attention-tensor matrix parallelism decides their relative throughput. We
+discover task-specific Sweet Resolutions that yield substantial task accuracy gains with modest
+TTFT overhead. We conclude that practical VLM performance depends on model–kernel–hardware
+mapping, not merely algorithmic complexity, and deliver cross-layer optimization guidance for
+designers.
+References
+[1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra, Bhargav Gulavani, Alexey Tumanov,
+and Ramachandran Ramjee. 2024. Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve. In 18th
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+21
+
+USENIX Symposium on Operating Systems Design and Implementation (OSDI 24). USENIX Association, Santa Clara, CA,
+117–134. https://arxiv.org/abs/2403.02310
+[2] Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebron, and Sumit Sanghai. 2023. GQA:
+Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints. In Proceedings of the 2023
+Conference on Empirical Methods in Natural Language Processing, Houda Bouamor, Juan Pino, and Kalika Bali (Eds.).
+Association for Computational Linguistics, Singapore, 4895–4901. doi:10.18653/v1/2023.emnlp-main.298
+[3] Amazon Web Services [n. d.]. AWS Neuron Architecture Guide: NeuronCore Architecture. Amazon Web Services.
+Accessed: 2026-09-23. https://awsdocs-neuron.readthedocs-hosted.com/en/v2.29.1/about-neuron/arch/index.html
+[4] Android Open Source Project 2026. Thermal Mitigation. Android Open Source Project. Accessed: 2026-10-08.
+https://source.android.com/docs/core/power/thermal-mitigation
+[5] Kazi Hasan Ibn Arif, JinYi Yoon, Dimitrios S. Nikolopoulos, Hans Vandierendonck, Deepu John, and Bo Ji. 2025. HiRED:
+Attention-Guided Token Dropping for Efficient Inference of High-Resolution Vision-Language Models. In Proceedings
+of the AAAI Conference on Artificial Intelligence, Vol. 39. Association for the Advancement of Artificial Intelligence
+(AAAI), 1773–1781. doi:10.1609/aaai.v39i2.32171
+[6] Arm Limited 2023. CMSIS-NN v4.1.0: Softmax Functions—arm_softmax_s16. Arm Limited. Accessed: 2026-10-03.
+https://arm-software.github.io/CMSIS-NN/v4.1.0/group__Softmax.html
+[7] Hicham Badri and Appu Shaji. 2023. Half-Quadratic Quantization of Large Machine Learning Models. https:
+//dropbox.github.io/hqq_blog/
+[8] Guanyu Cai, Ruiming Tian, Lang Yang, Zhouhong Ren, Jinliang Yuan, Lingkun Li, and Jiliang Wang. 2026. Is Your NPU
+Ready for LLMs? Dissecting the Hidden Efficiency Bottlenecks in Mobile LLM Inference. arXiv:2607.05475 [cs.AR]
+https://arxiv.org/abs/2607.05475
+[9] Le Chen, Dahu Feng, Erhu Feng, Yingrui Wang, Rong Zhao, Yubin Xia, Pinjie Xu, and Haibo Chen. 2025. Characterizing
+Mobile SoC for Accelerating Heterogeneous LLM Inference. In Proceedings of the ACM SIGOPS 31st Symposium on
+Operating Systems Principles. ACM, 359–374. doi:10.1145/3731569.3764808
+[10] Lin Chen, Jinsong Li, Xiaoyi Dong, Pan Zhang, Yuhang Zang, Zehui Chen, Haodong Duan, Jiaqi Wang, Yu Qiao, Dahua
+Lin, and Feng Zhao. 2024. Are We on the Right Way for Evaluating Large Vision-Language Models?. In Advances
+in Neural Information Processing Systems, A. Globerson, L. Mackey, D. Belgrave, A. Fan, U. Paquet, J. Tomczak, and
+C. Zhang (Eds.), Vol. 37. Curran Associates, Inc., 27056–27087. doi:10.52202/079017-0850
+[11] Tingshu Chen, Lili Dong, Yankuan Liu, Pei-Luen Patrick Rau, Pengbo Chen, Yu Shen, Kai Luo, and Jianhua Shi. 2026.
+User-centered thermal experience in smartphones: How form factor and grasping behavior impact thermotactile
+sensation. International Journal of Industrial Ergonomics 112 (2026), 103889. doi:10.1016/j.ergon.2026.103889
+[12] Xiangxiang Chu, Limeng Qiao, Xinyu Zhang, Shuang Xu, Fei Wei, Yang Yang, Xiaofei Sun, Yiming Hu, Xinyang
+Lin, Bo Zhang, and Chunhua Shen. 2024. MobileVLM V2: Faster and Stronger Baseline for Vision Language Model.
+arXiv:2402.03766 [cs.CV] https://arxiv.org/abs/2402.03766
+[13] Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. FlashAttention: Fast and Memory-Efficient Exact
+Attention with IO-Awareness. In Advances in Neural Information Processing Systems, S. Koyejo, S. Mohamed, A. Agarwal,
+D. Belgrave, K. Cho, and A. Oh (Eds.), Vol. 35. Curran Associates, Inc., 16344–16359. doi:10.52202/068431-1189
+[14] Haiwen Diao, Mingxuan Li, Silei Wu, Linjun Dai, Xiaohua Wang, Hanming Deng, Lewei Lu, Dahua Lin, and Ziwei
+Liu. 2026. From pixels to words–towards native vision-language primitives at scale. In International Conference on
+Learning Representations, Vol. 2026. 109909–109929.
+[15] Gemma Team, Sherif El Abd, Vaibhav Aggarwal, Robin Algayres, Alek Andreev, Olivier Bachem, Ian Ballantyne,
+Cormac Brick, Victor Cărbune, Michelle Casbon, Mayank Chaturvedi, Aditya Chawla, Victor Cotruta, Alice Coucke,
+Phil Culliton, Robert Dadashi, Lucas Dixon, Mohamed Elhawaty, Utku Evci, Clément Farabet, Johan Ferret, Filippo
+Galgani, Sertan Girgin, Jean-Bastien Grill, Maarten Grootendorst, Jiaxian Guo, Cassidy Hardin, Yanzhang He, Steven M.
+Hernandez, Omri Homburger, Léonard Hussenot, Juyeong Ji, Armand Joulin, Aishwarya Kamath, Parnian Kassraie,
+Olivier Lacombe, Preethi Lahoti, Gaël Liu, Gus Martins, Luciano Martins, Tatiana Matejovicova, Ramona Merhej,
+Nikola Momchev, Sneha Mondal, Ryan Mullins, Sindhu Raghuram Panyam, Shreya Pathak, Sarah Perrin, André Susano
+Pinto, Etienne Pot, Angéline Pouget, Alexandre Ramé, Sabela Ramos, Douglas Reid, David Rim, Morgane Rivière,
+Karsten Roth, Louis Rouillard, Omar Sanseviero, Pier Giuseppe Sessa, Shane Settle, Danila Sinopalnikov, Sara Smoot,
+Piotr Stanczyk, Andreas Steiner, Lawrence Stewart, Ilya Tolstikhin, Michael Tschannen, Anton Tsitsulin, Nino Vieillard,
+Renjie Wu, Pingmei Xu, Haichuan Yang, Edouard Yvinec, Biao Zhang, Li Zhang, Joe Zou, Nicolas Aagnes, Abdelrahman
+Abdelhamed, Jakub Adamek, Shivani Agrawal, Shubham Agrawal, Ibrahim Alabdulmohsin, Jean Baptiste Alayrac,
+Uri Alon, Chandramouli Amarnath, Ankesh Anand, Chrysovalantis Anastasiou, Setareh Ariafar, François-Xavier
+Aubet, Kyriakos Axiotis, Federico Barbero, Joelle Barral, Alexei Bendebury, Urs Bergmann, Stanley Bileschi, Kat
+Black, Mathieu Blondel, Sebastian Borgeaud, Arthur Bražinskas, Ryan Burnell, Robert Busa-Fekete, Mu Cai, Daniele
+Calandriello, Glenn Cameron, Charlotte Caucheteux, Rahma Chaabouni, Garima Chadha, Jetha Chan, Blake Jianhang
+Chen, Jesse Chen, Lin Chen, Xu Chen, Derek Cheng, Tzu hsiang Chien, Nikolai Chinaev, Yi Chou, Zhaohui Chu,
+
+22
+
+Yang et al.
+
+Benjamin Coleman, Pooja Consul, Sam Conway-Rahman, Scott Crowell, Dylan Cutler, Vivek Dani, Samira Daruki,
+Anil Das, Daniel Deutsch, Nishanth Dikkala, Li Ding, Qiuhan Ding, Shenil Dodhia, Konstantin Donhauser, Tulsee
+Doshi, Anca Dragan, Alex Druinsky, Sahil Dua, Zoltan Egyed, Danielle Eisenbud, Daniel Eppens, Cindy Fan, Bahare
+Fatemi, Yassir Fathullah, Vlad Feinberg, Milen Ferev, Sebastian Flennerhag, Takumi Fujimoto, João Gabriel Oliveira,
+Isaac Galatzer-Levy, João Gante, Simon Geisler, Soham Ghosal, Antonious M. Girgis, Tamara von Glehn, Alec Go,
+Alhaad Gokhale, Alex Grills, Yiming Gu, Mayank Gupta, Pramod Gupta, Guru Guruganesh, Raia Hadsell, Hamza
+Harkous, Jitendra Harlalka, Demis Hassabis, Anja Hauth, Joe Heyward, Arian Hosseini, Chih-Yang Hsia, I-Hung Hsu,
+Xiaopeng Huang, Yangsibo Huang, Kevin Hui, Adrian Hutter, Te I, Fotis Iliopoulos, Advait Jain, Ganesh Jawahar, Ziwei
+Ji, Qilin Jin, Melvin Johnson, Kandarp Joshi, Arun Kandoor, Wang-Cheng Kang, Koray Kavukcuoglu, Mehran Kazemi,
+Kathleen Kenealy, Amr Khalifa, Phoebe Kirk, Ivan Korotkov, Suraj Kothawade, Vitaly Kovalev, Neel Kovelamudi,
+Adam Kraft, Ravin Kumar, Vivek Kumar, Harish Kuppam, Justin Lannin, Chen-Yu Lee, Seungji Lee, Dmitry Lepikhin,
+Alon Levkovitch, Dongdong Li, Qiujia Li, Valentin Liévin, Ethan Lin, Ziqian Lin, Casper Liu, Tianlin Liu, Tianqi Liu,
+Xin Liu, Ivan Lobov, Mayank Lunayach, Min Ma, Gagan Madan, Andrii Maksai, Eric Malmi, Michal Matuszak, Daniel
+McDuff, Gaurav Menghani, Maciej Mikuła, Daniil Mirylenka, Karolis Misiunas, Vedant Misra, Andreea Mitran, Kareem
+Mohamed, Maksim Mukha, Eric Noland, James O’Donnell, Brendan O’Donoghue, Kate Olszewska, Bernett Orlando,
+Wanqiong Pan, Rina Panigrahy, Unnati Parekh, Nicolas Perez-Nieves, Chunjong Park, Eric Paskie, Liqian Peng, Bryce
+Petrini, Slav Petrov, Jonas Pfeiffer, Bilal Piot, Martyna Plomecka, Siim Poder, Octavio Ponce, Arijit Pramanik, David
+Racz, Anish Rajan, Michelle Ramanovich, Anand Rao, Marvin Ritter, Vitor Rodrigues, Evan Rosen, Mikołaj Rybiński,
+Noveen Sachdeva, Michaël E. Sander, Rohit Sathyanarayana, Sagar Savla, Samuel Schmidgall, Tal Schuster, George
+Scrivener, Benoit Seguin, Andrew Sellergren, Aliaksei Severyn, Izhak Shafran, Dhruv Shah, Bobak Shahriari, Yuan
+Shangguan, Ashish Shenoy, Pradeep Shenoy, Rakesh Shivanna, Pauline Sho, Lucas Spangher, Wojciech Stokowiec,
+Tim Strother, Yao Su, Yinghao Sun, Mukund Sundararajan, Andrea Tacchetti, Mor Hazan Taege, Pouya Tafti, Jean
+Tarbouriech, Chetan Tekur, Shantanu Thakoor, Rahul Thapa, Madeleine Traverse, Lenart Treven, Tao Tu, Chien Te
+Tung, Çağlar Ünlü, Petar Veličković, Malini Pooni Venkat, Sagar Gubbi Venkatesh, Vidya Venkiteswaran, Francesco
+Visin, Alex Vitvitskyi, Kiran Vodrahalli, Weiyi Wang, Xin Wang, Tris Warkentin, Jan Wassenberg, John Wieting,
+Cindy Wu, Lechao Xiao, Hao Xu, Yuhui Xu, Fuzhao Xue, Arun Yadav, Jun Yan, Antoine Yang, Lin Yang, Ming-Hsuan
+Yang, Ziyu Ying, Jae Hyeon Yoo, Morteza Zadimoghaddam, Sajjad Zafar, Fred Zhang, Jiageng Zhang, Jianyi Zhang,
+Xiaofan Zhang, Chao Zhao, David Zhou, and Chen Zou. 2026. Gemma 4 Technical Report. arXiv:2607.02770 [cs.CL]
+https://arxiv.org/abs/2607.02770
+[16] ggml [n. d.]. llama.cpp Documentation: Multimodal. ggml. Accessed: 2026-09-21. https://github.com/ggml-org/llama.
+cpp/blob/master/docs/multimodal.md
+[17] Zixu Hao, Jianyu Wei, Tuowei Wang, Minxing Huang, Huiqiang Jiang, Shiqi Jiang, Ting Cao, and Ju Ren. 2026. Scaling
+LLM Test-Time Compute with Mobile NPU on Smartphones. In Proceedings of the 21st European Conference on Computer
+Systems. ACM, 2157–2172. doi:10.1145/3767295.3769382
+[18] Dennis Hug, René Wolf, and Philippe Thomas. 2027. KangarooBench: A Native German Benchmark for Evaluating
+the Modality Gap in Visual Mathematics. In Experimental IR Meets Multilinguality, Multimodality, and Interaction,
+Matthias Hagen, Martin Potthast, Benno Stein, Philipp Schaer, Eva Zangerle, Sean MacAvaney, Julia Maria Struß, Eva
+Sánchez Salido, Alberto Barrón-Cedeño, and Alba García Seco de Herrera (Eds.). Springer Nature Switzerland, Cham,
+40–54. doi:10.1007/978-3-032-39150-6_4
+[19] Akash Jatwala. 2026. Qualcomm Snapdragon 8 Elite Gen 6: 2nm Migration Enhances Device Performance. Accessed:
+2026-10-08. https://counterpointresearch.com/en/insights/qualcomm-snapdragon-8-elite-gen-6
+[20] Xiaotang Jiang, Huan Wang, Yiliu Chen, Ziqi Wu, Lichuan Wang, Bin Zou, Yafeng Yang, Zongyang Cui, Yu Cai,
+Tianhang Yu, Chengfei Lv, and Zhihua Wu. 2020. MNN: A Universal and Efficient Inference Engine. In MLSys.
+[21] Norman P. Jouppi, Doe Hyun Yoon, George Kurian, Sheng Li, Nishant Patil, James Laudon, Cliff Young, and David
+Patterson. 2020. A Domain-Specific Supercomputer for Training Deep Neural Networks. Commun. ACM 63, 7 (2020),
+67–78. doi:10.1145/3360307
+[22] Angelos Katharopoulos, Apoorv Vyas, Nikolaos Pappas, and François Fleuret. 2020. Transformers are RNNs: Fast
+Autoregressive Transformers with Linear Attention. In Proceedings of the 37th International Conference on Machine
+Learning (Proceedings of Machine Learning Research, Vol. 119), Hal Daumé III and Aarti Singh (Eds.). PMLR, 5156–5165.
+https://arxiv.org/abs/2006.16236
+[23] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao
+Zhang, and Ion Stoica. 2023. Efficient Memory Management for Large Language Model Serving with PagedAttention.
+In Proceedings of the 29th Symposium on Operating Systems Principles. ACM, 611–626. doi:10.1145/3600006.3613165
+[24] Stefanos Laskaridis, Kleomenis Katevas, Lorenzo Minto, and Hamed Haddadi. 2024. MELTing Point: Mobile Evaluation
+of Language Transformers. In Proceedings of the 30th Annual International Conference on Mobile Computing and
+Networking (Washington D.C., DC, USA) (ACM MobiCom ’24). Association for Computing Machinery, New York, NY,
+USA, 890–907. doi:10.1145/3636534.3690668
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+23
+
+[25] Dingming Li, Hongxing Li, Zixuan Wang, Yuchen Yan, Hang Zhang, Siqi Chen, Guiyang Hou, Shengpei Jiang, Wenqi
+Zhang, Yongliang Shen, Weiming Lu, and Yueting Zhuang. 2026. ViewSpatial-Bench: Evaluating Multi-perspective
+Spatial Localization in Vision-Language Models. In Computer Vision – ECCV 2026, Paolo Favaro, Zuzana Kukelova,
+Atsuto Maki, Anna Rohrbach, Konrad Schindler, and Federico Tombari (Eds.). Springer Nature Switzerland, Cham,
+95–111. doi:10.1007/978-3-032-37098-3_6
+[26] Pu Li, Jiawen Qi, and Qinyu Chen. 2026. When NPUs Are Not Always Faster: A Stage-Level Analysis of Mobile LLM
+Inference. arXiv:2605.27435 [cs.AR] https://arxiv.org/abs/2605.27435
+[27] Heng Liao, Jiajin Tu, Jing Xia, Hu Liu, Xiping Zhou, Honghui Yuan, and Yuxing Hu. 2021. Ascend: a scalable and
+unified architecture for ubiquitous deep neural network computing: Industry track paper. In 2021 IEEE International
+Symposium on High-Performance Computer Architecture (HPCA). IEEE, 789–801. doi:10.1109/hpca51647.2021.00071
+[28] Heng Liao, Jiajin Tu, Jing Xia, and Xiping Zhou. 2019. Davinci: A scalable architecture for neural network computing.
+In 2019 IEEE Hot Chips 31 Symposium (HCS). IEEE, 1–44. doi:10.1109/hotchips.2019.8875654
+[29] Jingyang Lin, Hang Hua, Ming Chen, Yikang Li, Jenhao Hsiao, Chiuman Ho, and Jiebo Luo. 2024. VideoXum:
+Cross-Modal Visual and Textural Summarization of Videos. IEEE Transactions on Multimedia 26 (2024), 5548–5560.
+doi:10.1109/tmm.2023.3335875
+[30] Junpeng Liu, Yifan Song, Bill Yuchen Lin, Wai Lam, Graham Neubig, Yuanzhi Li, and Xiang Yue. 2024. VisualWebBench:
+How Far Have Multimodal LLMs Evolved in Web Page Understanding and Grounding?. In First Conference on Language
+Modeling. https://arxiv.org/abs/2404.05955
+[31] Shaoli Liu, Zidong Du, Jinhua Tao, Dong Han, Tao Luo, Yuan Xie, Yunji Chen, and Tianshi Chen. 2016. Cambricon:
+An Instruction Set Architecture for Neural Networks. In 2016 ACM/IEEE 43rd Annual International Symposium on
+Computer Architecture (ISCA). 393–405. doi:10.1109/ISCA.2016.42
+[32] Yuliang Liu, Zhang Li, Mingxin Huang, Biao Yang, Wenwen Yu, Chunyuan Li, Xu-Cheng Yin, Cheng-Lin Liu, Lianwen
+Jin, and Xiang Bai. 2024. Ocrbench: on the hidden mystery of ocr in large multimodal models. Science China Information
+Sciences 67, 12, Article 220102 (2024). doi:10.1007/s11432-024-4235-6
+[33] Pan Lu, Swaroop Mishra, Tanglin Xia, Liang Qiu, Kai-Wei Chang, Song-Chun Zhu, Oyvind Tafjord, Peter Clark, and
+Ashwin Kalyan. 2022. Learn to Explain: Multimodal Reasoning via Thought Chains for Science Question Answering.
+In Advances in Neural Information Processing Systems, S. Koyejo, S. Mohamed, A. Agarwal, D. Belgrave, K. Cho, and
+A. Oh (Eds.), Vol. 35. Curran Associates, Inc., 2507–2521. doi:10.52202/068431-0182
+[34] Xudong Lu, Yinghao Chen, Cheng Chen, Hui Tan, Boheng Chen, Yina Xie, Rui Hu, Guanxin Tan, Renshou Wu, Yan
+Hu, Yi Zeng, Lei Wu, Liuyang Bian, Zhaoxiong Wang, Long Liu, Yanzhou Yang, Han Xiao, Aojun Zhou, Yafei Wen,
+Xiaoxin Chen, Shuai Ren, and Hongsheng Li. 2025. BlueLM-V-3B: Algorithm and System Co-Design for Multimodal
+Large Language Models on Mobile Devices. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR). IEEE, 4145–4155. doi:10.1109/cvpr52734.2025.00392
+[35] Gen Luo, Xue Yang, Wenhan Dou, Zhaokai Wang, Jiawen Liu, Jifeng Dai, Yu Qiao, and Xizhou Zhu. 2025. MonoInternVL: Pushing the Boundaries of Monolithic Multimodal Large Language Models with Endogenous Visual
+Pre-training. In 2025 IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR). 24960–24971. doi:10.
+1109/CVPR52734.2025.02324
+[36] Andrés Marafioti, Orr Zohar, Miquel Farré, Merve Noyan, Elie Bakouch, Pedro Manuel Cuenca Jiménez, Cyril Zakka,
+Loubna Ben Allal, Anton Lozhkov, Nouamane Tazi, Vaibhav Srivastav, Joshua Lochner, Hugo Larcher, Mathieu Morlon,
+Lewis Tunstall, Leandro von Werra, and Thomas Wolf. 2025. SmolVLM: Redefining small and efficient multimodal
+models. In Second Conference on Language Modeling. https://arxiv.org/abs/2504.05299
+[37] Eitan Medina and Eran Dagan. 2020. Habana Labs Purpose-Built AI Inference and Training Processor Architectures:
+Scaling AI Training Systems Using Standard Ethernet with Gaudi Processor. IEEE Micro 40, 2 (2020), 17–24. doi:10.
+1109/MM.2020.2975185
+[38] Aryama V Murthy, Yashas N Kotre, Prathmesh Sharma, Pragya Mishra, Sanjith Ganapathi, and Priyesh Shukla.
+2026. Phase Matters: Characterizing Heterogeneous Vision-Language Inference on a Mobile SoC. In Proceedings
+of the 24th Annual International Conference on Mobile Systems, Applications and Services Workshops. ACM, 322–327.
+doi:10.1145/3812836.3814781
+[39] Yu Qiao, Huy Le, Avi Raha, Phuong-Nam Tran, Apurba Adhikary, Mengchun Zhang, Loc X. Nguyen, Eui-Nam Huh,
+Dusit (Tao) Niyato, and Choong Seon Hong. 2026. A Survey on Foundation Models for Personalized Federated
+Intelligence. ACM Comput. Surv. (Sept. 2026). Just Accepted. doi:10.1145/3844947
+[40] Guanqiao Qu, Qiyuan Chen, Wei Wei, Zheng Lin, Xianhao Chen, and Kaibin Huang. 2025. Mobile Edge Intelligence for
+Large Language Models: A Contemporary Survey. IEEE Communications Surveys & Tutorials 27, 6 (2025), 3820–3860.
+doi:10.1109/COMST.2025.3527641
+[41] Qualcomm [n. d.]. GenieX: On-Device Gen AI Inference Runtime for Qualcomm Devices. Qualcomm. Accessed: 2026-09-21.
+https://github.com/qualcomm/GenieX
+
+24
+
+Yang et al.
+
+[42] Qualcomm 2024. Qualcomm Hexagon V73 HVX Programmer’s Reference Manual. Qualcomm. Accessed: 202610-03.
+https://docs.qualcomm.com/doc/80-N2040-54/80-N2040-54_REV_AB_Qualcomm_Hexagon_V73_HVX_
+Programmers_Reference_Manual.pdf
+[43] Qualcomm 2026.
+Hexagon V81 HMX Programmer’s Reference Manual.
+Qualcomm.
+Accessed: 202609-23. https://docs.qualcomm.com/doc/80-N2040-62/80-N2040-62_REV_AA_Qualcomm_Hexagon_V81_HMX_
+Programmers_Reference_Manual.pdf
+[44] Qualcomm 2026. Qualcomm Adreno GPU and Hexagon NPU Documentation. Qualcomm. Accessed: 2026-09-21.
+https://www.qualcomm.com/processors/hexagon
+[45] Qualcomm Technologies, Inc. 2025. Qualcomm Dragonwing QCS8550/QCM8550 Processors Product Brief. Qualcomm
+Technologies, Inc. Compute DSP specifications, p. 2. Accessed: 2026-10-07. https://docs.qualcomm.com/doc/87-617171/87-61717-1_REV_D_Qualcomm_Dragonwing_QCS8550_QCM8550_Processors_Product_Brief.pdf
+[46] Qualcomm Technologies, Inc. 2026. Overview — Qualcomm AI Runtime SDK. Qualcomm Technologies, Inc. Supported
+Snapdragon Devices table. Accessed: 2026-10-08. https://docs.qualcomm.com/nav/home/QNN_general_overview.
+html?product=924033590759186372
+[47] Qwen Team. 2026. Qwen3.5: Towards Native Multimodal Agents. https://qwen.ai/blog?id=qwen3.5
+[48] Alejandro Rico, Satyaprakash Pareek, Javier Cabezas, David Clarke, Baris Ozgul, Francisco Barat, Yao Fu, Stephan
+Münz, Dylan Stuart, Patrick Schlangen, Pedro Duarte, Sneha Date, Indrani Paul, Jian Weng, Sonal Santan, Vinod
+Kathail, Ashish Sirasao, and Juanjo Noguera. 2024. AMD XDNA NPU in Ryzen AI Processors. IEEE Micro 44, 6 (2024),
+73–82. doi:10.1109/MM.2024.3423692
+[49] Rockchip [n. d.]. RKLLM Software Stack (rknn-llm). Rockchip. Accessed: 2026-09-21. https://github.com/airockchip/
+rknn-llm
+[50] Rockchip Electronics Co., Ltd. 2022. RK3588 Technical Reference Manual, Part 1. Rockchip Electronics Co., Ltd.
+Chapter 36: RKNN, pp. 1984–2057. Vendor-authored manual distributed by Khadas. Accessed: 2026-10-07. https:
+//dl.khadas.com/products/edge2/datasheet/rockchip-rk3588-trm-v1.0-part1.pdf
+[51] Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao. 2024. FlashAttention-3: Fast
+and Accurate Attention with Asynchrony and Low-precision. In Advances in Neural Information Processing Systems,
+A. Globerson, L. Mackey, D. Belgrave, A. Fan, U. Paquet, J. Tomczak, and C. Zhang (Eds.), Vol. 37. Curran Associates,
+Inc., 68658–68685. doi:10.52202/079017-2193
+[52] Mohammadali Shakerdargah, Shan Lu, Chao Gao, and Di Niu. 2025. MAS-ATTENTION: MEMORY-AWARE STREAM
+PROCESSING FOR ATTENTION ACCELERATION ON RESOURCE-CONSTRAINED EDGE DEVICES. In Proceedings
+of Machine Learning and Systems, M. Zaharia, G. Joshi, and Y. Lin (Eds.), Vol. 7. MLSys. https://arxiv.org/abs/2411.17720
+[53] Moran Shkolnik, Maxim Fishman, Brian Chmiel, Hilla Ben-Yaacov, Ron Banner, and Kfir Yehuda Levy. 2024. EXAQ:
+Exponent Aware Quantization For LLMs Acceleration. arXiv:2410.03185 [cs.LG] https://arxiv.org/abs/2410.03185
+[54] Jingqun Tang, Qi Liu, Yongjie Ye, Jinghui Lu, Shu Wei, An-Lan Wang, Chunhui Lin, Hao Feng, Zhen Zhao, Yanjie
+Wang, Yuliang Liu, Hao Liu, Xiang Bai, and Can Huang. 2025. MTVQA: Benchmarking Multilingual Text-Centric
+Visual Question Answering. In Findings of the Association for Computational Linguistics: ACL 2025, Wanxiang Che,
+Joyce Nabende, Ekaterina Shutova, and Mohammad Taher Pilehvar (Eds.). Association for Computational Linguistics,
+Vienna, Austria, 7748–7763. doi:10.18653/v1/2025.findings-acl.404
+[55] The kernel development community [n. d.]. The Linux Kernel Documentation. The kernel development community.
+Accessed: 2026-10-09. https://docs.kernel.org/
+[56] Tongyi-MAI [n. d.]. MAI-UI: Wi-Fi Navigation Demonstration. Tongyi-MAI. Accessed: 2026-10-05. https://github.com/
+Tongyi-MAI/MAI-UI/blob/main/MAI-UI/cookbook/run_agent.ipynb
+[57] TrendForce. 2026. Mobile DRAM Contract Prices Continue Rising in 2Q26, Pressuring Smartphone Production, Says
+TrendForce. Accessed: 2026-10-05. https://www.trendforce.com/presscenter/news/20260514-13044.html
+[58] Pavan Kumar Anasosalu Vasu, Fartash Faghri, Chun-Liang Li, Cem Koc, Nate True, Albert Antony, Gokula Santhanam,
+James Gabriel, Peter Grasch, Oncel Tuzel, and Hadi Pouransari. 2025. FastVLM: Efficient Vision Encoding for Vision
+Language Models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR).
+19769–19780. doi:10.1109/cvpr52734.2025.01841
+[59] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz Kaiser, and
+Illia Polosukhin. 2017. Attention Is All You Need. In Advances in Neural Information Processing Systems, Vol. 30.
+https://arxiv.org/abs/1706.03762
+[60] Weiyun Wang, Zhangwei Gao, Lixin Gu, Hengjun Pu, Long Cui, Xingguang Wei, Zhaoyang Liu, Linglin Jing, Shenglong
+Ye, Jie Shao, Zhaokai Wang, Zhe Chen, Hongjie Zhang, Ganlin Yang, Haomin Wang, Qi Wei, Jinhui Yin, Wenhao Li,
+Erfei Cui, Guanzhou Chen, Zichen Ding, Changyao Tian, Zhenyu Wu, Jingjing Xie, Zehao Li, Bowen Yang, Yuchen
+Duan, Xuehui Wang, Zhi Hou, Haoran Hao, Tianyi Zhang, Songze Li, Xiangyu Zhao, Haodong Duan, Nianchen Deng,
+Bin Fu, Yinan He, Yi Wang, Conghui He, Botian Shi, Junjun He, Yingtong Xiong, Han Lv, Lijun Wu, Wenqi Shao,
+Kaipeng Zhang, Huipeng Deng, Biqing Qi, Jiaye Ge, Qipeng Guo, Wenwei Zhang, Songyang Zhang, Maosong Cao,
+
+How Far Are We From On-Device VLM Inference? A Measurement Study on Edge NPUs
+
+25
+
+Junyao Lin, Kexian Tang, Jianfei Gao, Haian Huang, Yuzhe Gu, Chengqi Lyu, Huanze Tang, Rui Wang, Haijun Lv,
+Wanli Ouyang, Limin Wang, Min Dou, Xizhou Zhu, Tong Lu, Dahua Lin, Jifeng Dai, Weijie Su, Bowen Zhou, Kai Chen,
+Yu Qiao, Wenhai Wang, and Gen Luo. 2025. InternVL3.5: Advancing Open-Source Multimodal Models in Versatility,
+Reasoning, and Efficiency. arXiv:2508.18265 [cs.CV] https://arxiv.org/abs/2508.18265
+[61] Thomas Wolf, Lysandre Debut, Victor Sanh, Julien Chaumond, Clement Delangue, Anthony Moi, Pierric Cistac, Tim
+Rault, Remi Louf, Morgan Funtowicz, Joe Davison, Sam Shleifer, Patrick von Platen, Clara Ma, Yacine Jernite, Julien Plu,
+Canwen Xu, Teven Le Scao, Sylvain Gugger, Mariama Drame, Quentin Lhoest, and Alexander Rush. 2020. Transformers:
+State-of-the-Art Natural Language Processing. In Proceedings of the 2020 Conference on Empirical Methods in Natural
+Language Processing: System Demonstrations, Qun Liu and David Schlangen (Eds.). Association for Computational
+Linguistics, Online, 38–45. doi:10.18653/v1/2020.emnlp-demos.6
+[62] xAI. 2024. RealWorldQA: A Benchmark for Real-World Spatial Understanding. https://huggingface.co/datasets/xaiorg/RealworldQA. Dataset.
+[63] Jie Xiao, Qianyi Huang, Xu Chen, and Chen Tian. 2026. Understanding Large Language Models in Your Pockets:
+Performance Study on COTS Mobile Devices. IEEE Transactions on Mobile Computing 25, 8 (2026), 13077–13094.
+doi:10.1109/TMC.2026.3674827
+[64] Daliang Xu, Hao Zhang, Liming Yang, Ruiqi Liu, Gang Huang, Mengwei Xu, and Xuanzhe Liu. 2025. Fast On-device
+LLM Inference with NPUs. In Proceedings of the 30th ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems, Volume 1. ACM, 445–462. doi:10.1145/3669940.3707239
+[65] Songlin Yang, Jan Kautz, and Ali Hatamizadeh. 2025. Gated Delta Networks: Improving Mamba2 with Delta Rule.
+In International Conference on Learning Representations, Y. Yue, A. Garg, N. Peng, F. Sha, and R. Yu (Eds.), Vol. 2025.
+29687–29707. https://arxiv.org/abs/2412.06464
+[66] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. 2022. Orca: A Distributed
+Serving System for Transformer-Based Generative Models. In 16th USENIX Symposium on Operating Systems Design
+and Implementation (OSDI 22). USENIX Association, Carlsbad, CA, 521–538. https://www.usenix.org/conference/
+osdi22/presentation/yu
+[67] Xiang Yue, Yuansheng Ni, Tianyu Zheng, Kai Zhang, Ruoqi Liu, Ge Zhang, Samuel Stevens, Dongfu Jiang, Weiming
+Ren, Yuxuan Sun, Cong Wei, Botao Yu, Ruibin Yuan, Renliang Sun, Ming Yin, Boyuan Zheng, Zhenzhu Yang, Yibo
+Liu, Wenhao Huang, Huan Sun, Yu Su, and Wenhu Chen. 2024. MMMU: A Massive Multi-Discipline Multimodal
+Understanding and Reasoning Benchmark for Expert AGI. In 2024 IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR). 9556–9567. doi:10.1109/CVPR52733.2024.00913
+[68] Ted Zadouri, Markus Hoehnerbach, Jay Shah, Vijay Thakkar, and Tri Dao. 2026. FlashAttention-4: Algorithm and
+Kernel Pipelining Co-Design for Asymmetric Hardware Scaling. In Proceedings of Machine Learning and Systems,
+A. Chowdhery and Z. Jia (Eds.), Vol. 8. MLSys, 912–926. https://arxiv.org/abs/2603.05451
+[69] Haolin Zhang and Jeff Huang. 2025. Challenging GPU Dominance: When CPUs Outperform for On-Device LLM
+Inference. arXiv:2505.06461 [cs.DC] https://arxiv.org/abs/2505.06461
+[70] Kaichen Zhang, Bo Li, Peiyuan Zhang, Fanyi Pu, Joshua Adrian Cahyono, Kairui Hu, Shuai Liu, Yuanhan Zhang,
+Jingkang Yang, Chunyuan Li, and Ziwei Liu. 2025. LMMs-Eval: Reality Check on the Evaluation of Large Multimodal
+Models. In Findings of the Association for Computational Linguistics: NAACL 2025, Luis Chiruzzo, Alan Ritter, and
+Lu Wang (Eds.). Association for Computational Linguistics, Albuquerque, New Mexico, 881–916. doi:10.18653/v1/
+2025.findings-naacl.51
+[71] Luoming Zhang, Yuwei Ren, Kui Zhang, Tian Liu, Lingjuan Ge, Denghao Li, Matthew Harper Langston, Yin Huang,
+Weiliang Will Zeng, and Liang Zhang. 2026. When Good Enough Is Optimal: Multiplication-Only Matrix Inversion
+Approximation for Quantized Gated DeltaNet. arXiv:2606.06034 [cs.LG] https://arxiv.org/abs/2606.06034
+[72] Yinyuan Zhang, Daliang Xu, Xiaolong Huang, Wangsong Yin, Yun Ma, Mengwei Xu, and Gang Huang. 2026. Empowering Hybrid Attention Models on NPUs. arXiv:2609.32114 [cs.DC] https://arxiv.org/abs/2609.32114
+[73] YiFan Zhang, Huanyu Zhang, Haochen Tian, Chaoyou Fu, Shuangqing Zhang, Junfei Wu, Feng Li, Kun Wang, Qingsong
+Wen, Zhang Zhang, Liang Wang, and Rong Jin. 2025. MME-RealWorld: Could Your Multimodal LLM Challenge HighResolution Real-World Scenarios that are Difficult for Humans?. In International Conference on Learning Representations,
+Y. Yue, A. Garg, N. Peng, F. Sha, and R. Yu (Eds.), Vol. 2025. 89655–89701. https://proceedings.iclr.cc/paper_files/paper/
+2025/file/df29d63af05cb91d705cf06ba5945b9d-Paper-Conference.pdf
+[74] Wanli Zhong, Haibo Feng, Zirui Zhou, Hanyang Peng, and Shiqi Yu. 2026. IntAttention: A Fully Integer Attention
+Pipeline for Efficient Edge Inference. In Proceedings of Machine Learning and Systems, A. Chowdhery and Z. Jia (Eds.),
+Vol. 8. MLSys, 155–168. https://arxiv.org/abs/2511.21513
+
+26
+
+A
+A.1
+
+Yang et al.
+
+Appendix
+Task Accuracy Under Deployment Quantization
+
+Following the measurement pipeline in § 3.3, we evaluate the six models on the ten benchmarks in
+§ 3.1.2 across the target NPUs, using the quantization configurations of their respective inference
+runtimes in § 3.2.2 and each model’s default visual preprocessing. Table 4 reports the measured
+task scores on a 0–100 scale; VisualWebBench is the equal-weight mean of its seven subsets.
+Table 4. Task accuracy under the deployment quantization configurations (0–100). Each cell lists a/b/c: a =
+per-channel INT8; b = HQQ INT4 (block size 64); c = symmetric Q4_0 INT4 (block size 32). Vision weights use
+INT8 (Q8_0 for c), except NEO1.5’s vision weights are unquantized for c.
+
+Task
+MMMU
+MMStar
+SQA-Img
+RealWorldQA
+OCRBench
+MathKangaroo
+MTVQA
+VisualWebBench
+ViewSpatial
+MME-RealWorld
+
+Qwen3.52B
+
+Gemma4E2B
+
+InternVL3.51B
+
+SmolVLM2500M
+
+NEO1.52B-SFT
+
+MonoInternVL-2B
+
+38.44/37.22/37.00
+41.95/42.61/35.16
+82.05/78.68/62.96
+67.19/66.27/61.70
+82.10/76.60/79.50
+21.14/19.48/12.68
+27.31/26.81/26.72
+47.59/45.34/48.93
+39.02/39.48/39.13
+31.29/42.31/43.25
+
+32.44/31.44/29.00
+31.00/30.97/28.41
+53.59/57.86/43.33
+45.49/46.67/49.41
+66.60/62.40/63.50
+13.58/14.73/12.90
+21.26/19.59/17.10
+34.25/32.08/34.34
+28.82/29.74/26.93
+40.72/36.99/36.77
+
+39.89/39.78/37.00
+49.48/48.07/42.78
+85.28/77.49/80.07
+57.52/52.68/54.64
+75.30/70.10/73.30
+21.09/12.48/18.44
+19.65/17.67/17.79
+35.29/28.50/31.60
+33.46/25.04/30.43
+40.98/36.35/36.75
+
+28.22/26.56/28.78
+37.69/31.46/33.44
+73.77/64.01/56.72
+51.63/48.50/44.44
+60.60/53.60/54.10
+18.58/18.16/16.73
+7.66/5.98/5.65
+21.91/13.51/17.48
+23.60/23.34/23.98
+35.72/29.36/27.58
+
+49.67/47.89/48.00
+59.55/55.56/57.78
+96.23/95.29/95.49
+62.48/60.52/62.22
+77.10/76.30/74.60
+21.34/21.17/21.65
+21.51/20.58/20.55
+44.13/40.80/40.13
+52.92/50.70/52.71
+55.98/51.67/54.13
+
+31.33/32.11/30.00
+45.95/42.06/42.66
+93.41/93.16/92.81
+55.69/51.37/51.37
+73.90/68.00/67.80
+17.82/18.27/17.15
+8.97/7.54/6.88
+23.28/21.36/17.40
+34.38/32.95/30.50
+41.48/33.23/37.30
+
+Failed MMMU samples are scored as zero; ViewSpatial samples exceeding the context limit are excluded, so the evaluated sample sets can
+differ between configurations.
+
+

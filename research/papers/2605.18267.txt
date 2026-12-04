@@ -1,0 +1,1652 @@
+SRC-Flow: Compact Semantic Representations Enable
+Normalizing Flows for Image Generation
+Longtao Jiang1 Jianmin Bao2,† Zhendong Wang1 Xin Tao2 Zhihui Li1 Xiaojun Chang1,†
+
+arXiv:2605.18267v7 [cs.CV] 23 Nov 2026
+
+1
+
+Mohamed bin Zayed University of Artificial Intelligence
+
+1. Pixel Space
+
+2. VAE Space
+
+Patchify
+
+VAE
+Encoder
+
+NF
+
+…
+
+Kling Team, Kuaishou Technology
+
+3. Compact Semantic Space (Ours)
+DINOv2
+(optional)
+Alignment
+
+…
+
+2
+
+RAE Encoder
+(DINOv2)
+
+SRC Encoder
+…
+
+NF
+
+NF
+
+SRC Decoder
+Unpatchify
+
+TARFlow,
+iTARFlow
+
+VAE
+Decoder
+
+STARFlow,
+iTARFlow,
+SimFlow
+
+RAE
+Decoder
+
+SRC-Flow
+(Ours)
+
+Figure 1. SRC-Flow moves NF modeling from pixels or VAE latents to compact semantic representations produced by the SRC.
+
+Abstract
+
+1. Introduction
+Normalizing flows (NFs) [14, 49] are generative models with
+exact likelihoods and deterministic invertible sampling. This
+makes NFs theoretically appealing, but their generation quality has long lagged behind diffusion models [25, 27, 53, 54].
+Recent Transformer-based flows have narrowed this gap:
+TARFlow [63] revisited pixel-space autoregressive flows,
+STARFlow [20] scaled NFs to VAE latents, SimFlow [65]
+simplified latent NF training, and iTARFlow [9] added iterative denoising. These advances suggest NFs remain promising but raise a central question: which representation space
+is best suited for normalizing flows?
+This choice of representation space is especially important for NFs because their exact likelihood objective requires
+an invertible transport over the full ambient space. Unlike
+diffusion or rectified-flow models, which can redistribute
+learning across noise levels through time-dependent denoising, an NF learns a single fixed bijection between data and
+prior. Thus, every modeled dimension contributes to the
+likelihood and log-determinant. Pixel-space NFs suffer from
+extreme dimensionality, while VAE-latent NFs reduce dimensionality but have limited semantic structure.
+Representation Autoencoders (RAEs) [66] provide an appealing alternative by pairing a frozen pretrained vision encoder, such as DINOv2 [4, 41], with a trained decoder. Their
+representations are semantically rich and structurally organized, but they are also high-dimensional and overcomplete.
+This leads to a semantic-capacity mismatch: the semantic in-
+
+Normalizing flows (NFs) provide exact likelihoods and deterministic invertible sampling, but have historically lagged
+behind diffusion models for large-scale image generation.
+We identify a key obstacle: NFs are required to learn a single
+invertible transport over the full ambient space, making them
+highly sensitive to high-dimensional representations. This
+leads to a semantic-capacity mismatch in modern visual representation spaces, where semantic information is compact
+but encoded in overcomplete features. We propose SRCFlow, which introduces a Semantic Representation Compressor (SRC) to compact high-dimensional RAE features
+into a low-dimensional semantic space before flow modeling and preserve reconstruction through the frozen RAE
+decoder. This compact space reduces the modeling burden
+of NFs and enables effective likelihood-based generation
+in semantic representation space. We further adopt constant noise regularization tailored to the fixed unconditional
+bijection learned by flows. On ImageNet 256 × 256 and
+512 × 512, SRC-Flow achieves state-of-the-art generation
+quality among normalizing flow methods, with gFID scores
+of 1.65 and 2.07 under classifier-free guidance, while retaining exact likelihood computation in the compact semantic
+representation space and deterministic invertible sampling
+at the flow level. Code and models will be released.
+
+† Corresponding authors.
+
+1
+
+formation needed for generation is compact, whereas an NF
+must model the full high-dimensional representation through
+exact invertible transport. Diffusion models can partially
+absorb this mismatch through dimension-dependent noise
+schedule shifts [18], but NFs have no timestep or noise schedule mechanism. Consequently, applying NFs to full RAE
+representations forces the bijection to model every channel
+under exact invertibility, including redundant or weakly informative ones, increasing the burden of likelihood training.
+We propose SRC-Flow, a normalizing-flow framework
+built on compact semantic representations. Instead of directly modeling full RAE tokens, SRC-Flow introduces a
+Semantic Representation Compressor (SRC) that compresses high-dimensional semantic features from dimension
+n to a compact dimension d ≪ n before flow modeling,
+while preserving reconstruction through the frozen RAE
+decoder. This is motivated by the compact structure of pretrained representations: a few channels preserve most of the
+semantic variation in RAE features. By reducing ambient
+dimensionality while retaining semantic content, SRC lets
+NFs benefit from pretrained representation spaces without
+being overwhelmed by their overcomplete structure.
+We further find that the per-example noise inherited from
+RAE decoder training is suboptimal for flows: since an NF
+learns a single unconditional bijection, modeling a mixture
+of differently perturbed distributions hinders likelihood training. We therefore adopt constant noise regularization, which
+better matches the transport learned by NFs.
+Our contributions are threefold. First, we identify a
+semantic-capacity mismatch between high-dimensional pretrained representations and exact-likelihood normalizing
+flows, verified with a naive full-representation baseline. Second, we propose SRC, which extracts compact semantic
+representations from frozen RAE features while preserving
+decoder compatibility. Third, SRC-Flow achieves state-ofthe-art quality among NF methods on ImageNet 256 × 256
+and 512 × 512, with gFID scores of 1.65 and 2.07 under
+classifier-free guidance, while retaining exact likelihood
+computation in the compact semantic representation space
+and deterministic invertible sampling at the flow level.
+
+generates images directly in pixel space with masked autoregressive flows, STARFlow [20] moves NFs to VAE latent
+space with a deep-shallow architecture, SimFlow [65] jointly
+optimizes the autoencoder and flow, and iTARFlow [9] addresses the noise dilemma with multi-noise training and
+iterative denoising. Related systems include JetFormer [57],
+FARMER [67], and FlowBack [10], which aligns reversepass NF features with pretrained visual representations. In
+contrast, SRC-Flow focuses on the modeling space itself,
+placing NFs in a compact semantic space.
+Latent Spaces for Generative Models. Latent Diffusion Models [50] popularized the two-stage VAE-based
+paradigm [30], now widely adopted in high-resolution systems [18, 44, 47]. Diffusion Transformers [43] and interpolant or rectified-flow models [36, 38, 40] further improved scalability, although these “flow” objectives generally do not provide exact likelihood through a changeof-variables formula. Latent generation has also been improved by representation alignment [62], VAE optimization [60], equivariant regularization [32], end-to-end VAE
+tuning [34], and decoupled diffusion architectures [59].
+Representation Autoencoders (RAEs) [66] replace VAE
+encoders with pretrained representation models such as
+DINOv2 [41], SigLIP [56], and other self-supervised or
+language-supervised encoders [4, 15, 22, 45], whose features
+are semantically rich but high-dimensional and overcomplete.
+AlignTok [5], FlatDINO [3], LV-RAE [37], and PS-VAE [64]
+adapt such features for reconstruction or diffusion-based
+generation, whereas SRC-Flow studies how they should be
+structured for exact-likelihood NFs.
+
+3. Preliminaries
+Representation Autoencoders. RAE [66] pairs a frozen
+pretrained visual encoder with a trained image decoder. We
+use DINOv2-B [41] as the encoder E. Given an image
+x ∈ R3×H×W , E produces patch tokens as follows:
+zraw = E(x) ∈ RN ×n ,
+
+2. Related Work
+
+z=
+
+zraw − µrae
+,
+σrae
+
+(1)
+
+W
+where N = H
+p × p is the number of spatial tokens, n is
+the channel dimension, and (µrae , σrae ) are precomputed
+channel-wise statistics. The normalized feature z ∈ RN ×n is
+the semantic representation used in this work. A frozen RAE
+decoder D reconstructs images from denormalized features.
+Compared with VAE latents, RAE features inherit richer
+semantics from pretrained models, but their high ambient
+dimension challenges exact-likelihood NFs.
+
+Normalizing Flows for Image Generation. Normalizing flows are exact-likelihood generative models built from
+tractable invertible transformations. Coupling flows such
+as NICE [13], RealNVP [14], and Glow [29] enabled likelihood modeling with triangular Jacobians, and autoregressive [31, 42], continuous [6, 19], residual [1, 7], and spline
+flows [16], as well as Flow++ [24], further improved expressiveness and training. Nevertheless, NFs were largely
+surpassed in image synthesis by diffusion [25, 27, 53, 54]
+and autoregressive models [17, 46, 58]. Transformer-based
+NFs have recently renewed this direction: TARFlow [63]
+
+Normalizing flows. A normalizing flow [14, 49] defines
+an invertible mapping fθ : Y → U from a data distribution
+pY to a simple prior pU = N (0, I), typically composed as
+2
+
+fθ = fK−1 ◦ fK−2 ◦ · · · ◦ f0 . For a modeling variable y ∈ Y
+and its corresponding prior variable u = fθ (y), the exact
+log-likelihood is given by the change-of-variables formula:
+log pY (y) = log pU (fθ (y)) + log det
+
+∂fθ
+.
+∂y
+
+(a) Diffusion / DiT: timestep-dependent denoising
+Noise schedule shift
+
+t
+
+(2)
+
+t = 0.02
+
+High-dimensional
+Semantic
+Representation
+
+Generation applies y = fθ−1 (u) to u ∼ N (0, I).
+
+Unlike
+diffusion models, which learn time-dependent denoising,
+NFs learn a single deterministic bijection and optimize exact
+likelihood over the full modeled space.
+
+DiT
+
+...
+
+t = 0.50
+
+DiT
+
+DiT
+
+Gaussian
+Prior
+
+𝒩(0, 𝐼)
+
+(b) Normalizing Flow: single fixed bijection
+
+Transformer autoregressive flow. We instantiate fθ with
+the Transformer Autoregressive Flow (TAF) used in recent
+flow-based image generation methods [20, 63, 65]. TAF
+consists of K autoregressive affine blocks. For the i-th token
+in block k, a causal Transformer predicts shift and log-scale
+parameters (µki , αik ) from previous tokens and an optional
+class label. The forward data-to-prior mapping and reverse
+sampling step are as follows:
+
+yik = yik+1 ⊙ exp(αik ) + µki .
+
+t = 0.98
+
+𝓏 ∈ ℝN×𝑛
+
+Normalizing Flow
+
+yik+1 = (yik − µki ) ⊙ exp(−αik ),
+
+...
+
+𝑓𝜃
+
+single fixed bijection
+
+𝓏 ∈ ℝN×𝑛
+
+𝒩(0, 𝐼)
+
+Figure 2. Diffusion adapts through timestep-dependent noise schedule shifts, while NFs learn a single fixed bijection over the full
+representation space without timestep conditioning.
+
+NFs, every modeled channel contributes to the likelihood objective and the log-determinant, forcing the flow to learn an
+exact invertible transport over the full representation space.
+Diffusion and rectified-flow models, Table 1. Naive baseline.
+in contrast, learn time-dependent
+fields and can redistribute learn- CFG Width gFID↓
+ing across noise levels; RAE-based
+%
+1152 11.53
+diffusion, for example, calibrates
+%
+2048 11.46
+high-dimensional training with a
+!
+1152
+3.58
+!
+2048
+3.54
+dimension-dependent schedule shift
+t′ = ηt/(1 + (η − 1)t) [66]. An NF
+has no such mechanism: it learns a single fixed bijection
+fθ : Y → U without a timestep or noise schedule (Figure 2),
+and must transport the entire distribution of z ∈ RN ×n to
+the Gaussian prior. This leads to a semantic-capacity mismatch: semantic content is compact, but the flow must spend
+capacity modeling the full ambient representation, including
+redundant channels.
+We empirically verify this mismatch with a naive fullrepresentation baseline. We train the Transformer autoregressive flow directly on the full normalized RAE tokens.
+Since each token requires predicting 2n affine parameters
+for shift and log-scale, we compare the default hidden dimension 1152 with an enlarged 2048. As shown in Table 1,
+increasing hidden width brings almost no improvement under
+either guided or unguided sampling, suggesting that direct
+full-space modeling is ill-suited for current flow architectures. The exact compact-space NLL is similarly insensitive
+to flow width (see Section 5.3). Rather than scaling the
+flow, we construct a compact semantic representation that
+preserves the information in RAE features while reducing
+the ambient dimension seen by the flow.
+
+(3)
+
+The autoregressive structure yields a tractable triangular Jacobian, and generation proceeds sequentially in the inverse
+direction. Following SimFlow [65], we use a deep-shallow
+design with K = 6 blocks: the first K −1 blocks are shallow,
+while the last block is deep, and enable classifier-free guidance by randomly dropping class labels during training. In
+SRC-Flow, the variable y is the compact semantic representation produced by the Semantic Representation Compressor.
+
+4. Method
+We present SRC-Flow, a framework that enables normalizing flows to model compact semantic representation spaces.
+SRC-Flow first compresses high-dimensional pretrained visual features into a compact representation, and then trains
+an exact-likelihood normalizing flow in this space. We begin
+by identifying the semantic-capacity mismatch between representation spaces and normalizing flows (Section 4.1), then
+introduce the Semantic Representation Compressor (SRC)
+(Section 4.2), the noise regularization strategy (Section 4.3),
+and the full training and inference pipeline (Section 4.4).
+
+4.1. Semantic-Capacity Mismatch in NFs
+Modern pretrained visual representations provide rich semantic structure, but their high ambient dimensionality poses a
+challenge for NFs. Let z ∈ RN ×n denote the normalized
+RAE representation in Eq. (1), where N is the number of
+spatial tokens and n is the token channel dimension.
+Although the effective semantic information is compact,
+the ambient dimension N n is large and overcomplete. For
+
+4.2. Semantic Representation Compressor
+Compact structure of semantic representations. Our
+analysis shows that directly modeling the full RAE token
+3
+
+SRC Encoder
+
+99.06%
+
+95
+
+16
+
+32
+
+64 128 256
+
+Layer Scale
+
+Figure 4. Semantic Representation Compressor compresses RAE
+tokens from n to d channels, and restores the original dimension.
+
+768
+
+SRC training and compact representation. The SRC
+is trained before the normalizing flow while keeping both
+the RAE encoder E and decoder D frozen. Given an
+image x, we obtain z = norm(E(x)), reconstruct it as
+ẑ = Cdec (Cenc (z)), and decode ẑ through the frozen RAE
+decoder. The SRC is optimized with the same reconstruction
+objective used for RAE decoder training, including pixel,
+perceptual, and adversarial losses. Following the RAE protocol, we apply noise augmentation to encoder outputs during
+SRC training so that the compact representation remains
+compatible with the noise-tolerant frozen decoder.
+After SRC training, we freeze Cenc and Cdec . The normalizing flow is trained on the re-normalized compact semantic representation as follows:
+
+Figure 3. PCA of normalized RAE features. The first 32 components explain 99.06% of the total variance.
+
+space is ill-suited for NFs. Yet pretrained representations
+are not uniformly informative across channels: they are
+ambiently high-dimensional but semantically compressible.
+We verify this by performing PCA on normalized RAE
+features across ImageNet. As shown in Figure 3, the cumulative explained variance rises rapidly and saturates early: the
+first 32 principal components already explain 99.06% of the
+total variance. This indicates that most semantic variation
+can be captured by tens of dimensions rather than the full
+token dimension n. We therefore seek a learnable compressor that preserves semantic information while reducing the
+ambient dimensionality modeled by the flow.
+
+zc = norm2 (Cenc (z)),
+SRC architecture. We introduce a learnable Semantic
+Representation Compressor (SRC) between the frozen RAE
+encoder and the normalizing flow. The SRC contains an
+encoder Cenc and a decoder Cdec . Given a normalized representation z ∈ RN ×n , the SRC compresses it to a compact
+representation and then restores the original dimension:
+z̃c = Cenc (z) ∈ RN ×d ,
+
+Rep.
+
+8
+
+n-dim
+
+4
+
+Number of Principal Components (d)
+
+𝐿×
+
+FFN
+
+1
+
+×𝐿
+
+Layer Norm
+
+60
+
+𝓏𝑐
+
+Layer Norm
+
+65
+
+Rep.
+
+Self-Attention
+
+Layer Scale
+
+70
+
+d-dim
+
+Proj Up
+
+75
+
+Proj Down
+
+FFN
+
+Layer Norm
+
+Rep.
+
+80
+
+Self-Attention
+
+Diminishing returns
+(+0.94% over 736 dims)
+
+85
+
+SRC Decoder
+Layer Scale
+
+Layer Scale
+
+Layer Norm
+
+90
+
+n-dim
+
+Cumulative Variance Explained (%)
+
+100
+
+zc ∈ RN ×d ,
+
+(5)
+
+where norm2 (·) denotes channel-wise normalization using
+statistics computed over compact SRC features. The compact dimension d controls the trade-off between reconstruction fidelity and flow modeling difficulty. We use d = 32 by
+default, which preserves 99.06% PCA variance and gives the
+best full-scale generation performance in our ablation study.
+
+ẑ = Cdec (z̃c ) ∈ RN ×n . (4)
+
+4.3. Noise Regularization
+
+The reconstructed representation ẑ is denormalized and decoded by the frozen RAE decoder.
+A key design choice is to use Transformer blocks for
+compression. RAE tokens come from a Vision Transformer
+encoder and contain long-range semantic correlations across
+tokens. Token-wise projections compress each token independently and convolutional compressors capture mainly
+local interactions; both are less effective in our ablations.
+In contrast, Transformer blocks aggregate global token
+information through self-attention like pretrained vision encoders, which is important because the flow operates only
+on the compressed representation.
+Concretely, the SRC encoder applies L Transformer
+blocks followed by a projection from n to d channels, and
+the decoder mirrors it with a projection from d back to n
+followed by L Transformer blocks (Figure 4).
+
+Gaussian noise is a standard regularizer for normalizing
+flows [14, 63]: it smooths the empirical data distribution and
+helps the flow cover the prior more uniformly. In SRC-Flow,
+we also inject noise into RAE encoder outputs.
+The key design choice is how Table 2. Noise regularizathe noise level is assigned. The tion results (gFID↓).
+RAE decoder training protocol
+samples a different perturbation Schedule w/o cfg w/ cfg
+strength for each example, i.e., Per-sample 11.06 1.94
+i
+σflow
+∼ U(0, σflow ), to improve Const. (0.4) 8.40 1.65
+decoder robustness. This is suboptimal for NFs: a flow learns a single unconditional bijection that is not conditioned on the perturbation level, so
+per-sample noise forces it to model a mixture of differently
+perturbed distributions with one fixed mapping. We instead
+4
+
+Training Stage 1: SRC Training
+Inference Stage: Sampling & Reverse
+
+Reconstruction Objective ℒSRC
+
+n-dim
+
+𝓏𝑐
+d-dim
+Compact Rep.
+
+Input 𝑥
+
+RAE
+Decoder
+
+Normalizing
+Flow
+Block
+
+…
+
+SRC
+Decoder
+
+Rep.
+
+Rep.
+
+SRC
+Encoder
+
+…
+
+n-dim
+
+RAE
+Encoder
+
+Reverse
+−1
+Normalizing Flow 𝑓𝜃
+
+Output 𝑥
+ො
+
+𝑓𝑘
+
+𝓏Ƹ 𝑐
+
+Prior
+Sampling
+
+×𝐾
+
+𝑘
+𝑘
+𝛼𝑖,𝑗
+, 𝜇𝑖,𝑗
+
+𝒩(0, 𝐼)
+
+Training Stage 2: Normalizing Flow Training
+Normalizing Flow 𝑓𝜃
+
+…
+
+𝓏𝑐
+
+Shallow
+Block
+
+Shallow
+Block
+
+𝑓0
+
+𝑓1
+
+0
+0
+𝛼𝑖,𝑗
+, 𝜇𝑖,𝑗
+
+1
+1
+𝛼𝑖,𝑗
+, 𝜇𝑖,𝑗
+
+…
+
+Shallow
+Block
+
+Deep
+Block
+
+𝑓𝐾−2
+
+𝑓𝐾−1
+
+𝐾−2 𝐾−2
+… 𝛼𝑖,𝑗
+, 𝜇𝑖,𝑗
+
+Gaussian
+Prior
+
+𝐾−1 𝐾−1
+𝛼𝑖,𝑗
+, 𝜇𝑖,𝑗
+
+SRC
+Decoder
+
+𝒩(0, 𝐼)
+
+RAE
+Decoder
+Output 𝑥
+ො
+
+Maximum Likelihood Objective ℒ𝑁𝐹
+
+Figure 5. Overview of SRC-Flow. Stage 1 trains SRC with frozen RAE. Stage 2 trains an NF on compact semantic representations. Inference
+maps Gaussian samples through the inverse NF, the SRC decoder, and the RAE decoder.
+
+From u ∼ N (0, I), we invert all stages:
+
+x̂ = D denorm Cdec denorm2 fθ−1 (u)
+.
+
+Inference.
+
+use a constant noise level for all samples:
+zc = norm2 (Cenc (norm(E(x) + ϵflow ))) ,
+2
+ϵflow ∼ N (0, σflow
+I).
+
+(6)
+
+(9)
+
+For class-conditional generation, we use the classifier-free
+guidance of STARFlow [20] for autoregressive flows.
+
+Constant noise substantially improves both unguided and
+guided generation (Table 2). We use σflow = 0.4, which
+performs best under the training schedule (Figure 8).
+
+5. Experiments
+
+4.4. Overall Pipeline
+
+5.1. Experimental Setup
+
+SRC-Flow is trained in two stages (Figure 5). We denote
+the frozen RAE encoder and decoder as E and D, the SRC
+encoder and decoder as Cenc and Cdec , and the flow as fθ .
+
+Dataset, metrics, and baselines. We evaluate classconditional generation on ImageNet [11] at 256 × 256 and
+512 × 512. Generation quality is measured by gFID [23],
+Inception Score (IS) [51], Precision, and Recall [33], using
+50k samples and ADM statistics [12]. Reconstruction is
+measured by rFID on ImageNet validation. We compare
+with pixel-space, latent autoregressive, latent diffusion, and
+latent NF models. Among NFs, TARFlow [63] operates in
+pixel space; FlowBack [10] aligns reverse-pass features in a
+latent TARFlow variant; STARFlow [20], iTARFlow [9], and
+SimFlow [65] improve latent flow modeling via architectural,
+denoising, or training modifications.
+
+Stage 1: SRC training. With E and D frozen, we train
+only the SRC using the RAE decoder objective (pixel, perceptual, and adversarial losses) and per-example noise augmentation, following the RAE decoder protocol:
+x̂ = D(denorm (Cdec (Cenc (norm(E(x) + ϵsrc ))))) ,
+2
+ϵsrc ∼ N (0, σsrc
+I),
+
+σsrc ∼ U(0, 0.8).
+(7)
+
+After this stage, both Cenc and Cdec are frozen.
+
+Implementation details. The SRC uses compact dimension d = 32 and L = 4 Transformer layers. We train SRC
+for 16 epochs with batch size 256 using AdamW [39], learning rate 2×10−4 , cosine decay after 1 warm epoch. The flow
+follows the SimFlow [65] architecture and is trained for 320
+epochs with batch size 256, AdamW, learning rate 1 × 10−4 ,
+cosine decay from epoch 160, EMA decay 0.9999, and a
+constant noise level σflow = 0.4. Class labels are dropped
+with probability 0.1 during training, and we sample with a
+classifier-free guidance weight ω = 1.2.
+
+Stage 2: Flow training. The flow maps the compact representation zc ∈ RN ×d in Eq. (6) to a Gaussian prior variable
+u = fθ (zc ) and is trained by maximum likelihood:
+K−1 N −1 d−1
+
+X XX
+1
+k
+LNF = ∥fθ (zc )∥22 +
+αi,j
+,
+2
+i=0 j=0
+
+(8)
+
+k=0
+
+where the first term is the negative Gaussian log-density up
+to a constant and the second is the negative log-determinant
+accumulated over all flow blocks.
+5
+
+Table 3. Class-conditional image generation on ImageNet 256 × 256. SRC-Flow achieves the best result among normalizing flow methods.
+‡
+SimFlow continued to 320 epochs with its official configuration (trained by us).
+Method
+
+Epochs
+
+#Params
+
+w/o guidance
+
+rFID↓
+
+w/ guidance
+
+gFID↓
+
+IS↑
+
+Prec.↑
+
+Rec.↑
+
+gFID↓
+
+IS↑
+
+Prec.↑
+
+Rec.↑
+
+Pixel Space
+ADM [12]
+PixelFlow [8]
+SiD2 [26]
+TARFlow [63]
+iTARFlow [9]
+JetFormer [57]
+FARMER [67]
+
+400
+320
+1280
+320
+320
+500
+320
+
+554M
+677M
+1.4B
+2.2B
+2.8B
+1.9B
+
+-
+
+10.94
+-
+
+101.0
+-
+
+0.69
+-
+
+0.63
+-
+
+3.94
+1.98
+1.38
+4.69
+3.32
+6.64
+3.60
+
+215.8
+282.1
+269.2
+
+0.83
+0.81
+0.69
+0.81
+
+0.53
+0.60
+0.56
+0.51
+
+350
+800
+800
+
+2.0B
+943M
+1.1B
+
+0.53
+0.53
+
+1.92
+2.35
+-
+
+323.1
+227.8
+-
+
+0.82
+0.79
+-
+
+0.59
+0.62
+-
+
+1.73
+1.55
+1.24
+
+350.2
+303.7
+301.6
+
+0.82
+0.81
+0.83
+
+0.60
+0.62
+0.64
+
+1400
+1400
+800
+800
+400
+800
+800
+
+675M
+675M
+675M
+675M
+675M
+675M
+839M
+
+0.61
+0.61
+0.61
+0.28
+0.61
+0.28
+0.57
+
+9.62
+8.61
+5.78
+2.17
+6.27
+1.69
+1.51
+
+121.5
+131.7
+158.3
+205.6
+154.7
+219.3
+242.9
+
+0.67
+0.68
+0.70
+0.77
+0.68
+0.77
+0.79
+
+0.67
+0.67
+0.68
+0.65
+0.69
+0.67
+0.63
+
+2.27
+2.06
+1.29
+1.35
+1.26
+1.12
+1.13
+
+278.2
+270.3
+306.3
+295.3
+310.6
+302.9
+262.6
+
+0.83
+0.82
+0.79
+0.79
+0.79
+0.79
+0.78
+
+0.57
+0.59
+0.64
+0.65
+0.65
+0.66
+0.67
+
+831M
+1.4B
+770M
+1.4B
+1.4B
+1.4B
+1.4B
+
+0.61
+2.73
+2.73
+1.08
+1.08
+0.62
+0.62
+
+10.13
+9.37
+9.28
+8.40
+
+124.7
+125.6
+125.1
+127.4
+
+0.71
+0.72
+
+0.61
+0.61
+
+4.18
+2.40
+2.32
+1.91
+1.90
+1.73
+1.65
+
+240.8
+284.4
+285.2
+288.9
+289.7
+
+0.82
+0.82
+0.82
+0.82
+
+0.60
+0.60
+0.61
+0.61
+
+Latent Autoregressive
+VAR [55]
+MAR [35]
+xAR [48]
+Latent Diffusion
+DiT [43]
+SiT [40]
+REPA [62]
+VA-VAE [60]
+DDT [59]
+REPA-E [34]
+RAE [66]
+
+Latent Normalizing Flows
+FlowBack [10]
+STARFlow [20]
+iTARFlow [9]
+SimFlow [65]
+SimFlow‡
+SRC-Flow (Ours)
+SRC-Flow (Ours)
+
+320
+320
+320
+160
+320
+160
+320
+
+Table 4. ImageNet 512 × 512 w/ guidance. SRC-Flow achieves
+best result among normalizing flow methods.
+
+5.2. Main Results
+Results on ImageNet 256 × 256. Among normalizing
+flows, SRC-Flow achieves the best guided gFID of 1.65 (Table 3), outperforming pixel-space NFs such as TARFlow
+(4.69), FARMER (3.60), and iTARFlow (3.32), and latentspace NFs such as FlowBack (4.18), STARFlow (2.40), latent iTARFlow (2.32), and SimFlow (1.91); without guidance, it improves the best NF result from 10.13 (SimFlow)
+to 8.40. Since SimFlow reports 160 epochs, we additionally
+continue training SimFlow to 320 epochs with its official
+configuration and report SRC-Flow at 160 epochs.
+At matched budgets, SRC-Flow improves guided gFID
+from 1.91 to 1.73 at 160 epochs and from 1.90 to 1.65 at 320
+epochs, whereas longer training leaves SimFlow essentially
+unchanged, and the gFID ranges over 10 independent 50k
+evaluation sets do not overlap between the two methods.
+Although SRC reduces the modeled channel dimension
+from n to 32, its rFID of 0.62 remains close to the 0.57 of
+the original RAE, indicating that SRC preserves decoderrelevant semantic information while substantially reducing
+the ambient dimensionality faced by the flow.
+6
+
+Method
+
+#Params
+
+gFID↓
+
+IS↑
+
+BigGAN-deep [2]
+StyleGAN-XL [52]
+
+158M
+-
+
+8.43
+2.41
+
+177.9
+267.8
+
+VAR [55]
+MAGVIT-v2 [61]
+MAR [35]
+xAR [48]
+
+2.3B
+307M
+481M
+608M
+
+2.63
+1.91
+1.73
+1.70
+
+303.2
+324.3
+279.9
+281.5
+
+ADM [12]
+SiD2 [26]
+DiT [43]
+SiT [40]
+DiffiT [21]
+REPA [62]
+DDT [59]
+EDM2 [28]
+RAE [66]
+
+731M
+674M
+674M
+675M
+675M
+1.5B
+839M
+
+3.85
+1.50
+3.04
+2.62
+2.67
+2.08
+1.28
+1.25
+1.13
+
+221.7
+240.8
+252.2
+252.1
+274.6
+305.1
+259.6
+
+STARFlow [20]
+SimFlow [65]
+SRC-Flow
+
+1.4B
+1.4B
+1.4B
+
+3.00
+2.74
+2.07
+
+304.9
+305.7
+
+Figure 6. Class-conditional SRC-Flow samples on ImageNet: 512 × 512 (top row) and 256 × 256 (other rows).
+Table 5. Effect of compact dimension d on ImageNet 256 × 256.
+Top-1/Top-5 is the accuracy of a separately trained, frozen MLP
+classifier on reconstructed images, measuring semantic preservation. d = 768 denotes the full RAE representation.
+
+Results on ImageNet 512 × 512. SRC-Flow achieves
+gFID 2.07 and IS 305.7 (Table 4), clearly outperforming
+STARFlow (3.00) and SimFlow (2.74), while SRC reconstruction stays close to the RAE (rFID 0.54 vs. 0.53).
+
+Reconstruction & semantics
+
+Qualitative samples on ImageNet 256×256 and 512×512.
+Figure 6 shows class-conditional SRC-Flow samples at both
+resolutions with classifier-free guidance.
+
+5.3. Analysis
+Compact representation dimension. We first study the
+compact dimension d. As shown in Table 5, reconstruction fidelity improves as d increases, since larger compact
+representations preserve more decoder-relevant information.
+Semantic preservation follows the same trend: at d = 32,
+Top-5 accuracy of reconstructions remains 89.8% (vs. 96.6%
+for the full RAE), although Top-1 continues to improve with
+larger d, so not every fine-grained cue is preserved; DINO
+and CLIP similarities show the same saturation as d grows.
+However, generation quality is not monotonic: small d loses
+useful semantic and visual information, while large d increases the ambient dimensionality that the flow must model
+under exact likelihood. The best balance is at d = 32 (gFID
+1.65, rFID 0.62 vs. 0.57 for the RAE), supporting our claim
+that the full RAE space is unnecessarily overcomplete for
+flow modeling; Figure 7 shows that its reconstructions remain visually close to those of the full RAE.
+
+d
+
+rFID↓
+
+Top-1/Top-5↑
+
+4
+8
+16
+32
+64
+128
+768 (RAE)
+
+1.13
+0.75
+0.64
+0.62
+0.60
+0.60
+0.57
+
+7.3/19.6
+20.7/43.2
+47.3/70.4
+69.1/89.8
+74.7/93.8
+78.9/95.1
+82.6/96.6
+
+gFID↓
+w/o cfg w/ cfg
+15.94
+7.23
+7.84
+8.40
+9.78
+10.65
+11.53
+
+3.53
+2.12
+1.69
+1.65
+1.97
+2.21
+3.58
+
+Table 6. Compressor architecture Table 7. SRC depth. Quality
+(all at d = 32). Stronger token improves up to L = 4; deeper
+interaction performs better.
+ones barely improve rFID.
+Comp.
+
+rFID↓ gFID↓
+
+IS↑
+
+L
+
+rFID↓
+
+gFID↓
+
+IS↑
+
+PCA
+Linear
+Conv
+Trans (SRC)
+
+1.08
+0.94
+0.70
+0.62
+
+263.8
+274.5
+282.8
+289.7
+
+1
+2
+4
+8
+16
+
+0.77
+0.68
+0.62
+0.60
+0.59
+
+2.34
+1.87
+1.65
+1.65
+1.66
+
+282.6
+291.4
+289.7
+289.1
+289.6
+
+3.31
+2.86
+2.14
+1.65
+
+kenizer, but is not optimized for the frozen decoder or the
+flow. Learnable compressors perform better, and stronger
+token interaction helps further: token-wise linear projection
+is weaker than local convolution, and the Transformer-based
+SRC performs best by aggregating information across tokens
+with global self-attention. Semantic compression thus benefits from modeling global token dependencies rather than
+mere dimensionality reduction. A noise-robust VA-VAE
+trained with the same NF and schedule reaches gFID 1.89,
+still behind SRC. For depth (Table 7), increasing L from 1
+
+Compressor architecture and depth. Table 6 compares
+compression designs. Non-learned PCA already improves
+on the full RAE (3.31 vs. 3.58) without training a new to7
+
+Original
+
+d=4
+d=8
+d=16
+d=32
+d=64
+d=128
+Figure 7. Reconstructions across d. The d = 32 SRC preserves visual details close to the original RAE.
+
+(a) Generation Quality
+
+1.0
+
+w/o guidance
+w/ guidance
+
+Table 8. SRC-Flow with different RAE encoders at d = 16/32/64
+(160 epochs, σflow = 0.4); best gFID in bold.
+
+(b) Reconstruction Robustness
+RAE (768-dim)
+SRC (32-dim)
+
+0.9
+
+101
+
+rFID ↓
+
+gFID ↓ (log scale)
+
+101.5
+
+0.8
+
+0.7
+
+100.5
+0.6
+
+10
+
+0
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0
+
+Noise Standard Deviation (σ)
+
+0.5
+
+RAE
+
+Encoder
+
+rFID↓
+
+w/cfg gFID↓
+
+DINOv2
+SigLIP2
+MAE
+
+0.64 / 0.62 / 0.60
+0.97 / 0.91 / 0.87
+0.58 / 0.43 / 0.36
+
+1.82 / 1.73 / 2.01
+2.12 / 2.05 / 2.32
+3.72 / 3.36 / 3.37
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0
+
+Noise Standard Deviation (σ)
+
+0.838 nats/dim, consistent with its unchanged gFID, whereas
+compressing to d = 32 lowers NLL to 0.409. NLL is lowest
+at d ∈ {8, 16}, yet generation peaks at d = 32: overly
+compact variables are easy to fit but discard semantics, so
+NLL diagnoses flow tractability rather than replacing samplequality metrics such as gFID and IS.
+
+Figure 8. Noise regularization. σflow = 0.4 gives the best gFID,
+and the d = 32 SRC improves high-noise robustness.
+
+to 4 improves reconstruction and generation, while deeper
+compressors only slightly improve rFID with negligible generation gains; we use L = 4 by default.
+Noise regularization. Training the flow without noise converges poorly (Figure 8), confirming that noise regularization
+is essential in compact semantic space, and σflow = 0.4 performs best. In terms of reconstruction robustness, the d = 32
+SRC stays close to the full RAE at low noise and even
+achieves lower rFID under strong perturbations, suggesting that compression suppresses redundant, noise-sensitive
+directions and acts as an implicit denoising projection.
+
+Training and sampling cost. SRC training adds only 10.5
+hours (4.0% of the 320-epoch budget), and from released
+RAE checkpoints SRC-Flow is cheaper than SimFlow at
+both budgets. Sampling is slow at batch size 1 (0.03 images/s) but reaches 1.32 images/s at batch 128, above the
+evaluated autoregressive and diffusion baselines.
+
+Transfer across pretrained encoders. To test whether
+the compact regime is specific to DINOv2, we train SRC
+and the same flow on the released SigLIP2- [56] and MAEbased [22] RAEs [66], with a matched 160-epoch schedule
+and σflow = 0.4 without retuning (Table 8). All three encoders show a compact optimum or saturation near d = 32:
+increasing to d = 64 improves rFID but not generation.
+Notably, MAE reconstructs best yet generates worst, again
+showing that reconstruction fidelity alone does not determine
+NF tractability. Absolute quality and the precise optimum
+remain encoder-dependent, so we do not claim that d = 32
+is universal across all pretrained encoders.
+
+We presented SRC-Flow, which identifies a semanticcapacity mismatch between the compact semantics of pretrained representations and the full ambient space that NFs
+must model. Our SRC, together with constant noise regularization, reduces this modeling burden and achieves stateof-the-art quality among NF methods, with exact likelihood
+in the compact space and deterministic invertible sampling.
+Limitations and future work. Exact likelihood holds for
+the compact representation rather than for images, since
+the decoders are not invertible. Our experiments are classconditional on ImageNet, a gap remains to the strongest diffusion and autoregressive models, autoregressive sampling
+limits throughput, and the frozen RAE decoder bounds reconstruction fidelity. Future work includes non-autoregressive
+flows, stronger compression objectives, and text-conditional
+or higher-resolution image generation.
+
+6. Conclusion
+
+Compact-space likelihood. Exact NLL in the compact
+space mirrors the generation trends. Widening the full-RAE
+flow from 1152 to 2048 changes NLL only from 0.850 to
+8
+
+References
+
+Axel Sauer, Frederic Boesel, et al. Scaling rectified flow
+transformers for high-resolution image synthesis. In ICML,
+2024. 2
+[19] Will Grathwohl, Ricky T. Q. Chen, Jesse Bettencourt, Ilya
+Sutskever, and David Duvenaud. FFJORD: Free-form continuous dynamics for scalable reversible generative models. In
+ICLR, 2019. 2
+[20] Jiatao Gu, Tianrong Chen, David Berthelot, Huangjie Zheng,
+Yuyang Wang, Ruixiang Zhang, Laurent Dinh, Miguel Angel
+Bautista, Josh Susskind, and Shuangfei Zhai. STARFlow:
+Scaling latent normalizing flows for high-resolution image
+synthesis. In NeurIPS, 2025. 1, 2, 3, 5, 6
+[21] Ali Hatamizadeh, Jiaming Song, Guilin Liu, Jan Kautz, and
+Arash Vahdat. DiffiT: Diffusion vision transformers for image
+generation. In ECCV, 2024. 6
+[22] Kaiming He, Xinlei Chen, Saining Xie, Yanghao Li, Piotr
+Dollár, and Ross Girshick. Masked autoencoders are scalable
+vision learners. In CVPR, 2022. 2, 8
+[23] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter. GANs trained by a two
+time-scale update rule converge to a local Nash equilibrium.
+In NeurIPS, 2017. 5
+[24] Jonathan Ho, Xi Chen, Aravind Srinivas, Yan Duan, and
+Pieter Abbeel. Flow++: Improving flow-based generative
+models with variational dequantization and architecture design. In ICML, 2019. 2
+[25] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. In NeurIPS, 2020. 1, 2
+[26] Emiel Hoogeboom, Thomas Mensink, Jonathan Heek, Kay
+Lamerigts, Ruiqi Gao, and Tim Salimans. Simpler diffusion:
+1.5 FID on ImageNet512 with pixel-space diffusion. In CVPR,
+2025. 6
+[27] Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine.
+Elucidating the design space of diffusion-based generative
+models. In NeurIPS, 2022. 1, 2
+[28] Tero Karras, Miika Aittala, Jaakko Lehtinen, Janne Hellsten,
+Timo Aila, and Samuli Laine. Analyzing and improving the
+training dynamics of diffusion models. In CVPR, 2024. 6
+[29] Diederik P. Kingma and Prafulla Dhariwal. Glow: Generative
+flow with invertible 1 × 1 convolutions. In NeurIPS, 2018. 2
+[30] Diederik P. Kingma and Max Welling. Auto-encoding variational Bayes. In ICLR, 2014. 2
+[31] Diederik P. Kingma, Tim Salimans, Rafal Jozefowicz, Xi
+Chen, Ilya Sutskever, and Max Welling. Improved variational
+inference with inverse autoregressive flow. In NeurIPS, 2016.
+2
+[32] Theodoros Kouzelis, Ioannis Kakogeorgiou, Spyros Gidaris,
+and Nikos Komodakis. EQ-VAE: Equivariance regularized
+latent space for improved generative image modeling. In
+ICML, 2025. 2
+[33] Tuomas Kynkäänniemi, Tero Karras, Samuli Laine, Jaakko
+Lehtinen, and Timo Aila. Improved precision and recall
+metric for assessing generative models. In NeurIPS, 2019. 5
+[34] Xingjian Leng, Jaskirat Singh, Yunzhong Hou, Zhenchang
+Xing, Saining Xie, and Liang Zheng. REPA-E: Unlocking
+VAE for end-to-end tuning of latent diffusion transformers.
+In ICCV, 2025. 2, 6
+
+[1] Jens Behrmann, Will Grathwohl, Ricky T. Q. Chen, David
+Duvenaud, and Jörn-Henrik Jacobsen. Invertible residual
+networks. In ICML, 2019. 2
+[2] Andrew Brock, Jeff Donahue, and Karen Simonyan. Large
+scale GAN training for high fidelity natural image synthesis.
+In ICLR, 2019. 6
+[3] Ramón Calvo-González and François Fleuret. Laminating
+representation autoencoders for efficient diffusion. arXiv
+preprint arXiv:2602.04873, 2026. 2
+[4] Mathilde Caron, Hugo Touvron, Ishan Misra, Hervé Jégou,
+Julien Mairal, Piotr Bojanowski, and Armand Joulin. Emerging properties in self-supervised vision transformers. In ICCV,
+2021. 1, 2
+[5] Bowei Chen, Sai Bi, Hao Tan, He Zhang, Tianyuan Zhang,
+Zhengqi Li, Yuanjun Xiong, Jianming Zhang, and Kai Zhang.
+Aligning visual foundation encoders to tokenizers for diffusion models. In ICLR, 2026. 2
+[6] Ricky T. Q. Chen, Yulia Rubanova, Jesse Bettencourt, and
+David Duvenaud. Neural ordinary differential equations. In
+NeurIPS, 2018. 2
+[7] Ricky T. Q. Chen, Jens Behrmann, David K. Duvenaud, and
+Jörn-Henrik Jacobsen. Residual flows for invertible generative
+modeling. In NeurIPS, 2019. 2
+[8] Shoufa Chen, Chongjian Ge, Shilong Zhang, Peize Sun, and
+Ping Luo. PixelFlow: Pixel-space generative models with
+flow. arXiv preprint arXiv:2504.07963, 2025. 6
+[9] Tianrong Chen, Jiatao Gu, David Berthelot, Joshua Susskind,
+and Shuangfei Zhai. Normalizing flows with iterative denoising. In ICML, 2026. 1, 2, 5, 6
+[10] Yang Chen, Xiaowei Xu, Shuai Wang, Chenhui Zhu, Ruxue
+Wen, Xubin Li, Tiezheng Ge, and Limin Wang. Flowing
+backwards: Improving normalizing flows via reverse representation alignment. In AAAI, 2026. 2, 5, 6
+[11] Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li, and Li
+Fei-Fei. ImageNet: A large-scale hierarchical image database.
+In CVPR, 2009. 5
+[12] Prafulla Dhariwal and Alexander Nichol. Diffusion models
+beat GANs on image synthesis. In NeurIPS, 2021. 5, 6
+[13] Laurent Dinh, David Krueger, and Yoshua Bengio. NICE:
+Non-linear independent components estimation. In ICLR
+Workshop, 2015. 2
+[14] Laurent Dinh, Jascha Sohl-Dickstein, and Samy Bengio. Density estimation using Real NVP. In ICLR, 2017. 1, 2, 4
+[15] Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov,
+Dirk Weissenborn, Xiaohua Zhai, Thomas Unterthiner,
+Mostafa Dehghani, Matthias Minderer, Georg Heigold, Sylvain Gelly, Jakob Uszkoreit, and Neil Houlsby. An image is
+worth 16x16 words: Transformers for image recognition at
+scale. In ICLR, 2021. 2
+[16] Conor Durkan, Artur Bekasov, Iain Murray, and George Papamakarios. Neural spline flows. In NeurIPS, 2019. 2
+[17] Patrick Esser, Robin Rombach, and Björn Ommer. Taming
+transformers for high-resolution image synthesis. In CVPR,
+2021. 2
+[18] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi, Dominik Lorenz,
+
+9
+
+[35] Tianhong Li, Yonglong Tian, He Li, Mingyang Deng, and
+Kaiming He. Autoregressive image generation without vector
+quantization. In NeurIPS, 2024. 6
+[36] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching for generative
+modeling. In ICLR, 2023. 2
+[37] Siyu Liu, Chujie Qin, Hubery Yin, Qixin Yan, Zheng-Peng
+Duan, Chen Li, Jing Lyu, Chun-Le Guo, and Chongyi Li. Improving reconstruction of representation autoencoder. arXiv
+preprint arXiv:2602.08620, 2026. 2
+[38] Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight
+and fast: Learning to generate and transfer data with rectified
+flow. In ICLR, 2023. 2
+[39] Ilya Loshchilov and Frank Hutter. Decoupled weight decay
+regularization. In ICLR, 2019. 5
+[40] Nanye Ma, Mark Goldstein, Michael S. Albergo, Nicholas M.
+Boffi, Eric Vanden-Eijnden, and Saining Xie. SiT: Exploring
+flow and diffusion-based generative models with scalable
+interpolant transformers. In ECCV, 2024. 2, 6
+[41] Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo,
+Marc Szafraniec, Vasil Khalidov, Pierre Fernandez, Daniel
+Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. DINOv2: Learning robust visual features without supervision.
+Transactions on Machine Learning Research, 2024. 1, 2
+[42] George Papamakarios, Theo Pavlakou, and Iain Murray.
+Masked autoregressive flow for density estimation. In
+NeurIPS, 2017. 2
+[43] William Peebles and Saining Xie. Scalable diffusion models
+with transformers. In ICCV, 2023. 2, 6
+[44] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann,
+Tim Dockhorn, Jonas Müller, Joe Penna, and Robin Rombach.
+SDXL: Improving latent diffusion models for high-resolution
+image synthesis. In ICLR, 2024. 2
+[45] Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya
+Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry,
+Amanda Askell, Pamela Mishkin, Jack Clark, et al. Learning
+transferable visual models from natural language supervision.
+In ICML, 2021. 2
+[46] Aditya Ramesh, Mikhail Pavlov, Gabriel Goh, Scott Gray,
+Chelsea Voss, Alec Radford, Mark Chen, and Ilya Sutskever.
+Zero-shot text-to-image generation. In ICML, 2021. 2
+[47] Aditya Ramesh, Prafulla Dhariwal, Alex Nichol, Casey Chu,
+and Mark Chen. Hierarchical text-conditional image generation with CLIP latents. arXiv preprint arXiv:2204.06125,
+2022. 2
+[48] Sucheng Ren, Qihang Yu, Ju He, Xiaohui Shen, Alan Yuille,
+and Liang-Chieh Chen. Beyond next-token: Next-X prediction for autoregressive visual generation. In ICCV, 2025.
+6
+[49] Danilo Rezende and Shakir Mohamed. Variational inference
+with normalizing flows. In ICML, 2015. 1, 2
+[50] Robin Rombach, Andreas Blattmann, Dominik Lorenz,
+Patrick Esser, and Björn Ommer. High-resolution image
+synthesis with latent diffusion models. In CVPR, 2022. 2
+[51] Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki
+Cheung, Alec Radford, and Xi Chen. Improved techniques
+for training GANs. In NeurIPS, 2016. 5
+
+[52] Axel Sauer, Katja Schwarz, and Andreas Geiger. StyleGANXL: Scaling StyleGAN to large diverse datasets. In SIGGRAPH, 2022. 6
+[53] Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising
+diffusion implicit models. In ICLR, 2021. 1, 2
+[54] Yang Song, Jascha Sohl-Dickstein, Diederik P. Kingma, Abhishek Kumar, Stefano Ermon, and Ben Poole. Score-based
+generative modeling through stochastic differential equations.
+In ICLR, 2021. 1, 2
+[55] Keyu Tian, Yi Jiang, Zehuan Yuan, Bingyue Peng, and Liwei Wang. Visual autoregressive modeling: Scalable image
+generation via next-scale prediction. In NeurIPS, 2024. 6
+[56] Michael Tschannen, Alexey A. Gritsenko, Xiao Wang,
+Muhammad Ferjad Naeem, Ibrahim Alabdulmohsin, Nikhil
+Parthasarathy, Talfan Evans, Lucas Beyer, Ye Xia, Basil
+Mustafa, Olivier J. Hénaff, Jeremiah Harmsen, Andreas
+Steiner, and Xiaohua Zhai.
+SigLIP 2: Multilingual
+vision-language encoders with improved semantic understanding, localization, and dense features. arXiv preprint
+arXiv:2502.14786, 2025. 2, 8
+[57] Michael Tschannen, André Susano Pinto, and Alexander
+Kolesnikov. JetFormer: An autoregressive generative model
+of raw images and text. In ICLR, 2025. 2, 6
+[58] Aäron van den Oord, Nal Kalchbrenner, and Koray
+Kavukcuoglu. Pixel recurrent neural networks. In ICML,
+2016. 2
+[59] Shuai Wang, Zhi Tian, Weilin Huang, and Limin Wang. DDT:
+Decoupled diffusion transformer. In CVPR, 2026. 2, 6
+[60] Jingfeng Yao, Bin Yang, and Xinggang Wang. Reconstruction vs. generation: Taming optimization dilemma in latent
+diffusion models. In CVPR, 2025. 2, 6
+[61] Lijun Yu, José Lezama, Nitesh B. Gundavarapu, Luca Versari,
+Kihyuk Sohn, David Minnen, Yong Cheng, Agrim Gupta,
+Xiuye Gu, Alexander G. Hauptmann, Boqing Gong, MingHsuan Yang, Irfan Essa, David A. Ross, and Lu Jiang. Language model beats diffusion – tokenizer is key to visual generation. In ICLR, 2024. 6
+[62] Sihyun Yu, Sangkyung Kwak, Huiwon Jang, Jongheon Jeong,
+Jonathan Huang, Jinwoo Shin, and Saining Xie. Representation alignment for generation: Training diffusion transformers
+is easier than you think. In ICLR, 2025. 2, 6
+[63] Shuangfei Zhai, Ruixiang Zhang, Preetum Nakkiran, David
+Berthelot, Jiatao Gu, Huangjie Zheng, Tianrong Chen,
+Miguel Angel Bautista, Navdeep Jaitly, and Josh Susskind.
+Normalizing flows are capable generative models. In ICML,
+2025. 1, 2, 3, 4, 5, 6
+[64] Shilong Zhang, He Zhang, Zhifei Zhang, Chongjian Ge,
+Shuchen Xue, Shaoteng Liu, Mengwei Ren, Soo Ye Kim,
+Yuqian Zhou, Qing Liu, Daniil Pakhomov, Kai Zhang, Zhe
+Lin, and Ping Luo. Both semantics and reconstruction matter: Making representation encoders ready for text-to-image
+generation and editing. In ICML, 2026. 2
+[65] Qinyu Zhao, Guangting Zheng, Tao Yang, Rui Zhu, Xingjian
+Leng, Stephen Gould, and Liang Zheng. SimFlow: Simplified
+and end-to-end training of latent normalizing flows. arXiv
+preprint arXiv:2512.04084, 2025. 1, 2, 3, 5, 6
+
+10
+
+[66] Boyang Zheng, Nanye Ma, Shengbang Tong, and Saining Xie.
+Diffusion transformers with representation autoencoders. In
+ICLR, 2026. 1, 2, 3, 6, 8
+[67] Guangting Zheng, Qinyu Zhao, Tao Yang, Fei Xiao, Zhijie
+Lin, Jie Wu, Jiajun Deng, Yanyong Zhang, and Rui Zhu.
+FARMER: Flow autoregressive transformer over pixels. In
+CVPR, 2026. 2, 6
+
+11
+
+

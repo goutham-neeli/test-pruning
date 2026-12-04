@@ -1,0 +1,2315 @@
+N EXT GAN: T OWARDS S IMPLE AND S CALABLE GAN
+T RAINING FOR I MAGE AND V IDEO G ENERATION
+Xinhao Lou1,∗ , Dongye Xie2,∗ , Peng Sun1,4,∗ , Chenyi Zhuang3 , Kaicheng Yu1,† , Tao Lin1,†
+1
+
+Westlake University
+∗ Equal contribution.
+
+2
+
+University of Cambridge
+† Corresponding authors.
+
+3
+
+Independent Researcher
+
+4
+
+Zhejiang University
+
+arXiv:2611.06270v1 [cs.CV] 4 Nov 2026
+
+A BSTRACT
+Adversarial training enables one- and few-step image and video generation, but
+conventional adversarial losses supervise critic values without directly specifying the gradients used to update the generator. We present N EXT GAN, which
+trains a scalar critic by regressing its input gradient onto displacements between
+independently paired reference and generated features at interpolated locations in
+frozen representation spaces. For a fixed generator, this regression is equivalent
+to an adversarial objective with a gradient-energy penalty, while the generator
+retains the standard potential-based GAN update. The same objective adapts pretrained image and video generators with up to 14B parameters, without auxiliary
+losses, online teacher scores, or trajectories. On ImageNet 256 × 256, N EXT GAN
+achieves one-step FIDs of 2.87 with pixel-space JiT-B and 1.54 with latent-space
+DiT-XL/1; its adversarial form further reaches 1.36. For text-to-video generation, a single trained Wan2.1-1.3B model supports one-, two-, and four-step sampling, achieving the highest VBench total scores among the compared 1.3B methods at one and two steps. At two steps, N EXT GAN scores 83.13, exceeding
+rCM and AnyFlow by 1.25 and 0.47 points, respectively. Code is available at
+https://github.com/LINs-lab/NextGAN.git.
+
+1
+
+I NTRODUCTION
+
+GANs generate samples in a single forward pass (Goodfellow et al., 2014), whereas diffusion and
+flow models repeatedly evaluate large networks during sampling (Song et al., 2021; Lipman et al.,
+2023). Adapting pretrained generators through adversarial training can therefore enable one- or
+few-step generation from reference samples, making the critic’s learning signal central.
+The generator consumes the critic’s input gradient, whereas conventional adversarial objectives supervise differences in critic values on real and generated samples. The resulting update direction
+depends on the objective, parameterization, and regularization; successful separation alone need not
+
+Figure 1: Qualitative samples from N EXT GAN. Left: 1-NFE class-conditional samples on ImageNet 256 × 256. Right: four frames from each of four generated videos.
+
+1
+
+𝐱p
+
+𝐱r
+
+Critic update
+
+Learn critic gradients from real–fake pairs
+1
+2
+ℒ𝐷 𝜙 =
+𝛻 𝑢 𝐱 − sg 𝐱 r − 𝐱 p
+2
+2 𝐱 𝜙 𝛼
+
+Generator
+update
+
+Generator
+update
+
+...
+
+before update
+
+after update
+
+Gradient supervision shapes the potential
+ℒ 𝐺 = −𝔼 𝑢𝜙 𝐱 p , 𝑐
+Move generated samples with critic guidance
+target
+
+Critic update
+
+Iter 2
+
+Iteration 1
+
+Iter k
+
+Figure 2: How N EXT GAN learns to guide the generator. xp and xr are generated and real
+features; xα lies between them. First, the critic loss LD trains ∇x uϕ to predict their displacement,
+with endpoints fixed (sg: stop gradient). Then, the generator loss LG moves generated features
+uphill in the fixed potential uϕ . The surface depicts −uϕ , so this motion appears downhill. These
+two updates alternate throughout training.
+provide useful gradients (Arjovsky et al., 2017). Penalties on gradient magnitude constrain this signal (Gulrajani et al., 2017), but do not supply a direction target. We investigate such a target using
+displacements between reference samples and the current generator’s outputs.
+We present N EXT GAN, which trains a scalar critic by regressing its input gradient onto real–
+generated displacements in a frozen feature space. As illustrated in Fig. 2, independent pairs supervise the gradient along segments joining their features, and the generator then ascends the learned
+potential at its own features. Frozen representers provide complementary comparison spaces during
+training, while inference evaluates only the generator. Fig. 1 previews the resulting one-step image
+samples and generated video sequences.
+Independent pairing makes each displacement noisy, but regression aggregates targets by interpolation location and condition. Over an idealized linear potential class, the optimal critic gradient
+is the conservative projection of this conditional mean displacement. When the conditional feature
+distributions match, exchanging the endpoints reverses the displacement without changing the interpolation law, so the mean field vanishes. Random pairs therefore supervise a distribution-dependent
+field without assigning samples fixed destinations; under the assumptions in Prop. 1, a sufficiently
+rich potential class makes the induced discrepancy zero if and only if the conditional feature distributions match.
+The regression also has an exact adversarial interpretation: for a fixed generator, averaging over
+uniform interpolation points yields a real–generated potential gap with a gradient-energy penalty.
+This connects the construction to Sobolev GAN and to TBSM’s conservative displacement construction, which yields the same critic objective (Mroueh et al., 2018; Sun et al., 2026). We develop
+this supervision for standard generator updates at generated endpoints and evaluate both regression
+and adversarial implementations. Their population objectives are equivalent, although their finiteminibatch updates can differ.
+We evaluate N EXT GAN through controlled mode-coverage studies, image-generation experiments,
+and adaptation of Wan2.1 video backbones with up to 14B parameters. The controlled study shows
+balanced coverage of eight modes, and image ablations support combining complementary representers. On ImageNet 256 × 256, regression achieves 1.54 FID with a latent DiT-XL/1 and 2.87
+with a pixel-space JiT-B, each in one evaluation without guidance; the adversarial form achieves
+1.36 with DiT-XL/1. For video, the same 1.3B weights support one-, two-, and four-step sampling,
+
+2
+
+reaching VBench total scores of 80.80 and 83.13 at one and two steps, respectively, the highest
+among the compared 1.3B methods at those budgets (Tab. 2). All large-scale experiments adapt
+pretrained generators without online teacher scores or trajectories; the video reference samples were
+generated offline by Wan2.1-14B.
+Our contributions are:
+(a) Displacement-supervised critic training. We train critic gradients from independent real–
+generated pairs in frozen feature spaces and use the learned potentials for standard generator
+updates.
+(b) A distributional interpretation. We characterize the optimal field as a projected conditional
+mean displacement, establish its exact population adversarial dual, and give conditions under
+which the discrepancy detects conditional feature-distribution mismatch.
+(c) Image and video generation at scale. Controlled mode-coverage and representer studies accompany one-step pixel- and latent-space image generation and few-step video adaptation at
+1.3B and 14B parameters, without online teacher queries.
+
+2
+
+R ELATED W ORK
+
+Adversarial discrepancies. GANs train a generator against a critic that separates data from generated samples (Goodfellow et al., 2014); later work changes the discrepancy or regularizes the critic
+with Lipschitz constraints, gradient penalties, and feature projections (Arjovsky et al., 2017; Gulrajani et al., 2017; Miyato et al., 2018; Sauer et al., 2021). Sobolev GAN is closest in form because
+it penalizes critic-gradient energy (Mroueh et al., 2018). N EXT GAN differs in the supervision: the
+gradient itself is regressed onto real–fake displacements, and the resulting value is the corresponding
+negative-Sobolev discrepancy (Eq. (6)).
+Flow matching and direct distribution dynamics. Flow matching regresses a velocity along a
+prescribed noise–data path (Lipman et al., 2023). Direct distribution-dynamics methods instead construct updates from the current model and data distributions: Drifting uses batch interactions, while
+Three-Body Scattering Modeling (TBSM) uses constant-size real–generated–generated interactions
+and tracked regression targets (Deng et al., 2026; Sun et al., 2026). TBSM’s design map also contains a GAN-like displacement corner at ρ = 1, λ = 0: replacing unit bearings by real–generated
+displacements and constraining its tracker to be conservative yields the same path-regularized critic
+objective as our field regression.
+We call this configuration the TBSM GAN corner; its generator query differs from the endpoint
+update used by N EXT GAN. N EXT GAN uses independent real–generated pairs, marginalizes the
+path time, and constrains the learned field to be conservative so that it integrates to a scalar potential.
+Few-step generation from pretrained models. Distribution-matching distillation uses teacher
+scores or trajectories (Yin et al., 2024; Zheng et al., 2025; Gu et al., 2026), while adversarial posttraining introduces a discriminator. N EXT GAN constructs its target from reference data and current
+generator samples, without querying teacher scores or trajectories during training. Throughout the
+paper, teacher-free refers specifically to the absence of such online teacher queries.
+
+3
+
+N EXT GAN
+
+We formalize N EXT GAN by defining displacement targets from current real–generated pairs, deriving their adversarial dual, and specifying alternating updates (Fig. 2).
+3.1
+
+C OMPARISON SPACE AND RANDOM - PAIR SUPERVISION
+
+Let (x̄r , c) ∼ pdata (x̄, c) be a real sample–condition pair, draw z ∼ p(z) independently of this pair,
+and let x̄p = g θ (z, c) be a generated sample. For a frozen differentiable representation map f ,
+define the comparison vectors xr = f (x̄r , c) and xp = f (x̄p , c); an image representer may simply
+ignore c. We write their conditional laws as Q(· | c) and Pθ (· | c), respectively. The endpoints are
+
+3
+
+independent conditional on c. Define their displacement and the segment between them:
+∆ = xr − xp ,
+
+xα = (1 − α)xp + αxr ,
+
+α ∼ U(0, 1).
+
+(1)
+
+All expectations use the above sampling rule with independent α. We call the law of (xα , c) the
+corridor distribution µθ . Each displacement is a noisy observation of how the generated distribution
+differs from the data distribution; the pairs are not assumed to be an optimal-transport coupling.
+The critic is a scalar potential uϕ (x, c), with trainable parameters ϕ and guidance field ∇x uϕ .
+Using a potential makes the field compatible with a standard GAN generator update and permits the
+line-integral identity below. The representer f remains frozen.
+3.2
+
+L EARNING A DISPLACEMENT FIELD
+
+Conventional GAN objectives supervise critic values on real and generated samples. Here each pair
+supplies a vector target for the critic gradient, specifying both its direction and magnitude. With the
+generator fixed, the unit-weight regression objective is
+i
+1 h
+2
+(2)
+Lfield (ϕ; θ) = E ∥∇x uϕ (xα , c) − ∆∥2 .
+2
+The critic observes xα and c, but not α separately, so it pools supervision across interpolation times
+into one field for the current pair of distributions. Implementation-specific normalization and loss
+scaling are in App. A. Regression averages pairwise targets into the population mismatch field
+vθ (x, c) = E[Xr − Xp | Xα = x, C = c] ,
+
+(3)
+
+where capital letters denote the random variables of Eq. (1). Squared-error regression recovers this
+conditional mean over unrestricted fields; over an idealized linear potential class, it recovers its
+conservative projection (Prop. 1). The field is defined µθ -almost everywhere and changes with the
+generator.
+Random pairing therefore has a distributional interpretation: when the conditional endpoint laws
+match, exchanging the endpoints and replacing α by 1−α preserves the query and reverses the target.
+The conditional mean vanishes even though individual displacements remain noisy, so generated
+samples are not regressed directly toward randomly assigned real samples.
+3.3
+
+A DVERSARIAL DUAL AND DISTRIBUTION MATCHING
+
+Because the field is a gradient, the fundamental theorem of calculus along Eq. (1) gives, for every
+pair,
+Z 1
+⟨∇x uϕ (xα , c), ∆⟩ dα = uϕ (xr , c) − uϕ (xp , c).
+(4)
+0
+
+Expanding the square in Eq. (2) and applying Eq. (4) to the cross term yields
+Lfield (ϕ; θ) = 21 E∥∆∥22 − V(ϕ; θ),
+V(ϕ; θ) = E[uϕ (xr , c) − uϕ (xp , c)] − 12 E∥∇x uϕ (xα , c)∥22 .
+
+(5)
+
+The first term does not depend on ϕ, so minimizing the regression loss is exactly maximizing the
+adversarial value V: a real–generated potential gap minus the field energy on the corridor. Its supremum over potentials defines the discrepancy
+
+
+
+ 1
+2
+DNext (Pθ , Q) = sup E u(xr , c) − u(xp , c) − E∥∇x u(xα , c)∥2 .
+(6)
+2
+u∈H
+We train with both forms: the regression loss in Eq. (2) and the adversarial critic loss Ladv
+= −V
+D
+(App. A.1). Their equivalence holds for a fixed generator after averaging over uniform interpolation
+times; their finite-minibatch updates need not coincide. The regression form supplies displacement
+targets, while the adversarial form exposes the distributional quantity measured at the optimum.
+
+4
+
+Proposition 1 (Population mismatch field and distribution matching). Assume finite second moments. Let H be a linear space of potentials measurable in c and C 1 in x, with integrable endpoint
+values and ∇x u ∈ L2 (µθ ). Let G be the L2 (µθ )-closure of {∇x u : u ∈ H}.
+(a) Over all square-integrable vector fields, the minimizer of Eq. (2) is vθ ; over G, it is the orthogonal projection ProjG vθ .
+(b) DNext (Pθ , Q) = 12 ∥ ProjG vθ ∥2L2 (µθ ) ≥ 0.
+(c) If Pθ (· | c) = Q(· | c) for almost every c, then vθ = 0 and DNext = 0. Conversely, if
+DNext = 0 and H determines the joint law of (X, C)—for example, if it contains every product
+u(x, c) = a(x)b(c) with a smooth and compactly supported and b bounded and measurable—
+then the conditional feature distributions coincide for almost every c.
+The proof is in App. C; finite potential networks restrict this population characterization to their
+parameterization.
+Remark 1 (Negative-Sobolev form). Fix c and write q, pθ , and ωθ for the densities of Q(· | c),
+Pθ (· | c), and µθ (· | c). Assume that the weighted Poisson problem admits a weak solution under suitable boundary or decay conditions. When H is unrestricted, the optimal potential solves −∇x · ωθ ∇x u⋆ = q − pθ weakly. Averaging over conditions gives DNext =
+1
+2
+2 Ec ∥q − pθ ∥Ḣ −1 (µθ (·|c)) . This is a squared negative-Sobolev norm weighted by the corridor measure, related to the discrepancy underlying Sobolev GAN (Mroueh et al., 2018). The regression loss
+equals the negative adversarial value plus the displacement-dependent constant in Eq. (5).
+3.4
+
+A LTERNATING CRITIC AND GENERATOR UPDATES
+
+With the generator fixed, the critic learns the current displacement field. We then hold the critic
+fixed and update the generator by ascending the potential at generated endpoints:
+Lgen (θ; ϕ) = −E uϕ (xp , c),
+
+xp = f (g θ (z, c), c) .
+
+(7)
+
+The chain rule pulls ∇x uϕ (xp , c) back through f and g θ . After each generator change, fresh
+pairs update the critic to reflect the new mismatch. Alg. 1 summarizes the loop: the generator
+retains the standard potential-based GAN update, while displacement supervision shapes its critic.
+At inference, the critic and representers are discarded.
+The update queries generated endpoints, whereas regression supervises interpolated features; Prop. 1
+characterizes the field only µθ -almost everywhere. Since the corridor measure also changes with the
+generator, the update is not generally the full gradient of DNext (App. H.3).
+Algorithm 1 N EXT GAN training (one representer, unit weight). sg[·] denotes stop gradient.
+Require: frozen representer f ; critic steps per generator step ncritic
+1: Initialize generator g θ and potential uϕ
+2: repeat
+3:
+Sample (x̄r , c), z ∼ p(z), and generate x̄p ← g θ (z, c)
+4:
+Compute xr ← f (x̄r , c) and xp ← f (x̄p , c)
+5:
+for k = 1, . . . , ncritic do
+6:
+Sample α ∼ U (0, 1) and set xα ← αxr + (1 − α) sg[xp ]
+1
+2
+7:
+Update ϕ by descending ∥∇x uϕ (xα , c) − sg[xr − xp ]∥2
+2
+8:
+end for
+9:
+Hold ϕ fixed; update θ by descending −uϕ (xp , c)
+10: until convergence
+3.5
+
+T RAINING DYNAMICS AND MODE COVERAGE
+
+To examine how this change in critic supervision affects the alternating updates in Alg. 1, we track
+generated samples across a mixture of eight Gaussians. N EXT GAN and a non-saturating GAN share
+the initialization, critic capacity, latent probes, and 30K-update budget. Fig. 3 reports samples from
+the same latent probes and mode imbalance, 8 − Neff , where Neff is the effective mode count among
+samples captured by the target modes. Zero indicates balanced allocation across all eight modes.
+Full experimental details are in App. E.
+5
+
+N EXT GAN reaches all eight modes and maintains a nearly balanced allocation, ending at Neff =
+7.995. GAN initially spreads across the ring but later concentrates on fewer modes, ending at Neff =
+2.770. The fractions of samples captured by the modes are similar (92.8% and 93.3%, respectively).
+Thus, in this controlled experiment, the learned guidance supports balanced mode coverage; the
+main difference is how generated mass is allocated across modes, despite similar captured fractions.
+Iter 1 000
+
+Iter 5 000
+
+Iter 10 000
+
+Iter 20 000
+
+Iter 30 000
+
+Target
+
+NextGAN
+
+Iter 0
+
+8
+6
+4
+2
+0
+
+0
+
+5000
+Iter 1 000
+
+Iter 5 000
+
+15000
+Generator iteration
+Iter 10 000
+
+20000
+Iter 20 000
+
+25000
+Iter 30 000
+
+30000
+Target
+
+GAN
+
+Iter 0
+
+10000
+
+8
+6
+4
+2
+0
+
+0
+
+5000
+
+10000
+blue: target
+
+15000
+Generator iteration
+orange: generated
+
+20000
+
+25000
+
+30000
+
+lower is better
+
+Figure 3: Mode coverage during training. Rows: N EXT GAN and GAN. Columns: samples from
+fixed latent probes at selected iterations and the target distribution. The curves below each row report
+mode imbalance, 8 − Neff ; lower is better.
+3.6
+
+P RACTICAL IMPLEMENTATION
+
+Comparison spaces. We apply the same field-regression objective in frozen feature spaces. For
+images, we use frozen MAE-B/16, SigLIP2-B/16, and ResNet-18 encoders (He et al., 2022; Tschannen et al., 2025; He et al., 2016). For video, we explored VideoMAE, V-JEPA2, InternVideo-Next,
+RVM, and DINOv3 as pretrained representers (Tong et al., 2022; Assran et al., 2025; Wang et al.,
+2025; Zoran et al., 2025; Siméoni et al., 2025). In our experiments, these features tended to favor
+static appearance over motion, and no single representer captured all aspects of video generation.
+We therefore use the frozen pretrained video backbone itself as the representer. The generator uses
+LoRA (Hu et al., 2022); disabling the adapters provides frozen, text-conditioned features of clean
+video latents at selected layers.
+Potential heads and optimization. Each image encoder or video layer feeds a separate fourblock transformer head that outputs a conditional scalar potential. We sum the head losses and
+backpropagate through the frozen representers to the generator. We alternate ncritic critic updates
+with one generator update and maintain a generator EMA (Alg. 1).
+Backward simulation. For video, following the backward simulation strategy of rCM (Zheng
+et al., 2025), training uses randomly sampled rollout lengths. Starting from pure noise, we alternate
+denoising to a clean estimate using the Wan velocity prediction and forward noising with fresh
+noise, keeping noise levels non-increasing. Here g θ denotes the complete sampling procedure, with
+z collecting its random inputs. We backpropagate the generator loss only through the final denoising
+step; earlier rollout steps are detached, yielding a truncated gradient through this procedure.
+
+6
+
+Table 1: Class-conditional ImageNet-256 results. Baselines are quoted from their original papers
+and may use different evaluators. N EXT GAN Params denote nominal backbone sizes (implementation counts: App. A). NFE counts sequential generator evaluations, including guidance and autoregressive inner steps where applicable.
+Method
+
+Space
+
+Backbone
+
+Params
+
+NFE
+
+FID ↓
+
+IS ↑
+
+Consistency / flow-map distillation
+Shortcut (Frans et al., 2025)
+PaGoDA (Kim et al., 2024)
+
+latent
+pixel
+
+DiT-XL/2
+ADM
+
+676M
+301M
+
+1
+1
+
+10.60
+1.56
+
+–
+259.61
+
+Diffusion / flow matching
+MeanFlow (Geng et al., 2025)
+ADM (Dhariwal & Nichol, 2021)
+VDM++ (Kingma & Gao, 2023)
+DiT (Peebles & Xie, 2023)
+SiT (Ma et al., 2024)
+JiT (Li & He, 2025)
+
+latent
+pixel
+pixel
+latent
+latent
+pixel
+
+XL/2
+ADM-G + ADM-U
+U-ViT-L/2
+DiT-XL/2
+SiT-XL/2
+JiT-H/16
+
+676M
+866M
+2B
+675M
+675M
+953M
+
+1
+250+250
+512×2
+250×2
+250×2
+200
+
+3.43
+3.94
+2.12
+2.27
+2.06
+1.86
+
+–
+215.8
+267.7
+278.2
+277.5
+303.4
+
+Autoregressive models
+VAR (Tian et al., 2024)
+BAR (Yu et al., 2026)
+MAR (Li et al., 2024)
+
+discrete
+discrete
+latent
+
+VAR-d30
+BAR-L
+MAR-H
+
+2B
+1.1B
+943M
+
+10×2
+2,048
+51,200
+
+1.92
+0.99
+1.55
+
+323.1
+296.9
+303.7
+
+GAN-based one-step generators
+BigGAN-deep (Brock et al., 2019)
+GigaGAN (Kang et al., 2023)
+StyleGAN-XL (Sauer et al., 2022)
+
+pixel
+pixel
+pixel
+
+BigGAN-deep
+GigaGAN
+StyleGAN-XL
+
+112M
+569M
+166M
+
+1
+1
+1
+
+6.95
+3.45
+2.30
+
+171.4
+225.5
+265.1
+
+Direct distribution dynamics and distributional losses
+Drift (Deng et al., 2026)
+pixel
+DiT-L/16
+FD-loss (Yang et al., 2026)
+pixel
+JiT-H/16
+TBSM (Sun et al., 2026)
+latent
+DiT-XL/2
+
+464M
+953M
+675M
+
+1
+1
+1
+
+1.61
+0.75
+1.63
+
+307.5
+313.0
+243.0
+
+N EXT GAN (no online teacher queries)
+N EXT GAN
+pixel
+N EXT GAN
+latent
+N EXT GAN (adversarial form)
+latent
+
+131M
+675M
+675M
+
+1
+1
+1
+
+2.87
+1.54
+1.36
+
+207.1
+243.5
+241.7
+
+4
+
+JiT-B
+DiT-XL/1
+DiT-XL/1
+
+E XPERIMENTS
+
+Following the controlled analysis in Sec. 3.5, we evaluate N EXT GAN on pixel- and latent-space
+image generators and on video generators with up to 14B parameters.
+Protocol. We evaluate gradient regression and its equivalent adversarial form, both with the standard GAN generator update. Training requires no online teacher scores or trajectories. App. A
+details the architectures, checkpoint initialization, evaluation settings, and training compute.
+4.1
+
+I MAGE N ET-256: ONE - STEP GENERATION
+
+We apply the same objective to class-conditional ImageNet-256 generation (Deng et al., 2009) in
+both latent and pixel space. Tab. 1 reports quality and sampling cost, including evaluations used
+for classifier-free guidance (Ho & Salimans, 2022). Gradient regression achieves 1.54 FID with
+the latent DiT-XL/1 and 2.87 with the pixel-space JiT-B, each in one network evaluation without
+guidance. The equivalent adversarial form achieves 1.36 FID with DiT-XL/1. These results show
+that the training objective works with both generator types. Fig. 1 shows samples from the latent
+model.
+App. B compares training objectives and frozen representers on JiT-B, with the training curves and
+feature-space ablations in Fig. 7.
+4.2
+
+T EXT- TO - VIDEO GENERATION
+
+We fine-tune Wan2.1 text-to-video generators (Wan Team, 2025) at 1.3B and 14B parameters using
+LoRA (Hu et al., 2022) on the publicly released Wan_datasets from rCM (Zheng et al., 2025). We
+use global batch sizes of 32 and 16 for the 1.3B and 14B models, respectively. With its adapters
+disabled, the frozen pretrained Wan2.1 backbone serves as the representer and supplies intermediate
+features to the potential heads. These heads apply joint attention to text and video tokens. The
+field-regression objective is otherwise unchanged.
+7
+
+Table 2: Text-to-video generation on VBench at 832 × 480 × 81. Results are grouped by model size
+and NFE. “Online teacher” indicates whether training requires online teacher scores or trajectories.
+Higher is better for all three scores.
+Model
+
+Online teacher
+
+Evaluation Scores ↑
+
+NFE
+Quality
+
+Semantic
+
+Total
+
+1.3B parameters
+Wan2.1 T2V (Wan Team, 2025)
+rCM (Zheng et al., 2025)
+AnyFlow (Gu et al., 2026)
+Wan2.1 + DMD2 (Yin et al., 2024)
+N EXT GAN
+rCM (Zheng et al., 2025)
+AnyFlow (Gu et al., 2026)
+Wan2.1 + DMD2 (Yin et al., 2024)
+N EXT GAN
+rCM (Zheng et al., 2025)
+AnyFlow (Gu et al., 2026)
+Wan2.1 + DMD2 (Yin et al., 2024)
+N EXT GAN
+
+–
+yes
+yes
+yes
+no
+yes
+yes
+yes
+no
+yes
+yes
+yes
+no
+
+50 × 2
+1
+1
+1
+1
+2
+2
+2
+2
+4
+4
+4
+4
+
+82.91
+81.76
+78.74
+80.30
+82.15
+82.61
+83.08
+84.08
+83.98
+82.61
+84.01
+84.13
+83.79
+
+80.22
+76.34
+75.63
+71.85
+75.41
+78.99
+80.95
+77.56
+79.73
+78.55
+81.67
+76.45
+78.44
+
+82.37
+80.68
+78.12
+78.61
+80.80
+81.88
+82.66
+82.78
+83.13
+81.79
+83.54
+82.59
+82.72
+
+14B parameters
+Wan2.1 T2V (Wan Team, 2025)
+rCM (Zheng et al., 2025)
+AnyFlow (Gu et al., 2026)
+N EXT GAN
+rCM (Zheng et al., 2025)
+AnyFlow (Gu et al., 2026)
+N EXT GAN
+rCM (Zheng et al., 2025)
+AnyFlow (Gu et al., 2026)
+N EXT GAN
+
+–
+yes
+yes
+no
+yes
+yes
+no
+yes
+yes
+no
+
+50 × 2
+1
+1
+1
+2
+2
+2
+4
+4
+4
+
+84.26
+80.04
+81.36
+79.78
+83.72
+84.12
+82.82
+83.66
+84.36
+82.24
+
+80.92
+74.33
+80.71
+79.71
+80.58
+82.97
+82.41
+81.22
+83.07
+81.14
+
+83.58
+78.90
+81.23
+79.77
+83.09
+83.89
+82.73
+83.17
+84.10
+82.02
+
+At each model scale, we evaluate one-, two-, and four-step sampling using the backward simulation
+procedure described in Sec. 3.6. Evaluation details are provided in App. A.
+Tab. 2 reports self-evaluated VBench results (Huang et al., 2024); the CausVid DMD2 entries use
+the publicly released bidirectional checkpoint. At 1.3B parameters, a single model reaches total
+scores of 80.80, 83.13, and 82.72 with one, two, and four evaluations, respectively. The 14B model
+reaches total scores of 79.77, 82.73, and 82.02 at one, two, and four steps. AnyFlow retains the
+highest total score among the compared 14B methods at each budget; its two-step semantic score
+(82.97) also exceeds N EXT GAN (82.41).
+Comparison with GAN, WGAN, and TBSM (GAN). Fig. 4 compares four-step video generation
+across GAN, WGAN, TBSM (GAN), and N EXT GAN. At 1.3B parameters, N EXT GAN attains
+a VBench total score of 82.72, compared with 81.38 for GAN, 60.71 for WGAN, and 73.07 for
+TBSM (GAN). The selected qualitative examples show clearer object identity and scene structure
+with N EXT GAN.
+GAN
+TBSM (GAN)
+
+GAN
+
+WGAN
+N EXT GAN
+
+WGAN
+
+TBSM (GAN)
+
+N EXT GAN
+
+100
+83.79
+82.29 80.19
+
+75
+
+78.44 81.38
+
+77.78
+
+70.09
+
+82.72
+73.07
+
+60.71
+
+50
+
+44.57
+
+23.17
+
+25
+
+0
+Quality
+
+Semantic
+
+Total
+
+Figure 4: Video generation with GAN, WGAN, TBSM (GAN), and N EXT GAN. Left:
+N EXT GAN achieves the highest quality, semantic, and total VBench scores (best in bold). Right:
+N EXT GAN shows clearer subject identity, more coherent object structure, and more accurate text
+generation.
+8
+
+Qualitative comparison. To complement the aggregate VBench scores, Fig. 5 compares single
+frames from rCM, AnyFlow, and N EXT GAN under matched text prompts, with frames manually
+selected at matching indices across methods. In these examples, N EXT GAN produces more realistic
+visual appearances than rCM and AnyFlow. Matching prompts and frame indices makes the visual
+comparison consistent across methods. These still-frame examples complement the aggregate evaluation: they illustrate visual differences, while temporal behavior must be assessed from the videos
+and the corresponding video-quality metrics.
+rCM
+
+AnyFlow
+
+NextGAN
+
+Figure 5: Six manually selected prompts (columns) with manually selected frames at matching
+indices across methods. Rows: rCM, AnyFlow, and N EXT GAN (all 1.3B).
+Sample diversity. Fig. 6 compares four-step samples from Wan2.1+DMD2 (Yin et al., 2024) and
+N EXT GAN under matched prompts and per-prompt random seeds, using the same frame index for
+each corresponding pair of videos. Each row is one prompt and each column is a different seed; the
+left panel shows DMD2 and the right panel shows N EXT GAN. Across these prompts, N EXT GAN
+shows greater sample diversity than DMD2, with more varied layouts, colors, and subject configurations. Unlike the cross-method examples in Fig. 5, this comparison emphasizes variation across
+seeds for a fixed prompt. The two figures therefore provide complementary views of visual quality
+and within-prompt diversity.
+
+Figure 6: Intra-prompt sample diversity under four-step sampling (Wan2.1-1.3B). Left:
+Wan2.1+DMD2; right: N EXT GAN. Rows show fish, flowers, and man; each panel shows five seeds
+per prompt, with matched seed indices across methods. Corresponding videos from both methods
+are shown at the same frame index.
+
+5
+
+C ONCLUSION
+
+N EXT GAN preserves the GAN interface while directly supervising the critic gradient consumed
+by the generator. Regression over random real–fake pairs recovers a population mismatch field,
+and a conservative parameterization gives the population critic objective an exact adversarial dual
+over a negative-Sobolev discrepancy. The same objective fine-tunes pixel- and latent-space image
+generators and video generators with up to 14B parameters, supporting multiple inference budgets.
+The matching guarantee applies in the chosen representation spaces under the stated assumptions.
+Training large generators from scratch remains future work.
+9
+
+R EFERENCES
+Martin Arjovsky, Soumith Chintala, and Léon Bottou. Wasserstein generative adversarial networks.
+In Proceedings of the 34th International Conference on Machine Learning, volume 70 of Proceedings of Machine Learning Research, pp. 214–223, 2017. URL https://proceedings.
+mlr.press/v70/arjovsky17a.html.
+Mido Assran, Adrien Bardes, David Fan, Quentin Garrido, Russell Howes, Mojtaba Komeili,
+Matthew Muckley, Ammar Rizvi, Claire Roberts, Koustuv Sinha, Artem Zholus, Sergio Arnaud,
+Abha Gejji, Ada Martin, Francois Robert Hogan, Daniel Dugas, Piotr Bojanowski, Vasil Khalidov, Patrick Labatut, Francisco Massa, Marc Szafraniec, Kapil Krishnakumar, Yong Li, Xiaodong
+Ma, Sarath Chandar, Franziska Meier, Yann LeCun, Michael Rabbat, and Nicolas Ballas. V-JEPA
+2: Self-supervised video models enable understanding, prediction and planning. arXiv preprint
+arXiv:2506.09985, 2025.
+Jean-David Benamou and Yann Brenier. A computational fluid mechanics solution to the Monge–
+Kantorovich mass transfer problem. Numerische Mathematik, 84(3):375–393, 2000. doi: 10.
+1007/s002110050002.
+Andrew Brock, Jeff Donahue, and Karen Simonyan. Large scale GAN training for high fidelity
+natural image synthesis. In International Conference on Learning Representations, 2019. URL
+https://openreview.net/forum?id=B1xsqj09Fm.
+Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li, and Li Fei-Fei. ImageNet: A large-scale
+hierarchical image database. In IEEE Conference on Computer Vision and Pattern Recognition,
+pp. 248–255, 2009. doi: 10.1109/CVPR.2009.5206848.
+Mingyang Deng, He Li, Tianhong Li, Yilun Du, and Kaiming He. Generative modeling via drifting.
+arXiv preprint arXiv:2602.04770, 2026. URL https://arxiv.org/abs/2602.04770.
+Prafulla Dhariwal and Alex Nichol. Diffusion models beat GANs on image synthesis. In Advances
+in Neural Information Processing Systems, volume 34, pp. 8780–8794, 2021.
+Kevin Frans, Danijar Hafner, Sergey Levine, and Pieter Abbeel. One step diffusion via shortcut models. In International Conference on Learning Representations, 2025. URL https:
+//arxiv.org/abs/2410.12557.
+Zhengyang Geng, Mingyang Deng, Xingjian Bai, J. Zico Kolter, and Kaiming He. Mean flows
+for one-step generative modeling. arXiv preprint arXiv:2505.13447, 2025. URL https://
+arxiv.org/abs/2505.13447.
+Ian Goodfellow, Jean Pouget-Abadie, Mehdi Mirza, Bing Xu, David Warde-Farley, Sherjil Ozair,
+Aaron Courville, and Yoshua Bengio. Generative adversarial nets. In Advances in Neural Information Processing Systems, volume 27, 2014. URL https://proceedings.neurips.
+cc/paper/2014/hash/f033ed80deb0234979a61f95710dbe25-Abstract.
+html.
+Yuchao Gu, Guian Fang, Yuxin Jiang, Weijia Mao, Song Han, Han Cai, and Mike Zheng Shou.
+AnyFlow: Any-step video diffusion model with on-policy flow map distillation. arXiv preprint
+arXiv:2605.13724, 2026. URL https://arxiv.org/abs/2605.13724.
+Ishaan Gulrajani, Faruk Ahmed, Martin Arjovsky, Vincent Dumoulin, and Aaron C. Courville. Improved training of wasserstein GANs. In Advances in Neural Information Processing Systems,
+volume 30, 2017. URL https://proceedings.neurips.cc/paper/2017/hash/
+892c3b1c6dccd52936e27cbd0ff683d6-Abstract.html.
+Jiaqi Han, Puheng Li, Qiushan Guo, Renyuan Xu, Stefano Ermon, and Emmanuel J. Candès. Onestep generative modeling via wasserstein gradient flows. arXiv preprint arXiv:2605.11755, 2026.
+URL https://arxiv.org/abs/2605.11755.
+Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun. Deep residual learning for image recognition. In Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition, pp.
+770–778, 2016.
+10
+
+Kaiming He, Xinlei Chen, Saining Xie, Yanghao Li, Piotr Dollár, and Ross Girshick. Masked autoencoders are scalable vision learners. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pp. 16000–16009, 2022.
+Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp
+Hochreiter.
+GANs trained by a two time-scale update rule converge to a local Nash equilibrium.
+In Advances in Neural Information Processing Systems, volume 30, 2017. URL https://proceedings.neurips.cc/paper/2017/hash/
+8a1d694707eb0fefe65871369074926d-Abstract.html.
+Jonathan Ho and Tim Salimans.
+Classifier-free diffusion guidance.
+arXiv preprint
+arXiv:2207.12598, 2022. URL https://arxiv.org/abs/2207.12598.
+Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang,
+and Weizhu Chen. LoRA: Low-rank adaptation of large language models. International Conference on Learning Representations, 2022. URL https://arxiv.org/abs/2106.09685.
+Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang, Tianxing Wu, Qingyang Jin, Nattapol Chanpaisit, Yaohui Wang, Xinyuan Chen, Limin Wang, Dahua
+Lin, Yu Qiao, and Ziwei Liu. VBench: Comprehensive benchmark suite for video generative
+models. arXiv preprint arXiv:2311.17982, 2024. URL https://arxiv.org/abs/2311.
+17982.
+Minguk Kang, Jun-Yan Zhu, Richard Zhang, Jaesik Park, Eli Shechtman, Sylvain Paris, and Taesung
+Park. Scaling up GANs for text-to-image synthesis. arXiv preprint arXiv:2303.05511, 2023. URL
+https://arxiv.org/abs/2303.05511.
+Dongjun Kim, Chieh-Hsin Lai, Wei-Hsiang Liao, Yuhta Takida, Naoki Murata, Toshimitsu Uesaka,
+Yuki Mitsufuji, and Stefano Ermon. PaGoDA: Progressive growing of a one-step generator from
+a low-resolution diffusion teacher. In Advances in Neural Information Processing Systems, 2024.
+URL https://arxiv.org/abs/2405.14822.
+Diederik P. Kingma and Ruiqi Gao. Understanding diffusion objectives as the ELBO with simple
+data augmentation. In Advances in Neural Information Processing Systems, 2023. URL https:
+//arxiv.org/abs/2303.00848.
+Tianhong Li and Kaiming He. Back to basics: Let denoising generative models denoise. arXiv
+preprint arXiv:2511.13720, 2025. URL https://arxiv.org/abs/2511.13720.
+Tianhong Li, Yonglong Tian, He Li, Mingyang Deng, and Kaiming He. Autoregressive image
+generation without vector quantization. In Advances in Neural Information Processing Systems,
+2024. URL https://arxiv.org/abs/2406.11838.
+Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching
+for generative modeling. In International Conference on Learning Representations, 2023. URL
+https://openreview.net/forum?id=PqvMRDCJT9t.
+Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization. In International Conference on Learning Representations, 2019. URL https://openreview.net/forum?id=
+Bkg6RiCqY7.
+Nanye Ma, Mark Goldstein, Michael S. Albergo, Nicholas M. Boffi, Eric Vanden-Eijnden, and
+Saining Xie. SiT: Exploring flow and diffusion-based generative models with scalable interpolant
+transformers. In European Conference on Computer Vision, 2024. URL https://arxiv.
+org/abs/2401.08740.
+Takeru Miyato, Toshiki Kataoka, Masanori Koyama, and Yuichi Yoshida. Spectral normalization
+for generative adversarial networks. In International Conference on Learning Representations,
+2018. URL https://openreview.net/forum?id=B1QRgziT-.
+Youssef Mroueh, Chun-Liang Li, Tom Sercu, Anant Raj, and Yu Cheng. Sobolev GAN. In International Conference on Learning Representations, 2018. URL https://openreview.net/
+forum?id=r1f78iAcY7.
+11
+
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of
+the IEEE/CVF International Conference on Computer Vision, 2023. URL https://arxiv.
+org/abs/2212.09748.
+Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki Cheung, Alec Radford, and Xi Chen.
+Improved techniques for training GANs. In Advances in Neural Information Processing Systems,
+volume 29, 2016. URL https://proceedings.neurips.cc/paper/2016/hash/
+8a3363abe792db2d8761d6403605aeb7-Abstract.html.
+Axel Sauer, Kashyap Chitta, Jens Müller, and Andreas Geiger. Projected GANs converge faster. In
+Advances in Neural Information Processing Systems, volume 34, pp. 17480–17492. Curran Associates, Inc., 2021. URL https://proceedings.neurips.cc/paper/2021/hash/
+9219adc5c42107c4911e249155320648-Abstract.html.
+Axel Sauer, Katja Schwarz, and Andreas Geiger. StyleGAN-XL: Scaling StyleGAN to large diverse
+datasets. In ACM SIGGRAPH 2022 Conference Proceedings, 2022. doi: 10.1145/3528233.
+3530738. URL https://arxiv.org/abs/2202.00273.
+Oriane Siméoni, Huy V. Vo, Maximilian Seitzer, Federico Baldassarre, Maxime Oquab, Cijo Jose,
+Vasil Khalidov, Marc Szafraniec, Seungeun Yi, Michaël Ramamonjisoa, Francisco Massa, Daniel
+Haziza, Luca Wehrstedt, Jianyuan Wang, Timothée Darcet, Théo Moutakanni, Leonel Sentana,
+Claire Roberts, Andrea Vedaldi, Jamie Tolan, John Brandt, Camille Couprie, Julien Mairal, Hervé
+Jégou, Patrick Labatut, and Piotr Bojanowski. DINOv3. arXiv preprint arXiv:2508.10104, 2025.
+URL https://arxiv.org/abs/2508.10104.
+Yang Song, Jascha Sohl-Dickstein, Diederik P. Kingma, Abhishek Kumar, Stefano Ermon, and Ben
+Poole. Score-based generative modeling through stochastic differential equations. In International Conference on Learning Representations, 2021. URL https://openreview.net/
+forum?id=PxTIG12RRHS.
+Peng Sun, Yi Jiang, and Tao Lin. Unified continuous generative models. arXiv preprint
+arXiv:2505.07447, 2025. URL https://arxiv.org/abs/2505.07447.
+Peng Sun, Zhenglin Cheng, Deyuan Liu, Jun Xie, Xinyi Shang, and Tao Lin. Three-body scattering
+for generative modeling. arXiv preprint arXiv:2607.18198, 2026. URL https://arxiv.
+org/abs/2607.18198.
+Keyu Tian, Yi Jiang, Zehuan Yuan, Bingyue Peng, and Liwei Wang. Visual autoregressive modeling:
+Scalable image generation via next-scale prediction. arXiv preprint arXiv:2404.02905, 2024.
+URL https://arxiv.org/abs/2404.02905.
+Zhan Tong, Yibing Song, Jue Wang, and Limin Wang. VideoMAE: Masked autoencoders are dataefficient learners for self-supervised video pre-training. In Advances in Neural Information Processing Systems, 2022.
+Michael Tschannen, Alexey Gritsenko, Xiao Wang, Muhammad Ferjad Naeem, Ibrahim Alabdulmohsin, Nikhil Parthasarathy, Talfan Evans, Lucas Beyer, Ye Xia, Basil Mustafa, Olivier Hénaff,
+Jeremiah Harmsen, Andreas Steiner, and Xiaohua Zhai. SigLIP 2: Multilingual vision-language
+encoders with improved semantic understanding, localization, and dense features. arXiv preprint
+arXiv:2502.14786, 2025.
+Cédric Villani. Optimal Transport: Old and New, volume 338 of Grundlehren der mathematischen
+Wissenschaften. Springer, 2009. doi: 10.1007/978-3-540-71050-9.
+Wan Team. Wan: Open and advanced large-scale video generative models. arXiv preprint
+arXiv:2503.20314, 2025. URL https://arxiv.org/abs/2503.20314.
+Chenting Wang, Yuhan Zhu, Yicheng Xu, Jiange Yang, Lang Lin, Ziang Yan, Yali Wang, Yi Wang,
+and Limin Wang. InternVideo-Next: Towards general video foundation models without video-text
+supervision. arXiv preprint arXiv:2512.01342, 2025.
+Jiawei Yang, Zhengyang Geng, Xuan Ju, Yonglong Tian, and Yue Wang. Representation Fréchet
+loss for visual generation. arXiv preprint arXiv:2604.28190, 2026. URL https://arxiv.
+org/abs/2604.28190.
+12
+
+Jingfeng Yao and Xinggang Wang. Reconstruction vs. generation: Taming optimization dilemma
+in latent diffusion models. arXiv preprint arXiv:2501.01423, 2025. URL https://arxiv.
+org/abs/2501.01423.
+Tianwei Yin, Michaël Gharbi, Richard Zhang, Eli Shechtman, Frédo Durand, William T. Freeman,
+and Taesung Park. Improved distribution matching distillation for fast image synthesis. arXiv
+preprint arXiv:2405.14867, 2024. URL https://arxiv.org/abs/2405.14867.
+Qihang Yu, Qihao Liu, Ju He, Xinyang Zhang, Yang Liu, Liang-Chieh Chen, and Xi Chen. Autoregressive image generation with masked bit modeling. arXiv preprint arXiv:2602.09024, 2026.
+URL https://arxiv.org/abs/2602.09024.
+Kaiwen Zheng, Yuji Wang, Qianli Ma, Huayu Chen, Jintao Zhang, Yogesh Balaji, Jianfei Chen,
+Ming-Yu Liu, Jun Zhu, and Qinsheng Zhang. Large scale diffusion distillation via scoreregularized continuous-time consistency. arXiv preprint arXiv:2510.08431, 2025. URL https:
+//arxiv.org/abs/2510.08431.
+Daniel Zoran, Nikhil Parthasarathy, Yi Yang, Drew A. Hudson, Joao Carreira, and Andrew Zisserman. Recurrent video masked autoencoders. arXiv preprint arXiv:2512.13684, 2025.
+
+A
+
+I MPLEMENTATION DETAILS
+
+Image experiments. ImageNet experiments use frozen MAE-B/16, SigLIP2-B/16, and ResNet18 encoders (He et al., 2022; Tschannen et al., 2025; He et al., 2016) with independent conditionaware potential heads. JiT-B is initialized from the released JiT checkpoint (Li & He, 2025); DiTXL/1 (Peebles & Xie, 2023) and the VA-VAE decoder (Yao & Wang, 2025) follow the UCGM
+release (Sun et al., 2025). The main DiT field-regression run uses 100K updates on eight H800
+GPUs, while the controlled JiT-B ablations use 20K updates. We optimize the generator and potential heads with AdamW (Loshchilov & Hutter, 2019) (β1 = 0.9, β2 = 0.999) at learning rates of
+10−5 and 5 × 10−5 , respectively. We use two critic updates per generator update, a per-GPU batch
+size of 32 (global batch size 256 for the eight-GPU run), and a generator EMA decay of 0.999.
+MAE and SigLIP2 inputs are bicubically resized to 224 and 256 pixels, respectively; ResNet-18
+inputs are bilinearly resized to 224 pixels. Each encoder then applies its checkpoint-specific channel
+normalization. Evaluation uses 50K generated images for both the main DiT run and the controlled
+JiT-B ablations. The 100K field-regression run consumed 158.3 H800 GPU-hours, including two
+checkpoint restarts (19.78 hours of eight-GPU Slurm allocation); its final segment averaged 0.669
+seconds per update. Table 1 reports nominal JiT-B/16 (131M) and standard DiT-XL/2 (675M) backbone sizes (Li & He, 2025; Peebles & Xie, 2023). Our instantiated JiT-B and DiT-XL/1 generators
+have approximately 131.3M and 676.1M trainable parameters, respectively, excluding critics and
+representers.
+Displacement normalization. For each representer channel, we center and standardize tokens
+using exponential-moving-average
+first and second moments. We then normalize each token
+√
+to Euclidean norm d, where d is its channel dimension. The field-regression run minimizes
+λ
+2
+2 E∥∇x uϕ (xα , c) − ∆/λ∥2 with λ = 5; the norm is summed over token and channel dimensions before batch averaging. Its supervised target is therefore ∆/5. Expanding the square gives the
+critic loss −E[uϕ (xr , c) − uϕ (xp , c)] + λ2 E∥∇x uϕ (xα , c)∥22 plus a term independent of ϕ. For an
+unrestricted potential, setting u
+e = λu recovers the unit-weight regression up to a positive factor; this
+does not assert identical optimization under the spectral normalization used for the potential heads.
+Video experiments. Both model sizes use the Wan2.1-14B 480p 250K subset of the Wan_datasets
+released with rCM (Zheng et al., 2025). This dataset contains videos generated offline by Wan2.114B; these serve as the reference (“real”) samples for video training. Optimization requires no online
+teacher scores or trajectories.
+Wan2.1 is fine-tuned with LoRA (Hu et al., 2022) of rank 256 and scaling parameter αLoRA = 256,
+applied to the attention projections and feed-forward layers. With the adapters disabled, we extract
+text-conditioned features from clean video latents at blocks 7, 11, and 15 (zero-based indices), using
+a fixed model timestep of 500 without adding noise to the latents. The features undergo 2 × 2 spatial
+average pooling, preserving the temporal dimension, and each selected layer feeds an independent
+13
+
+text-conditioned potential head. The base-model weights remain frozen, while gradients propagate
+through its features to the generator. Backward simulation uses the Wan velocity parameterization.
+Evaluation. Wan2.1-14B is evaluated with σmax = 1600, CFG= 1, and seed 0 at one, two, and
+four steps. Each budget uses 944 augmented VBench prompts with five samples per prompt (4,720
+videos), at 832 × 480 × 81 and 16 fps. All 16 VBench dimensions are evaluated.
+We report FID (Heusel et al., 2017) and Inception Score (IS) (Salimans et al., 2016) for ImageNet
+generation; sample counts for the main DiT run and controlled JiT-B ablations are specified above.
+A.1
+
+A LGORITHM AND CODE FOR THE EQUIVALENT ADVERSARIAL FORM
+
+We use the unit-weight convention of Alg. 1 throughout this subsection. For a fixed generator,
+expanding the regression loss and applying Eq. (4) gives
+1
+1
+1
+E∥∇x uϕ (xα , c) − ∆∥22 = E[uϕ (xp , c) − uϕ (xr , c)] + E∥∇x uϕ (xα , c)∥22 + E∥∆∥22 . (8)
+2
+{z 2
+} 2
+|
+Ladv
+D
+
+The last term is independent of the critic parameters, and Ladv
+D is the negative of the value in Eq. (5).
+The equivalence holds after averaging over uniform interpolation times; the two finite-minibatch
+estimators need not coincide. The penalty is squared gradient energy, not the unit-norm penalty
+(∥∇u∥2 − 1)2 used in WGAN-GP.
+Alg. 2 writes the alternating updates in adversarial form for one frozen representer and one scalar
+critic. Each displayed loss is averaged over the minibatch; real and generated samples are paired
+independently conditional on c. The critic update detaches the endpoints from the generator, but
+differentiates the gradient-energy term with respect to ϕ. The generator update holds ϕ fixed while
+retaining input gradients through both the critic and the frozen representer. For multiple representers,
+sum the corresponding losses.
+Algorithm 2 N EXT GAN training in adversarial form
+Require: frozen representer f ; critic steps per generator step ncritic
+1: Initialize generator g θ and potential uϕ
+2: repeat
+3:
+Sample (x̄r , c), z ∼ p(z), and generate x̄p ← g θ (z, c)
+4:
+Compute xr ← f (x̄r , c) and xp ← f (x̄p , c)
+5:
+for k = 1, . . . , ncritic do
+6:
+Sample α ∼ U (0, 1) and set xα ← αxr + (1 − α) sg[xp ]
+1
+2
+7:
+Update ϕ by descending uϕ (sg[xp ], c) − uϕ (xr , c) + ∥∇x uϕ (xα , c)∥2
+2
+8:
+end for
+9:
+Hold ϕ fixed; update θ by descending −uϕ (xp , c)
+10: until convergence
+The following PyTorch code implements one alternating update for one frozen representer and one
+scalar critic, using the endpoint-detachment convention of Alg. 1. The generator loss remains
+−E[uϕ (f (g θ (z, c), c), c)]. The representer includes feature preprocessing and normalization; its
+parameters are frozen, but input gradients are retained during the generator update. For multiple
+representers, sum their critic losses before the critic update and their generator losses before the
+generator update. Generator EMA and distributed-training plumbing are omitted.
+import torch
+
+def nextgan_step(G, F, D, opt_g, opt_d, real, z, c,
+n_critic=2):
+# F includes feature normalization; D returns one scalar per sample.
+# F and D must not couple different samples in a minibatch.
+F.requires_grad_(False)
+F.eval()
+D.requires_grad_(True)
+with torch.no_grad():
+xr, xp = F(real, c), F(G(z, c), c)
+for _ in range(n_critic):
+
+14
+
+shape = (xr.shape[0],) + (1,) * (xr.ndim - 1)
+alpha = torch.rand(shape, device=xr.device, dtype=xr.dtype)
+xa = ((1 - alpha) * xp + alpha * xr).requires_grad_(True)
+grad = torch.autograd.grad(D(xa, c).sum(), xa,
+create_graph=True)[0]
+energy = grad.flatten(1).square().sum(1).mean()
+loss_d = D(xp, c).mean() - D(xr, c).mean() + 0.5 * energy
+opt_d.zero_grad(set_to_none=True)
+loss_d.backward()
+opt_d.step()
+D.requires_grad_(False)
+opt_g.zero_grad(set_to_none=True)
+# Keep input gradients through the frozen representer and critic.
+loss_g = -D(F(G(z, c), c), c).mean()
+loss_g.backward()
+opt_g.step()
+D.requires_grad_(True)
+return loss_d.detach(), loss_g.detach()
+
+B
+
+A BLATIONS : TRAINING OBJECTIVE AND FEATURE SPACE
+
+We examine training objectives and feature spaces using JiT-B. Both the training curves in Fig. 7a
+and the representer ablation in panel b report FID-50K using the JiT evaluator.
+a
+b
+300
+
+N EXT GAN (adversarial form)
+WGAN (no GP)
+
+FID-50K
+
+100
+
+SigLIP2
+
+ResNet18
+
+S INGLE
+
+✓
+–
+–
+
+–
+✓
+–
+
+–
+–
+✓
+
+7.08
+17.78
+5.55
+
+PAIR
+
+✓
+✓
+–
+
+✓
+–
+✓
+
+–
+✓
+✓
+
+6.64
+4.67
+4.65
+
+A LL
+
+✓
+
+✓
+
+✓
+
+4.10
+
+TBSM GAN corner
+50
+28.69
+
+20
+
+17.13
+
+10
+5
+
+5.64
+
+3
+
+3.31
+
+0
+
+10
+
+20
+
+30
+
+40
+
+FID-50K ↓
+
+MAE
+
+GAN
+
+50
+
+Generator updates (K)
+
+Figure 7: Training objective and feature space. (a) JiT-B training curves through 50K updates
+(logarithmic FID-50K axis). (b) Frozen representer ablations on JiT-B at 20K updates. Lower is
+better.
+Training objective. Fig. 7a shows N EXT GAN (adversarial form), logistic GAN, WGAN without
+gradient penalty, and the TBSM GAN corner in the JiT-B representation-space setting. At 50K
+updates, their FID-50K values are 3.31, 5.64, 17.13, and 28.69, respectively. The plotted TBSM
+curve combines a same-configuration independent run at 0–2.5K with the original run at 4–50K; at
+the overlapping 2K checkpoint, their FID-50K values are 16.26 and 16.01, respectively. Each curve
+includes the measured shared-initialization FID at step zero using 50K generated images. Lines
+connecting checkpoints are visual guides.
+Feature space. Fig. 7b compares frozen representers after 20K updates. Individual representers
+yield FID-50K values from 5.55 to 17.78. Combining all three reaches 4.10, a 26% reduction from
+the best single representer, and also improves over every tested pair. These results support using
+complementary feature spaces to provide the critic with richer training signals.
+
+C
+
+P ROOF OF P ROP. 1
+
+Let Y = (Xα , C), let ∆ = Xr − Xp , and write ⟨v1 , v2 ⟩ = E⟨v1 (Y), v2 (Y)⟩ for the inner product
+of L2 (µθ ).
+
+15
+
+By definition, vθ (Y) = E[∆ | Y]. For any square-integrable field w,
+1
+1
+1
+E∥w(Y) − ∆∥22 = ∥w − vθ ∥2 + E∥∆ − vθ (Y)∥22 ,
+(9)
+2
+2
+2
+since the cross term E⟨w(Y) − vθ (Y), E[vθ (Y) − ∆ | Y]⟩ vanishes. The second term does not
+depend on w, so the unrestricted minimizer is vθ , and the minimizer over the closed subspace G is
+ProjG vθ .
+Part 1.
+
+Part 2.
+
+For u ∈ H, Eq. (4), Fubini’s theorem, and the tower property give
+
+
+E u(Xr , C) − u(Xp , C) = E⟨∇x u(Xα , C), ∆⟩ = ⟨∇x u, vθ ⟩.
+
+(10)
+
+Hence the objective in Eq. (6) equals ⟨w, vθ ⟩ − 12 ∥w∥2 with w = ∇x u. This functional is continuous in w, so its supremum over {∇x u : u ∈ H} equals its supremum over the closure G, which is
+a closed linear subspace because H is linear. Writing w⋆ = ProjG vθ , we have ⟨w, vθ ⟩ = ⟨w, w⋆ ⟩
+for w ∈ G, and
+
+1
+1
+1
+⟨w, w⋆ ⟩ − ∥w∥2 = ∥w⋆ ∥2 − ∥w − w⋆ ∥2 ,
+2
+2
+2
+which is maximized at w = w⋆ . Therefore DNext = 12 ∥ ProjG vθ ∥2 ≥ 0.
+
+(11)
+
+Part 3. If Pθ (· | c) = Q(· | c) for almost every c, the joint law of (Xr , Xp , α, C) is invariant
+under (Xr , Xp , α) 7→ (Xp , Xr , 1 − α). This map leaves Xα unchanged and negates ∆. Hence
+the conditional law of ∆ given (Xα , C) is symmetric about zero, so vθ = 0 almost surely and
+DNext = 0 by Part 2.
+Conversely, suppose DNext = 0 and fix u ∈ H. Since H is linear, tu ∈ H for every t ∈ R, and
+t2
+∥∇x u∥2
+for all t ∈ R.
+(12)
+2
+Letting t → 0± gives ⟨∇x u, vθ ⟩ = 0, so by Eq. (10), E[u(Xr , C)] = E[u(Xp , C)] for every u ∈ H.
+Because H determines the joint law, these equalities imply equality of the real and generated joint
+laws of (X, C). The product test functions in the proposition are one sufficient choice of such a
+class. Since both share the marginal of C, their conditional laws agree for almost every c. The
+argument uses independent real–generated sampling and requires no optimal-transport coupling.
+0 ≥ t ⟨∇x u, vθ ⟩ −
+
+D
+
+N EGATIVE -S OBOLEV FORM (R EM . 1)
+
+Fix c and write µ = µθ (· | c). Let q and pθ be the densities of Q(· | c) and RPθ (· | c), respectively,
+ω be the density of µ. For unrestricted u, the Robjective J(u) = R u(q − pθ ) dx −
+R and let
+1
+2
+∥∇
+u∥
+dµ
+is concave. Its first variation in direction φ is φ(q − pθ ) dx − ⟨∇x u, ∇x φ⟩ dµ,
+x
+2
+so
+a
+maximizer
+satisfies
+−∇x · (ω∇x u⋆ ) = q − pθ Rweakly. Testing this equation with u⋆ gives
+R ⋆
+R
+u (q − pθ ) dx = ∥∇x u⋆ ∥2 dµ, hence J(u⋆ ) = 12 ∥∇x u⋆ ∥2 dµ = 12 ∥q − pθ ∥2Ḣ −1 (µ) , using the
+R
+R
+dual definition ∥q − pθ ∥Ḣ −1 (µ) = sup{ u(q − pθ ) dx : ∥∇x u∥2 dµ ≤ 1}.
+
+E
+
+P ROTOCOL FOR THE CONTROLLED 2D STUDY
+
+The released script experiments/toy8_evolution_figure.py uses a mixture of eight
+Gaussians on a circle (radius 2, standard deviation 0.16), three-hidden-layer SiLU MLP potential
+and generator networks (width 128), batch size 512, Adam with learning rate 2 × 10−4 for both
+networks, and two critic updates per generator update. The paired visualization in Fig. 3 uses seed 0
+and 30K generator updates for each method. In that rerun, N EXT GAN covers all eight modes with
+effective mode count 7.995 and captured fraction 0.928; the matched GAN baseline has effective
+mode count 2.770 and captured fraction 0.933. The raw independent-pair cosine is not a fieldrecovery metric because the population target is a conditional average rather than an individual
+displacement. If reporting direction accuracy, we first compute the numerical conditional field on a
+2D grid.
+
+16
+
+F
+
+R EGULARITY OF THE FIELD IDENTITY
+
+For fixed conditioning variables and a differentiable potential, Eq. (4) is the fundamental theorem of
+calculus applied to the straight path in Eq. (1). The identity concerns the population field-regression
+objective and requires the same conditioning variables along each path. It does not require a pointwise optimal-transport coupling; the real–fake pairing is the one sampled by the training procedure.
+
+G
+
+A DDITIONAL D ISCUSSION
+
+Throughout this appendix, we fix a condition c and suppress it in the notation; P = Pθ (· | c) and
+Q = Q(· | c). We use α for interpolation time and t for distributional evolution. This appendix
+separates derivation from verification. We first develop the geometric construction from quadratic
+transport to the practical N EXT GAN objective and clarify its scope. App. H then states the formal assumptions and proves the conditional-regression, variational, differentiation, and minibatch
+results.
+G.1
+
+WASSERSTEIN G RADIENT F LOWS OF E NERGY F UNCTIONALS
+
+We first place the NextGAN construction in the general Wasserstein-gradient-flow (WGF) framework (Han et al., 2026). Let Pt be an evolving probability measure on the comparison space and
+let Q be a fixed target measure. For an energy functional F (P ; Q) with first variation δF/δP , its
+formal WGF is
+
+
+δF
+∂t Pt = ∇x · Pt ∇x
+(Pt ; Q) ,
+(13)
+δP
+or, equivalently, the continuity equation
+δF
+(Pt ; Q)(x).
+(14)
+∂t Pt + ∇x · (Pt vt ) = 0,
+vt (x) = −∇x
+δP
+When the differentiations are justified and there is no boundary flux, the energy decreases along the
+flow:
+Z
+2
+δF
+d
+∇x
+(15)
+F(Pt ; Q) = −
+(Pt ; Q)(x) Pt (dx) ≤ 0.
+dt
+δP
+Thus an energy specifies a distributional velocity field, while a numerical algorithm only approximates the corresponding flow.
+G.1.1
+
+T HE N EXT GAN ENERGY AS A DISTRIBUTIONAL FUNCTIONAL
+
+For a fixed nonnegative path-occupation measure µ, define the population NextGAN energy of a
+generated feature distribution P relative to a real feature distribution Q by
+Z
+
+Z
+Z
+1
+µ
+2
+Fcor (P ; Q) = sup
+u dQ − u dP −
+∥∇x u(x)∥ µ(dx) ,
+(16)
+2
+u∈Hµ
+R
+where Hµ is the finite-energy space modulo the kernel of the seminorm u 7→ ( ∥∇x u∥2 dµ)1/2 .
+Under the assumptions in App. H, let u⋆P be an optimizer of Eq. (16). The envelope theorem gives
+the first variation with respect to the generated measure:
+µ
+δFcor
+(P ; Q)(x) = −u⋆P (x) + const,
+(17)
+δP
+where the additive constant is immaterial because probability-preserving perturbations have zero
+total mass. Substituting Eq. (17) into the WGF velocity in Eq. (14) yields
+vt (x) = ∇x u⋆Pt (x).
+
+(18)
+
+Therefore, at the population level and for fixed µ, the NextGAN discriminator potential is the scalar
+potential whose gradient gives the WGF velocity of the generated comparison-space distribution.
+The generator loss −Ex∼Pt [u⋆Pt (x)] moves generated particles in the same direction, since gradient
+descent on the particle energy −u⋆Pt produces ẋ = ∇x u⋆Pt (x).
+For fixed µ, Eq. (15) specializes to
+Z
+d µ
+Fcor (Pt ; Q) = − ∥∇x u⋆Pt (x)∥2 Pt (dx).
+(19)
+dt
+17
+
+The energy term in Eq. (16) is instead integrated against the path measure µ. These two measures
+coincide only under an additional identification such as µ = Pt ; if µ changes with t, the geometryvariation term derived in App. H must also be included. The WGF interpretation is exact for the
+population N EXT GAN functional under the stated assumptions. It does not extend automatically to
+alternative logistic or WGAN objectives, or to finite-width alternating neural optimization.
+G.2
+G.2.1
+
+Q UADRATIC WASSERSTEIN G EOMETRY
+S TATIC AND DYNAMIC FORMULATIONS
+
+The Kantorovich definition is
+W22 (P, Q) =
+
+inf
+π∈Π(P,Q)
+
+E(xp ,xr )∼π ∥xr − xp ∥2 .
+
+(20)
+
+Under the standard assumptions of the Benamou–Brenier formulation, this is equivalently
+
+Z 1 Z
+∂t ρt + ∇x · (ρt vt ) = 0,
+1 2
+1
+.
+(21)
+W2 (P, Q) = inf
+ρt (x)∥vt (x)∥2 dx dt
+ρt ,vt
+ρt=0 = P,
+ρt=1 = Q
+2
+2
+0
+The objective is the kinetic energy of the transporting velocity, and the constraints enforce mass
+conservation and the endpoint marginals (Benamou & Brenier, 2000). Introducing a multiplier
+Φ(t, x) for the continuity equation and integrating both the time-derivative and divergence terms by
+parts, the Lagrangian (up to fixed-endpoint boundary terms) becomes
+
+
+Z 1Z
+1
+L(ρ, v, Φ) =
+ρt (x) ∥vt (x)∥2 − ∂t Φ(t, x) − ∇x Φ(t, x)⊤ vt (x) dx dt.
+(22)
+2
+0
+Stationarity with respect to vt gives ρt (vt − ∇x Φ) = 0, hence
+vt (x) = ∇x Φ(t, x)
+on the support of ρt .
+(23)
+Substituting this relation into Eq. (22) and taking the first variation with respect to ρt gives the
+Hamilton–Jacobi equation
+1
+∂t Φ(t, x) + ∥∇x Φ(t, x)∥2 = 0
+where ρt (x) > 0.
+(24)
+2
+If Φ is twice continuously differentiable, equality of mixed partials makes the corresponding velocity
+locally irrotational in any dimension:
+∂xi (vt )j − ∂xj (vt )i = 0,
+i, j = 1, . . . , d.
+(25)
+Thus, the conservative velocity and the Hamilton–Jacobi potential follow from the dynamic OT firstorder conditions. The potential is generally time-dependent; the curl-free statement is specific to the
+OT optimum and is not imposed on an arbitrary flow-matching field.
+G.2.2
+
+K ANTOROVICH DUAL AND THE OT BOUNDARY
+
+For completeness, the Kantorovich dual of the quadratic cost is
+Z
+
+Z
+1
+1 2
+W2 (P, Q) = sup
+φ dP + ψ dQ : φ(xp ) + ψ(xr ) ≤ ∥xr − xp ∥2 .
+2
+2
+(φ,ψ)
+
+(26)
+
+The constraint in Eq. (26) is imposed for every endpoint pair and the coupling is optimized implicitly by the duality theorem. In contrast, Eq. (33) uses one static potential, samples the fixed product
+coupling, and penalizes its gradient only on the resulting straight-path occupation measure. Consequently, replacing the OT coupling by P × Q changes the objective before any neural approximation
+is introduced.
+G.3
+G.3.1
+
+F LOW M ATCHING FOR A P RESCRIBED C OUPLING
+D ISPLACEMENT PATHS
+
+For any fixed coupling π ∈ Π(P, Q), draw (xp , xr ) ∼ π and define the straight path
+xα = (1 − α)xp + αxr .
+(27)
+⋆
+The induced law is ρα = Law(Xα ). If π = π is an optimal coupling, this law is the constant-speed
+W2 geodesic and its Eulerian velocity satisfies
+Z 1
+⋆
+⋆
+vα
+(x) = Eπ⋆ [Xr − Xp | Xα = x, α],
+Ex∼ρα ∥vα
+(x)∥2 dα = W22 (P, Q).
+(28)
+0
+
+18
+
+For an arbitrary coupling, optimality of W2 gives
+W22 (P, Q) ≤ Eπ ∥xr − xp ∥2 ,
+(29)
+with equality only when the chosen coupling is optimal (up to non-uniqueness). This inequality
+records the distinction between optimizing the OT coupling and prescribing a coupling for flow
+matching. Under the product coupling used by NextGAN, the straight-path law serves as a tractable
+reference path distribution and need not coincide with the Wasserstein geodesic.
+G.3.2
+
+C ONDITIONAL FLOW- MATCHING REGRESSION
+
+π
+For a general prescribed coupling, define the conditional velocity vα
+(x) = Eπ [Xr − Xp | Xα =
+x, α]. For any measurable field wα ,
+π
+π
+E∥wα (xα ) − (xr − xp )∥2 = E∥wα (xα ) − vα
+(xα )∥2 + E∥vα
+(xα ) − (xr − xp )∥2 ,
+(30)
+π
+Therefore, the flow-matching regression is minimized by wα = vα almost everywhere. This statement is valid for any chosen coupling and does not require that the coupling be optimal.
+
+G.4
+
+F ROM F LOW M ATCHING TO THE N EXT GAN O BJECTIVE
+
+At the fixed condition c, Lfield (u) denotes the conditional version of Eq. (2) for a generic potential
+u. Under the product coupling π = P ×Q and the conservative potential field described in App. G.1,
+the NextGAN flow-matching regression is
+2Lfield (u) = E∥∇x u(xα ) − (xr − xp )∥2 .
+(31)
+G.4.1
+
+A LGEBRAIC REDUCTION
+R1
+Using u(xr ) − u(xp ) = 0 ∇x u(xα )⊤ (xr − xp ) dα and uniform α, expansion of Eq. (31) gives
+2Lfield (u) = E∥∇x u(xα )∥2 − 2E[u(xr ) − u(xp )] + C,
+C = E∥xr − xp ∥2 .
+(32)
+The constant C is independent of u. Therefore, minimizing Eq. (32) over the conservative field is
+equivalent to maximizing
+1
+V(u) = E[u(xr ) − u(xp )] − E∥∇x u(xα )∥2 .
+(33)
+2
+Eq. (33) is the NextGAN objective. It is a distinct adversarial functional motivated by the quadratictransport geometry and instantiated through flow matching, rather than an exact evaluation of W2 .
+G.5
+
+S COPE AND R ELATION TO O PTIMAL T RANSPORT
+
+Exact quadratic OT optimizes the endpoint coupling and a density path under the continuity equation, with a time-dependent cost-conjugate potential (Villani, 2009; Benamou & Brenier, 2000).
+NextGAN instead fixes P × Q, prescribes straight paths, and uses a static potential. These restrictions explain why Eq. (33) should be interpreted as a W2 -motivated adversarial objective rather than
+as an exact Wasserstein distance.
+The formal variational characterization, well-posedness conditions, and implementation-level gradient rules are stated and proved in App. H.
+
+H
+
+F ORMAL S TATEMENTS AND P ROOFS
+
+This section gives the formal results used by the construction in App. G. The results concern population objectives and their Monte Carlo estimators; they do not constitute a convergence theorem
+for finite-width neural-network alternating optimization.
+H.1
+
+A SSUMPTIONS AND ENDPOINT CONVENTIONS
+
+Assumption 1 (NextGAN regularity and endpoint convention). The comparison space is Rd , and
+P, Q ∈ P2 (Rd ), the set of probability measures with finite second moment. We use xp ∼ P for
+a generated comparison vector and xr ∼ Q for a real comparison vector. The product coupling
+P × Q is used in the practical objective, while π ⋆ denotes an optimizer of the quadratic transport
+problem when it exists. Expectations involving a path also integrate an independent α ∼ U(0, 1).
+The functions and vector fields appearing below are measurable and square-integrable under the
+stated path laws, and differentiation under an expectation is used only when the corresponding
+integrability and regularity conditions hold.
+19
+
+The regularity conditions above are sufficient for the displayed formal calculations; the neuralnetwork implementation is a finite-dimensional approximation and does not satisfy them automatically.
+Proposition 2 (Conditional flow-matching decomposition). Let (xp , xr ) ∼ π have finite second
+π
+moment, let xα = (1 − α)xp + αxr , and define vα
+(x) = E[Xr − Xp | Xα = x, α]. For every
+square-integrable measurable field wα ,
+π
+π
+E∥wα (xα ) − (xr − xp )∥2 = E∥wα (xα ) − vα
+(xα )∥2 + E∥vα
+(xα ) − (xr − xp )∥2 .
+
+(34)
+
+π
+Thus vα
+is the unique minimizer up to ρα -null sets for almost every α, where ρα = Law(Xα ).
+π
+π
+Proof. Write a = wα (xα ) − vα
+(xα ) and b = vα
+(xα ) − (xr − xp ). Expanding ∥a + b∥2 leaves
+the cross term 2E[a⊤ b]. Conditioning on (xα , α) gives
+π
+E[a⊤ b | xα , α] = a⊤ E[vα
+(xα ) − (xr − xp ) | xα , α] = 0,
+
+by the definition of the conditional expectation. Taking expectations proves Eq. (34); the first term
+π
+is nonnegative and vanishes exactly when wα (xα ) = vα
+(xα ) almost everywhere.
+Proposition 3 (Algebraic reduction to the NextGAN value). Assume u ∈ C 1 and that the terms
+below are integrable. Under any coupling with straight paths,
+E∥∇x u(xα ) − (xr − xp )∥2 = E∥∇x u(xα )∥2 − 2E[u(xr ) − u(xp )] + E∥xr − xp ∥2 .
+
+(35)
+
+Therefore minimizing the flow-matching regression over the conservative potential class used by the
+method is equivalent to maximizing Eq. (33).
+Proof. Expand the square and use the fundamental theorem of calculus along each line segment:
+Z 1
+u(xr ) − u(xp ) =
+∇x u(xα )⊤ (xr − xp ) dα.
+0
+
+Since α is uniform, E[∇x u(xα )⊤ (xr − xp )] = E[u(xr ) − u(xp )]. Substitution into the expanded
+square gives Eq. (35); the final displacement term is independent of u.
+H.2
+
+P OPULATION VARIATIONAL CHARACTERIZATION
+
+For a fixed condition, let p, q be the generated and real feature densities and let µ be the occupation
+measure of the sampled paths, with density ω. Assume that r = q − p defines a bounded linear functional on the finite-energy space and annihilates the kernel of its energy seminorm. The population
+objective is
+Z
+Z
+1
+ω(x)∥∇x u(x)∥2 dx.
+(36)
+Vµ (p, u) = u(x)(q(x) − p(x)) dx −
+2
+For a perturbation u + εv, its first variation is
+Z
+Z
+d
+Vµ (p, u + εv)
+= v(x)(q(x) − p(x)) dx − ω(x)∇x u(x)·∇x v(x) dx.
+(37)
+dε
+ε=0
+Stationarity for every admissible test function v gives the weak Euler–Lagrange equation
+−∇x · (ω∇x u⋆ ) = q − p.
+To state the associated dual value, define the energy form
+Z
+aµ (u1 , u2 ) = ω(x)∇x u1 (x)⊤ ∇x u2 (x) dx
+
+(38)
+
+(39)
+
+and assume that it is coercive after quotienting out its kernel (or after fixing a gauge such as zero
+mean). Define the dual seminorm
+R
+r(x)v(x) dx
+.
+(40)
+∥r∥Ḣ −1 (µ) = sup
+1/2
+a
+µ (v, v)
+aµ (v,v)>0
+
+20
+
+Theorem 1 (Weighted Poisson characterization of the NextGAN value). Under the assumptions
+above, there is a unique equivalence class u⋆ satisfying
+Z
+⋆
+aµ (u , v) = r(x)v(x) dx
+for every admissible v,
+(41)
+which is the weak form of −∇x · (ω∇x u⋆ ) = r. Moreover,
+Z
+
+1
+1
+1
+ur dx − aµ (u, u) = aµ (u⋆ , u⋆ ) = ∥r∥2Ḣ −1 (µ) .
+sup
+2
+2
+2
+u
+
+(42)
+
+R
+Proof. Coercivity and boundedness allow the Riesz representation of the functional v 7→ rv dx
+in the energy inner product, yielding Eq. (41). For any admissible u, write u = u⋆ + w. Using
+Eq. (41),
+Z
+1
+1
+1
+1
+ur dx − aµ (u, u) = aµ (u⋆ , u⋆ ) − aµ (w, w) ≤ aµ (u⋆ , u⋆ ).
+2
+2
+2
+2
+Equality holds exactly for w in the kernel, proving the first equality in Eq. (42). Finally, the Riesz
+representer identity gives
+∥r∥2Ḣ −1 (µ) = aµ (u⋆ , u⋆ ),
+which proves the second equality.
+The theorem is a population statement for a fixed path geometry. It does not imply that alternating
+stochastic gradient updates find u⋆ , nor that a finite neural discriminator realizes the whole energy
+space. It also does not identify the value with W22 (P, Q), because the product coupling, straight
+paths, static potential, and occupation measure µ are fixed by the NextGAN construction.
+H.3
+
+VARIATION OF THE PATH GEOMETRY
+
+Let s index endpoint densities ps , qs and occupation measures µs with densities ωs . Write rs =
+qs − ps , and suppose that us is an exact stationary maximizer of
+Z
+Z
+1
+V(s, u) = u(x)rs (x) dx −
+ωs (x)∥∇x u(x)∥2 dx.
+(43)
+2
+Under differentiability and an envelope-theorem interchange of derivative and integral,
+Z
+Z
+d
+1
+V(s, us ) = us (x) ṙs (x) dx −
+ω̇s (x)∥∇x us (x)∥2 dx.
+(44)
+ds
+2
+The terms involving u̇s vanish because us is stationary in the discriminator variable. The second
+term is the geometry-variation contribution; its sign is determined by ω̇s and therefore is not fixed
+in general. Eq. (44) is why the fixed-geometry interpretation cannot be transferred unchanged to an
+adaptive path distribution.
+H.4
+
+D IFFERENTIATION THROUGH A FROZEN REPRESENTER
+
+For a raw generated sample x̄p = g θ (z, c) and its comparison-space representation xp = f (x̄p , c),
+the generator-side chain rule is
+∇θ uϕ (xp , c) = Jgθ (z, c)⊤ Jf (x̄p , c)⊤ ∇x uϕ (xp , c).
+
+(45)
+
+Freezing f means that its parameters receive no update; it does not remove the input Jacobian Jf
+needed to propagate the discriminator signal to g θ . With multiple independent representation fields
+and scalar weights wℓ (unit weights for the summed head losses), linearity gives
+∇θ
+
+L
+X
+
+wℓ uϕℓ (f ℓ (g θ (z, c), c), c) =
+
+ℓ=1
+
+L
+X
+
+wℓ Jg⊤θ Jf⊤ℓ ∇xℓ uϕℓ .
+
+(46)
+
+ℓ=1
+
+During the discriminator update, generated and real endpoint vectors are detached from g θ and the
+representation-map parameters; during the generator update, discriminator parameters are held fixed
+while the chain rule above is retained.
+
+21
+
+H.5
+
+F INITE - SAMPLE ALTERNATING OBJECTIVES
+
+For a minibatch of size B, independently draw ci ∼ pdata (c) and endpoint pairs (xip , xir ) ∼ Pθ (· |
+ci ) × Q(· | ci ). Independently draw αi ∼ U(0, 1) and set xiαi = (1 − αi )xip + αi xir . The Monte
+Carlo discriminator loss corresponding to Eq. (33) is
+
+B 
+1 X
+1
+2
+i
+i
+i
+Lbadv
+=
+∇
+u
+(x
+,
+c
+)
+.
+(47)
+u
+(x
+,
+c
+)
+−
+u
+(x
+,
+c
+)
++
+x ϕ αi
+i
+ϕ p i
+ϕ r i
+D
+B i=1
+2
+For this update, the endpoint vectors are treated as constants with respect to g θ and the
+representation-map parameters, while xiαi remains a differentiable input of uϕ so that the field energy can be evaluated. With discriminator parameters held fixed at ϕ, the generator loss is
+B
+1 X
+Lbgen = −
+uϕ (xip , ci ).
+B i=1
+
+(48)
+
+For parameters fixed independently of the sampled minibatch, Eqs. (47)–(48) are unbiased estimators of their population counterparts before the nonlinear optimization update. The gradient of
+Eq. (48) is taken through xip = f (g θ (zi , ci ), ci ), whereas no gradient is propagated into ϕ or the
+frozen representation-map parameters.
+Proposition 4 (Unbiasedness of the minibatch objectives). Under Assump. 1, fix θ, ϕ independently
+of the minibatch. If the endpoint pairs and interpolation times in Eq. (47) are independent and
+identically distributed, then
+h
+i
+h
+i
+E Lbadv
+= Ladv
+E Lbgen = Lgen .
+(49)
+D
+D ,
+Proof. Each summand in Eqs. (47) and (48) has the same expectation as the corresponding population integrand by the sampling rule and Assump. 1. Linearity of expectation and the factor 1/B then
+give Eq. (49). The statement concerns the objective estimator at fixed parameters; it does not assert
+unbiasedness of a finite-step optimizer after parameter updates.
+
+I
+
+C ONVERGENCE OF THE N EXT GAN PARTICLE DYNAMICS
+
+The preceding sections identify the population NextGAN energy and its WGF velocity. We now
+analyze the comparison-space particle dynamics induced by that velocity, following the particle-tocontinuum distinction used in distributional WGF analyses. This result is an idealized dynamics
+statement: the critic is represented by a velocity oracle up to an explicit approximation error, and the
+conclusion is not a convergence theorem for finite-width neural-network alternating optimization.
+I.1
+
+N EXT GAN VELOCITY AND EMPIRICAL DYNAMICS
+
+Fix a nonnegative occupation measure µ and a real comparison-space distribution Q. For a generated
+comparison-space distribution P , let uµP,Q be a maximizer of Eq. (16) and define
+µ
+vP,Q
+(x) := ∇x uµP,Q (x).
+
+(50)
+
+By Eq. (17), this is the formal WGF velocity of the NextGAN energy with respect to its generated
+marginal when µ is fixed. The corresponding continuum dynamics are
+
+
+∂t Pt + ∇x · Pt vPµt ,Q = 0,
+Pt=0 = P0 .
+(51)
+(0)
+b
+Given generated comparison-space particles {xi }N
+i=1 , a real empirical measure QM
+P
+M
+−1
+M
+j=1 δyj , and step size η > 0, define
+N
+1 X
+Pbk =
+δ (k) ,
+N i=1 xi
+
+(k+1)
+
+xi
+
+(k)
+
+= xi
+
+(k)
+
++ ηe
+vk (xi ),
+
+=
+
+(52)
+
+ek is the velocity produced by the learned discriminator. The velocity residual appearing
+where v
+below is evaluated directly at the current particles, without introducing an additional error variable.
+Let Pbtη denote the empirical measure obtained by linearly interpolating the particles between tk =
+kη and tk+1 .
+22
+
+I.2
+
+R EGULARITY ASSUMPTION
+
+R
+Assumption 2 (NextGAN velocity regularity). Write m2 (R) := ( ∥x∥22 dR(x))1/2 . There exist
+e in the
+finite constants L0 , Lx , LP , LQ such that, for all comparison-space measures P, Pe, Q, Q
+relevant bounded-moment class:
+
+µ
+∥vP,Q
+∥L2 (P ) ≤ L0 1 + m2 (P ) + m2 (Q) ,
+(53)
+µ
+µ
+∥vP,Q
+(x) − vP,Q
+(x′ )∥ ≤ Lx ∥x − x′ ∥,
+
+(54)
+
+µ
+∥vP,Q
+− vPµe,Q ∥L2 (Pe) ≤ LP W2 (P, Pe),
+
+(55)
+
+µ
+µ
+e
+∥vP,Q
+− vP,
+e ∥L2 (P ) ≤ LQ W2 (Q, Q).
+Q
+
+(56)
+
+The initial comparison-space particles are i.i.d. from P0 , the real particles are i.i.d. from Q, and the
+velocity residuals evaluated at the current particles are square-integrable. The fixed measure µ and
+the admissible comparison-space domain are shared by the continuum and empirical dynamics.
+Assump. 2 is the direct analogue of the velocity regularity conditions used for particle-dynamics
+convergence. For NextGAN, it is a condition to be checked for the selected representation geometry
+and discriminator class; spectral normalization and bounded comparison-space domains can support
+such a check, but do not by themselves imply all four inequalities.
+I.3
+
+C ONTINUUM AND PARTICLE CONVERGENCE
+
+Theorem 2 (Convergence of NextGAN-induced particle dynamics). Assume Assump. 2 and let
+T > 0. Set L = Lx + LP (with (eLT − 1)/L interpreted as T when L = 0) and KT = ⌈T /η⌉.
+Then Eq. (51) has a unique weak solution P ∈ C([0, T ]; P2 (Rd )). There is a constant CT < ∞,
+depending only on T , the constants in Assump. 2, and the shared moment bound, such that
+
+
+
+LQ LT
+b M , Q)
+sup W2 Pbtη , Pt ≤ eLT W2 (Pb0 , P0 ) +
+e − 1 W2 ( Q
+L
+t∈[0,T ]
+!1/2 (57)
+KX
+N
+T −1
+2
+1 X
+(k)
+(k)
+µ
+LT
+ek (xi ) − v b b (xi )
+v
+.
++ CT η + e η
+Pk ,QM
+N i=1
+k=0
+
+Consequently, if N, M → ∞, η → 0, and the explicitly displayed weighted residual sum converges
+to zero, then
+
+
+sup W2 Pbtη , Pt −→ 0
+almost surely.
+(58)
+t∈[0,T ]
+
+Proof. We separate the proof into the continuum stability, the empirical particle system, the Euler
+error, and the learned-velocity error.
+Continuum stability. Let Pt and Pet solve Eq. (51) with initial measures P0 , Pe0 and target measures
+e Couple their characteristic curves using an optimal initial coupling. The spatial and sourceQ, Q.
+measure bounds in Assump. 2, followed by Cauchy–Schwarz, give for the induced distance D(t)
+d
+e
+D(t) ≤ LD(t) + LQ W2 (Q, Q).
+dt
+Gronwall’s inequality yields
+
+LQ Lt
+e
+W2 (Pt , Pet ) ≤ eLt W2 (P0 , Pe0 ) +
+e − 1 W2 (Q, Q).
+(59)
+L
+Taking Pet to be the continuous-time empirical particle solution driven by vPµb ,Qb gives the first two
+t
+M
+terms of Eq. (57).
+Finite-dimensional well-posedness. For X = (x1 , . . . , xN ), equip (Rd )N with ∥X∥22,N =
+P
+N −1 i ∥xi ∥2 . Define
+
+
+vN (X) = vPµb ,Qb (x1 ), . . . , vPµb ,Qb (xN ) ,
+M
+M
+X
+X
+P
+−1
+′
+′
+b
+b
+b ′
+where PX = N
+i δxi . Matching xi with xi gives W2 (PX , PX ) ≤ ∥X − X ∥2,N . Hence
+∥vN (X) − vN (X′ )∥2,N ≤ (Lx + LP )∥X − X′ ∥2,N = L∥X − X′ ∥2,N .
+23
+
+The growth bound gives linear growth, so Picard–Lindelöf yields a unique global ODE solution for
+the continuous empirical particles. Its empirical measure is a weak solution of the corresponding
+empirical continuity equation.
+Euler discretization. Let X̄(t) denote the continuous empirical solution driven by the exact empirical
+velocity and let X̄η (t) be its piecewise-linear Euler interpolation. The global Lipschitz bound and
+the growth estimate imply the standard Euler estimate
+sup ∥X̄η (t) − X̄(t)∥2,N ≤ CT η.
+
+(60)
+
+t∈[0,T ]
+
+The coupling that matches particles with the same index gives the same bound for the associated
+empirical measures in W2 .
+Learned-velocity error. Let Xη be the interpolation generated by Eq. (52) and compare it with
+X̄η one step at a time. Directly expanding the update and applying the spatial and source-measure
+Lipschitz bounds gives
+∥X(k+1) − X̄(k+1) ∥2,N ≤ (1 + Lη)∥X(k) − X̄(k) ∥2,N
+N
+
++η
+
+2
+1 X
+(k)
+(k)
+ek (xi ) − vµb b (xi )
+v
+P
+,
+Q
+M
+k
+N i=1
+
+!1/2
+.
+
+Discrete Gronwall therefore gives
+sup ∥Xη (t) − X̄η (t)∥2,N ≤ eLT η
+t∈[0,T ]
+
+KX
+T −1
+k=0
+
+N
+
+2
+1 X
+(k)
+(k)
+ek (xi ) − vµb b (xi )
+v
+Pk ,QM
+N i=1
+
+!1/2
+.
+
+(61)
+
+Combining Eqs. (59)–(61) with the triangle inequality proves Eq. (57). Finally, empirical measures
+formed from i.i.d. samples converge almost surely in W2 under finite second moments, which gives
+Eq. (58).
+I.4
+
+I NTERPRETATION FOR NEURAL N EXT GAN
+
+Thm. 2 applies to comparison-space particles driven by a NextGAN velocity oracle. A neural generator introduces an additional map-realization error. If its generated distribution Pkgen satisfies
+
+
+gen
+W2 Pk+1
+, (Id +ηe
+vk )# Pkgen ≤ γk ,
+(62)
+then the same discrete Gronwall argument adds a term bounded by CT supk γk /η (or by the corresponding weighted sum when the errors are nonuniform) to Eq. (57). Establishing a bound on γk
+requires a separate approximation theorem for the generator parameterization and its optimization
+procedure. Thus the particle result supplies a principled convergence target and an error decomposition for NextGAN, while full neural-training convergence remains outside the present theorem.
+
+J
+
+L IMITATIONS
+
+Representation and theoretical scope. The distribution-matching characterization in Prop. 1 concerns the chosen feature spaces and requires a sufficiently rich potential class. Matching these feature distributions does not by itself establish equality of the underlying image or video distributions
+when the representers discard information. The feature-space ablations in App. B also show that
+representer choice affects generation quality. Moreover, the population characterization and particle convergence result do not establish convergence of finite neural critics and generators under
+alternating optimization; controlling the generator realization error remains an open requirement.
+Dependence on pretraining and reference data. Our large-scale image and video experiments
+fine-tune pretrained generators, and the video experiments use LoRA. They therefore do not establish that N EXT GAN can train comparably sized generators from scratch. The video reference
+samples are generated offline by Wan2.1-14B, as described in App. A. Although training requires
+no online teacher scores or trajectories, this setup still relies on a pretrained model to construct the
+reference distribution. Its effectiveness with directly collected real-video training data remains to be
+evaluated.
+
+24
+
+Video scaling and evaluation. The video results do not show uniform improvements across model
+sizes and sampling budgets. In Tab. 2, the 14B model remains below the strongest compared baseline
+in total VBench score at each tested budget. Further controlled experiments are needed to assess the
+consistency of gains across training runs at this scale.
+
+25
+
+

@@ -1,0 +1,711 @@
+How Weight Encoding Affects Language Model Placement and
+Performance on the Apple Neural Engine
+Shahir M A
+
+arXiv:2608.22110v2 [cs.LG] 23 Sep 2026
+
+24 September 2026
+Abstract
+Weight compression can alter accelerator placement as well as memory traﬀic, complicating the interpretation of inference speedups. We investigate this interaction on the Apple Neural Engine through the public
+Core ML deployment path. Five independently trained language-model checkpoints span two architectures
+and dense fp16, int8, and ternary weights encoded with two-bit lookup tables. We combine compiler device
+plans, synchronized memory-controller measurements, and compute-unit exclusion controls for a fixed singletoken forward workload. On an M1, the smaller fp16 export executes on the CPU despite permitting ANE
+execution, whereas its compressed counterparts exhibit ANE activity. The int8 export reduces warm forward
+latency by a factor of 1.9. The larger fp16 export also uses the ANE, indicating that dense encoding alone does
+not determine placement. Separate M3 energy measurements support the same direction of change. These
+results establish encoding-dependent placement in the measured deployment stack and show that compression
+comparisons require joint measurement of backend selection, latency, and traﬀic.
+
+Independent researcher · shahir@thesmartlanguage.com
+
+1
+
+Introduction
+
+Weight compression is commonly evaluated through model size and inference latency, but these measurements
+can conflate two effects: reduced data movement on a given accelerator and a change in the backend executing the
+model. This distinction matters on Apple’s public Core ML path, where a request permitting the Apple Neural
+Engine (ANE) also permits CPU fallback. Successful conversion and prediction therefore do not establish that
+an exported language model executes on the ANE.
+The deployment question is whether compressed and dense exports of a given architecture use the same backend,
+and how their observed latency relates to memory traﬀic. Compiler device plans provide evidence about intended
+placement, but they do not directly measure execution. Conversely, system-wide hardware counters record activity
+without identifying the model responsible. Resolving the relationship requires compiler information and runtime
+measurements supported by device-exclusion and idle controls.
+We study five trained exports from two convolution-dominant language-model families, comparing dense fp16, int8,
+and ternary weights stored in two-bit lookup tables. On the measured M1 stack, the smaller fp16 export produces
+no ANE byte traﬀic and has similar latency with and without ANE permission. Its compressed counterparts
+produce ANE traﬀic and complete the same workload faster; excluding the ANE removes that signal. The larger
+fp16 export also produces ANE traﬀic. The observed placement difference therefore depends on the deployed
+model and encoding, rather than a general exclusion of dense weights.
+The study combines designed graph probes, trained-model comparisons, and synchronized hardware telemetry.
+We quantify traﬀic against an explicit mixed-width weight inventory and use a matched normalization control
+to separate intermediate dtype from arithmetic formulation. Within each family, the encoding arms share architecture and training settings but contain independently trained weights. The results characterize these deployed
+artifacts under a fixed single-token forward workload; they do not isolate re-encoding of identical learned values.
+Separate M3 energy measurements provide evidence for the placement effect on a second chip.
+
+1
+
+2
+
+Related work and scope
+
+Bryngelson’s monograph studies ANE architecture, compiler behavior, compression, and language-model execution [Bryngelson, 2026b]. ANEForge, Orion, and the mixture-of-experts study explore direct programming
+and execution on Apple neural hardware [Bryngelson, 2026a, Kumaresan, 2026, Benazir and Lin, 2026]. Our
+narrower focus is the public Core ML deployment path, treating encoding as an experimental variable and comparing planned devices with controlled telemetry. Different compiler paths and generations limit mechanistic
+comparisons between these studies.
+Hardware-aware architecture selection already includes the ANE. MobileNetV4 evaluates mobile architectures
+across heterogeneous devices and introduces Mobile MQA [Qin et al., 2024]; EdgeDiT targets on-device diffusion
+transformers [Kodavanti et al., 2026]. Designed microbenchmarks also have a methodological precedent in nnMeter’s detection of runtime execution kernels [Zhang et al., 2021]. Talaria provides an interactive workflow for
+model cost and optimization decisions [Hohman et al., 2024].
+Apple’s transformer deployment articles describe layout and operator choices for the ANE [Apple Machine Learning Research, 2022, 2024]. Its Core ML optimization guide recommends palettization for ANE deployment [Apple,
+2026]. ANEMLL is an existing conversion and deployment pipeline and is credited by our legacy normalization
+builder [ANEMLL contributors, 2026]. The community neural-engine reference discusses determining whether
+a model uses the ANE, and more-ane-transformers reports language-model implementations and timing results
+[hollance and contributors, 2026, smpanaro and contributors, 2026]. Our telemetry contribution is the controlled
+use of specific byte channels, including group/unit validation and negative controls.
+The workloads use familiar components: RMSNorm, gated feed-forward layers, rotary position embeddings, and
+grouped-query attention [Zhang and Sennrich, 2019, Shazeer, 2020, Su et al., 2021, Ainslie et al., 2023]. The lowbit training arm follows the ternary-weight motivation of BitNet b1.58 and uses straight-through optimization
+[Ma et al., 2024, Bengio et al., 2013]. TinyStories supplies the training task [Eldan and Li, 2023]. We use trained
+weights and check numerical agreement before measuring deployment performance.
+
+3
+
+Methodology
+
+The experimental design combines operation-level eligibility probes with model-level placement and traﬀic measurements. An initial survey compiled designed graphs containing convolutions, normalization, attention, and
+embedding lookup, recording supported and preferred devices. We then trained and exported language models
+under multiple weight encodings and measured each compiled artifact with the ANE permitted or excluded. The
+principal analysis comprises five trained exports, synchronized counter windows, and a matched intermediateprecision control. The original graph survey and operator-mix timings remain in the reproduction artifact.
+Table 1: Experimental comparisons. Encoding arms use separately
+trained weights; device controls reuse each compiled model.
+Comparison
+
+Held fixed
+
+Changed
+
+Recorded
+
+Weight encoding
+
+Architecture within each
+family; input
+Compiled model and
+input
+Arithmetic; fp16
+input/output
+
+Training precision and
+exported weights
+CPU only, CPU+ANE,
+CPU+GPU
+fp16 or fp32 intermediates
+
+Device plan, latency,
+bytes
+Latency and counter
+signal
+Eligibility and output
+error
+
+Device exclusion
+Normalization dtype
+
+3.1
+
+Model construction and training
+
+We constructed small models from scratch using the LFM2 implementation in Transformers [Amini et al., 2025].
+Each architecture combines short convolution layers with a final grouped-query attention layer. The q25 family has
+9 convolution layers, hidden width 512, feed-forward width 1536, and 8 query heads; q50 has 11 convolution layers,
+hidden width 640, feed-forward width 1920, and 10 query heads. Both use 2 key/value heads, convolution width
+
+2
+
+3, and a tied input embedding and output projection. The family names refer approximately to non-embedding
+parameter counts; the table reports total parameters.
+Table 2: Principal checkpoints and mixed-width inventory. A zero
+quantized count denotes the dense fp16 arm.
+Model
+
+Hidden / layers
+
+Total M
+
+Quantized M
+
+Accounted MB
+
+q25-fp16
+q25-int8
+q25-ternary
+q50-fp16
+q50-ternary
+
+512 / 10
+512 / 10
+512 / 10
+640 / 12
+640 / 12
+
+27.943
+27.943
+27.943
+51.155
+51.155
+
+0.000
+25.821
+25.821
+0.000
+48.497
+
+55.886
+30.065
+10.699
+102.311
+17.442
+
+We trained each model on 100,000 stories from the TinyStories V2 GPT-4 training split and used 5,000 stories
+from its validation split [Eldan and Li, 2023]. Training covered 3 epochs, totaling 61.05 million tokens processed
+per model. Training configurations and validation metrics are retained in the artifact.
+
+3.2
+
+Core ML export and compiler plans
+
+We re-exported fp16, int8, and ternary checkpoints from q25, and fp16 and ternary checkpoints from q50. We
+loaded each checkpoint in evaluation mode, used eager attention with a traceable causal mask, and disabled the
+persistent key/value cache. The exporter generated a fixed token input with shape [1, 1], saved its Torch output,
+and traced the forward pass. Core ML conversion used an int32 token input and fp16 compute.
+Before conversion, the compressed checkpoints’ linear weights were rounded onto their exact discrete grids, and the
+simulated activation-quantization wrappers were removed. We then left dense weights in fp16, applied symmetric
+int8 weight encoding to the int8 arm, or used unique-value palettization for the ternary arm. The ternary
+representation uses two-bit indices into a palette of scaled weight values. Rounding before palettization prevents
+floating-point training residuals from creating extra distinct entries. The experiment therefore tests exported
+weight encodings with fp16 compute, rather than end-to-end integer arithmetic.
+We saved each model package, compiled it for Core ML, and recorded the full compute plan. We classify an
+operation as ANE-eligible when its supported-device set includes the ANE, and as ANE-preferred when the compiler selects that device. Our preferred-operation counts include only assigned operations and exclude unassigned
+constant-reconstruction nodes. These counts describe the plan, not a fraction of runtime or arithmetic work.
+The M1 measurements were collected on 10 September 2026 with macOS 26.1 (25B78), Python 3.13.2, coremltools
+9.0, PyTorch 2.10.0, and Transformers 4.57.6. The export logs retain compatibility warnings and hashes of
+checkpoints, packages, and input fixtures. These fresh exports are distinct from the earlier packages measured in
+Appendix A.
+
+3.3
+
+Inference workload and compute-unit controls
+
+For each compiled model, we launched a separate worker for CPU_ONLY, CPU_AND_NE, and CPU_AND_GPU.
+The same compiled model and fixed input were used across its three workers. CPU_AND_NE permits the
+Neural Engine but also permits CPU fallback; CPU_AND_GPU excludes the Neural Engine and provides a
+second negative control. We reversed the device order on alternating models and ran workers sequentially.
+Each worker loaded the model and performed twenty warmup calls. Before timing, we compared its output
+logits with the saved Torch reference, requiring finite values and cosine similarity of at least 0.999. The smallest
+observed cosine was 0.99997361. We then measured ten windows of one thousand completed predictions for
+CPU_AND_NE, and three windows of two hundred fifty predictions for each exclusion setting. Every call was
+timed, and the final output of each window was checked for finite values.
+The workload repeatedly evaluates a fixed, seeded token input without a persistent key/value cache or autoregressive feedback. Reported latency therefore characterizes a warm, sequence-one forward pass. Autoregressive
+generation throughput requires a separate evaluation with state updates and token selection.
+
+3
+
+3.4
+
+Counter acquisition and aggregation
+
+We measured ANE memory traﬀic (read + write bytes, abbreviated RD+WR) through macOS IOReport. On
+the M1, our sampler subscribed to the AMC Stats group and identified the ANE RD and ANE WR byte counters,
+which record memory reads and writes associated with ANE activity. We also captured ANE DCS RD and ANE
+DCS WR for comparison. All four channels had to match the expected group, name, and byte unit; missing,
+duplicate, or negative readings invalidated the measurement.
+A separate sampler process took counter snapshot 𝐴 after model warmup and acknowledged it before the worker
+started a measurement window. The worker then completed 𝑁 predictions and signaled the sampler to take
+snapshot 𝐵. We computed traﬀic per prediction as
+bytes per prediction =
+
+(RD𝐵 − RD𝐴 ) + (WR𝐵 − WR𝐴 )
+.
+𝑁
+
+Here 𝑁 is the actual number of completed calls in the window. We summed only the ANE RD and ANE WR
+deltas; the DCS channels were retained separately because their observed deltas mirrored this accounting. These
+counters measure system-wide traﬀic associated with ANE activity, including possible weight, activation, and
+runtime transfers. They do not identify individual weight accesses.
+Before and after each worker, we required three consecutive one-second idle samples with zero RD+WR traﬀic,
+allowing at most fifteen attempts per gate. An initial complete capture had residual idle and CPU-only traﬀic.
+We retained it under headline and repeated the measurements under headline_isolated, reusing the compiled
+models, removing a Core ML import from the supervisor, and applying the consecutive-zero gates. The original
+residual’s source was not independently established; the two captures are not pooled.
+Bandwidth uses the sampler’s elapsed interval, including the handshake overhead. Latency uses the per-call clock:
+each reported value is the median of the window medians. Window ranges describe variation within this session.
+The compute-unit nulls test whether the byte signal depends on allowing the ANE; the idle sequences record
+whether unrelated activity was present around each worker.
+
+3.5
+
+Matched intermediate-precision control
+
+To isolate the precision difference identified in the graph survey, we constructed four programs: RMSNorm and
+addition, each with fp16 or fp32 intermediates. Every program used fp16 input/output of shape [1, 2048]. For
+RMSNorm we held the arithmetic sequence, unit scale, and epsilon fixed, using the same fp16-representable
+approximation to 10−4 in both arms. We disabled conversion passes that could silently lower fp32 intermediates.
+Addition provided a simple control for the same precision change.
+We evaluated zero input and three random seeds at scales 0.1, 1, and 10 under CPU_ONLY and CPU_AND_NE.
+Outputs were checked against a float64 reference, requiring finite values, maximum absolute error at most 0.02,
+and relative L2 error at most 0.01; zero input used the absolute criterion alone. We recorded operand dtypes and
+supported/preferred devices for each operation. The resulting comparison measures the effect of intermediate
+precision on compiler eligibility while checking numerical agreement.
+
+4
+
+4
+
+Encoding-dependent placement
+Table 3: M1 measurements. Entries are medians of per-window
+median warm prediction times; requested units permit fallback.
+Model
+
+ANE-pref. / assigned
+
+CPU ms
+
+CPU+ANE ms
+
+CPU+GPU ms
+
+q25-fp16
+q25-int8
+q25-ternary
+q50-fp16
+q50-ternary
+
+0/331
+324/335
+324/335
+380/387
+380/391
+
+1.454
+1.419
+1.508
+2.787
+2.757
+
+1.458
+0.770
+0.638
+2.079
+0.909
+
+3.256
+8.631
+16.255
+5.071
+19.667
+
+The q25 fp16 export has 0/331 assigned operations preferring the ANE and produces zero measured traﬀic over
+10000 CPU_AND_NE predictions. Its CPU_ONLY and CPU_AND_NE latencies are close. The int8 and
+ternary exports have 324/335 and 324/335 ANE-preferred operations, respectively, produce substantial traﬀic,
+and complete the same fixed-input workload faster when the ANE is permitted. For each quantized model,
+excluding the ANE removes the byte signal. Together, the plan, latency contrast, and compute-unit nulls support
+execution on different backends for these deployed artifacts.
+Warm prediction latency (ms)
+3.1
+
+2.3
+
+1.6
+
+0.8
+
+0.0
+q25-fp16
+
+q25-int8
+
+q25-ternary
+
+CPU only
+
+q50-fp16
+
+q50-ternary
+
+CPU + ANE requested
+
+Figure 1: Matched-architecture deployment comparison. Bars are window-median latency summaries, not generation throughput.
+The larger fp16 model also produces ANE traﬀic, so fp16 weights alone do not explain the placement difference. A
+compiler cost model trading compute, transfer, and launch costs is a plausible explanation. Deriving a crossover
+would require validated graph partition costs and transfer accounting for the tested compiler.
+Across 80 windows and 57500 measured predictions, all 30 CPU/GPU exclusion windows read zero, as do the
+final three samples of every accepted idle gate. Of 118 idle samples collected while waiting for those gates, 28
+were nonzero and are retained. The protocol therefore establishes quiet intervals around each worker, including
+after loading and teardown activity.
+
+5
+
+4.1
+
+M3 measurements
+Table 4: M3 placement and compute-unit controls. Energy
+Model/ANE readings in millijoules indicate accelerator activity;
+they are not energy per prediction.
+M3 cell
+
+ANE energy mJ
+
+Prediction ms
+
+q25-fp16
+q25-int8
+int8 / CPU+ANE
+int8 / CPU only
+int8 / CPU+GPU
+
+0
+2200
+2148
+0
+0
+
+1.125
+0.645
+0.640
+1.130
+3.760
+
+We measured the q25 fp16 and int8 exports on an 8 GB M3 MacBook Air running macOS 26.5.2 and coremltools
+9.0 on 30 July 2026, with one run per cell. We read the Energy Model/ANE channel in millijoules because the
+M1 AMC byte channels are absent. The retained measurements do not include synchronized prediction counts
+and sampling durations, so the energy readings establish accelerator activity but do not support an energy-perprediction comparison. The fp16 model has no reported ANE energy, while int8 has a nonzero signal and lower
+latency. The compute-unit control gives zero ANE energy when the ANE is excluded. This smaller summary
+capture supports the encoding-dependent behavior on a second chip, using energy rather than the M1 byte-window
+protocol. It does not replicate the byte ratios. The different telemetry requires checking channel group and unit
+on each chip.
+
+5
+
+Traﬀic and mixed-width accounting
+
+Let 𝑃 be total checkpoint parameters and 𝑄 the number assigned to the quantized weight arm. For index or
+scalar width 𝑏, define the accounted weight inventory
+𝑊accounted = 𝑄𝑏/8 + 2(𝑃 − 𝑄).
+This includes fp16 weights left outside quantization. It excludes palette metadata, packing overhead, intermediate
+activations, and unknown runtime allocations. Consequently we call it accounted weight bytes, rather than
+an exact deployed footprint. For each synchronized window with traﬀic 𝐷 and completed prediction count 𝑁 , we
+report 𝐷/𝑁 and compare it with this explicit inventory. MB and GB use decimal units.
+Table 5: M1 ANE memory traﬀic (read + write bytes) for
+CPU_AND_NE. Ratios use the accounted weight bytes in the
+checkpoint table; the zero cell is a placement null.
+Model
+
+MB / call
+
+Window range MB
+
+Ratio to inventory
+
+GB/s
+
+q25-fp16
+q25-int8
+q25-ternary
+q50-fp16
+q50-ternary
+
+0.000
+28.463
+11.134
+102.795
+17.931
+
+0.000–0.000
+28.461–28.476
+11.132–11.144
+102.790–102.799
+17.927–17.936
+
+0.000
+0.947
+1.041
+1.005
+1.028
+
+0.00
+36.25
+17.31
+48.00
+19.62
+
+For the four traﬀic-positive cells, the median ratio spans 0.947–1.041. The q25 fp16 placement null is excluded
+from this comparison. Aggregate traﬀic includes possible activation and runtime overhead; proximity to the
+weight inventory does not establish that each weight is read once.
+The int8 q25 export streams 1.019 bytes per total parameter, compared with 2.009 for the traﬀic-positive fp16
+q50 export. This is compatible with a bandwidth benefit from compressed deployment, although the models
+differ in size. Bryngelson describes an M1 path that expands int8 to dense fp16 before streaming [Bryngelson,
+6
+
+Decimal MB
+115.1
+
+86.3
+
+57.6
+
+28.8
+
+0.0
+q25-fp16
+
+q25-ternary
+
+q25-int8
+
+Accounted weight inventory
+
+q50-ternary
+
+q50-fp16
+
+Measured RD + WR per call
+
+Figure 2: Accounted weight inventory and observed traﬀic. The q25 fp16 cell has no byte signal; the other ratios
+are descriptive accounting comparisons.
+2026b, chap. 7]. Our observations motivate a comparison between deployment paths; neither aggregate traﬀic nor
+exported constexpr_* reconstruction nodes locate the backend’s expansion step.
+The two-bit graphs are admitted and produce ANE traﬀic. Their fp16 embedding already raises bytes per
+parameter above a pure two-bit width. The measurements consequently establish admission without identifying
+physical index width or arithmetic precision.
+
+6
+
+Eligibility: a matched dtype control
+
+The matched programs isolate intermediate precision while holding the normalization arithmetic fixed. The table
+reports compiler eligibility and the maximum errors across the inputs and requested devices described in the
+methodology.
+Table 6: Matched dtype controls. Error maxima are against the numerical reference across the retained inputs and requested devices.
+
+Graph
+
+ANE eligible /
+assigned
+
+Max abs. error
+
+Max rel. L2
+
+Checks
+
+rmsnorm fp16
+rmsnorm fp32
+add fp16
+add fp32
+
+7/7
+0/8
+2/2
+0/3
+
+0.002362
+0.000975
+0.000000
+0.000000
+
+0.000530
+0.000283
+0.000000
+0.000000
+
+20
+20
+20
+20
+
+All 80 numerical checks pass. Intermediate fp32 excludes the tested operations from ANE eligibility, while fp16
+is eligible. The tiny graphs can still prefer the CPU. This supports a dtype explanation for the original contrast
+and agrees with Bryngelson’s documented fp16 activation constraint [Bryngelson, 2026b, table 17.1].
+The probe records operand dtypes and supported/preferred-device responses. The tested public SDK and Python
+DeviceUsage wrapper expose no reason field; unavailable reasons are recorded as null. The retained SDK header
+documents that interface.
+The earlier shape matrix and its separate numerical checks remain in the artifact as descriptive evidence for the
+recorded shapes and environment.
+
+7
+
+7
+
+Operator choice and a practical design procedure
+
+Earlier operator-mix measurements, retained in Appendix A, motivate comparing architectures at similar deployment sizes. The nearby ternary timings suggest candidates for further evaluation, rather than a statistical tie.
+Grouped-query attention reduces projection parameters for the chosen head counts; placement and latency must
+still be measured for the resulting exports.
+A practical procedure follows from the measurements. First fix the actual workload, including shape, cache behavior, and quality requirement. Enumerate and validate available telemetry channels and their units. Export
+candidate architectures under multiple encodings; check output agreement before measuring speed. Read eligibility and preferred devices separately, then bracket counted predictions with idle and compute-unit controls.
+Compare latency and byte traﬀic with an explicit inventory that includes unquantized weights. Finally, evaluate
+language quality and end-to-end generation separately before choosing a deployment.
+
+8
+
+Corrections to version 1
+
+Version 1 attributed a normalization eligibility difference to formulation and reported a constant 0.77 fraction
+of nominal weight width. We withdraw those interpretations: the normalization comparison was confounded by
+dtype, and the byte calculation used stale values and incomplete mixed-width accounting. The synchronized
+measurements here supersede the earlier byte values, whose aggregate logs lack suﬀicient per-channel provenance
+for a unique retrospective correction. Preferred-operation shares also now exclude unassigned reconstruction
+nodes. Detailed changes and artifact corrections are recorded in the repository’s revision notes.
+
+9
+
+Limitations and reproducibility
+
+The inference experiment covers one M1 session, five separately trained checkpoints, and a fixed sequence-one
+input. It establishes export agreement on that input, not equal task quality across models or performance on
+long contexts, stateful generation, cold starts, and sustained thermal workloads. The M3 evidence is a smaller
+energy-based capture. Results are specific to the recorded devices and software stacks.
+Compute plans describe compiler choices, while system-wide counters provide aggregate activity. The exclusion
+controls and idle gates strengthen attribution but cannot rule out another process active only during a measurement window. The counters do not identify physical storage formats or individual weight accesses.
+The reproduction artifact under results/2026-09-10_paper_v2_release/ contains raw measurements, numerical checks, configurations, hashes, and the sources needed to regenerate every table, figure, and the paper.
+Rebuilding requires no model weights or ANE hardware. Inference reruns require the separately retained checkpoints and the recorded Apple software stack. Commands, dependencies, and the distinction between rebuilding
+results, rerunning inference, and repeating training are documented in paper/v2/README.md and the bundle
+README.
+
+10
+
+Conclusion
+
+In the measured public Core ML deployment path, changing weight encoding accompanies a change from a
+CPU-executed model to ANE activity, supported by compiler preferences, latency, byte counters and exclusion
+controls. Explicit dtype controls and mixed-width accounting narrow two earlier interpretations. The useful result
+is a reproducible connection between exported representation and observed execution, with its limits visible in
+the measurements.
+
+8
+
+Appendix A. Earlier export timings
+The table preserves all retained sequence-one export measurements. These are best-of-loop timings and are not
+pooled with the repeated-window medians in the main experiment. The a-series changes attention/convolution
+mix; the q-series is the convolution-dominant baseline. Checkpoint configuration manifests accompany the rows.
+These timings do not establish equal task quality or a statistical tie between architectures.
+Table 7: Earlier sequence-one export timings. Package size differs
+from the accounted weight inventory; replication is weaker than in
+the main experiment.
+Export
+
+Package MB
+
+Best CPU+ANE ms
+
+Best CPU ms
+
+q50-fp16
+q50-int8
+q25-fp16
+q50-ternary
+q25-int8
+a25-dense-fp16
+a25-dense-ternary
+a25-alt-ternary
+a05-alt-ternary
+a50-alt-ternary
+a50-alt-fp16
+a05-alt-fp16
+
+102.5
+51.5
+56.0
+17.6
+28.2
+49.0
+10.0
+10.5
+3.5
+16.8
+96.0
+12.0
+
+1.903
+1.105
+1.346
+0.865
+0.765
+1.103
+0.639
+0.629
+0.331
+0.859
+1.902
+0.342
+
+2.543
+2.502
+1.349
+2.524
+1.350
+1.119
+1.116
+1.238
+0.360
+2.243
+2.330
+0.345
+
+References
+Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebrón, and Sumit Sanghai. GQA:
+Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints. arXiv:2305.13245, 2023.
+URL https://arxiv.org/abs/2305.13245.
+Alexander Amini, Anna Banaszak, Harold Benoit, Arthur Böök, Tarek Dakhran, Song Duong, Alfred Eng, Fernando Fernandes, Marc Härkönen, Anne Harrington, Ramin Hasani, Saniya Karwa, Yuri Khrustalev, Maxime
+Labonne, Mathias Lechner, Valentine Lechner, Simon Lee, Zetian Li, Noel Loo, Jacob Marks, Edoardo Mosca,
+Samuel J. Paech, Paul Pak, Rom N. Parnichkun, Alex Quach, Ryan Rogers, Daniela Rus, Nayan Saxena, Bettina Schlager, Tim Seyde, Jimmy T. H. Smith, Aditya Tadimeti, and Neehal Tumma. LFM2 Technical Report.
+arXiv:2511.23404, 2025. URL https://arxiv.org/abs/2511.23404.
+ANEMLL contributors. ANEMLL: Apple neural engine machine learning, 2026. URL https://github.com/ane
+mll/anemll. Repository accessed 10 September 2026.
+Apple. Core ml tools: Model optimization overview, 2026. URL https://apple.github.io/coremltools/docsguides/source/opt-overview.html. Accessed 10 September 2026.
+Apple Machine Learning Research. Deploying transformers on the apple neural engine, 2022. URL https:
+//machinelearning.apple.com/research/neural-engine-transformers.
+Apple Machine Learning Research. Deploying attention-based vision transformers to apple neural engine, 2024.
+URL https://machinelearning.apple.com/research/vision-transformers.
+Afsara Benazir and Felix Xiaozhu Lin. Eﬀicient Mixture-of-Experts LLM Inference with Apple Silicon NPUs.
+arXiv:2604.18788, 2026. URL https://arxiv.org/abs/2604.18788.
+Yoshua Bengio, Nicholas Léonard, and Aaron Courville. Estimating or Propagating Gradients Through Stochastic
+Neurons for Conditional Computation. arXiv:1308.3432, 2013. URL https://arxiv.org/abs/1308.3432.
+Spencer H. Bryngelson. ANEForge: Python for direct computation on the Apple Neural Engine. arXiv:2606.17090,
+2026a. URL https://arxiv.org/abs/2606.17090.
+
+9
+
+Spencer H. Bryngelson. Apple Neural Engine: Architecture, Programming, and Performance. arXiv:2606.22283,
+2026b. URL https://arxiv.org/abs/2606.22283.
+Ronen Eldan and Yuanzhi Li. TinyStories: How Small Can Language Models Be and Still Speak Coherent
+English? arXiv:2305.07759, 2023. URL https://arxiv.org/abs/2305.07759.
+Fred Hohman, Chaoqun Wang, Jinmook Lee, Jochen Görtler, Dominik Moritz, Jeffrey P Bigham, Zhile Ren,
+Cecile Foret, Qi Shan, and Xiaoyi Zhang. Talaria: Interactively Optimizing Machine Learning Models for
+Eﬀicient Inference. arXiv:2404.03085, 2024. URL https://arxiv.org/abs/2404.03085.
+hollance and contributors. Apple neural engine: Is my model using the ane?, 2026. URL https://github.com/h
+ollance/neural-engine/blob/master/docs/is-model-using-ane.md. Repository accessed 10 September 2026.
+Sravanth Kodavanti, Manjunath Arveti, Sowmya Vajrala, Srinivas Miriyala, and Vikram N R. EdgeDiT: HardwareAware Diffusion Transformers for Eﬀicient On-Device Image Generation. arXiv:2603.28405, 2026. URL https:
+//arxiv.org/abs/2603.28405.
+Ramchand Kumaresan. Orion: Characterizing and Programming Apple’s Neural Engine for LLM Training and
+Inference. arXiv:2603.06728, 2026. URL https://arxiv.org/abs/2603.06728.
+Shuming Ma, Hongyu Wang, Lingxiao Ma, Lei Wang, Wenhui Wang, Shaohan Huang, Li Dong, Ruiping Wang, Jilong Xue, and Furu Wei. The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits. arXiv:2402.17764,
+2024. URL https://arxiv.org/abs/2402.17764.
+Danfeng Qin, Chas Leichner, Manolis Delakis, Marco Fornoni, Shixin Luo, Fan Yang, Weijun Wang, Colby
+Banbury, Chengxi Ye, Berkin Akin, Vaibhav Aggarwal, Tenghui Zhu, Daniele Moro, and Andrew Howard.
+MobileNetV4 – Universal Models for the Mobile Ecosystem. arXiv:2404.10518, 2024. URL https://arxiv.org/
+abs/2404.10518.
+Noam Shazeer. GLU Variants Improve Transformer. arXiv:2002.05202, 2020. URL https://arxiv.org/abs/2002
+.05202.
+smpanaro and contributors. More ane transformers, 2026. URL https://github.com/smpanaro/more-anetransformers. Repository accessed 10 September 2026.
+Jianlin Su, Yu Lu, Shengfeng Pan, Ahmed Murtadha, Bo Wen, and Yunfeng Liu. RoFormer: Enhanced Transformer with Rotary Position Embedding. arXiv:2104.09864, 2021. URL https://arxiv.org/abs/2104.09864.
+Biao Zhang and Rico Sennrich. Root Mean Square Layer Normalization. arXiv:1910.07467, 2019. URL https:
+//arxiv.org/abs/1910.07467.
+Li Lyna Zhang, Shihao Han, Jianyu Wei, Ningxin Zheng, Ting Cao, Yuqing Yang, and Yunxin Liu. nn-Meter:
+Towards accurate latency prediction of deep-learning model inference on diverse edge devices. In Proceedings
+of MobiSys, 2021. URL https://github.com/microsoft/nn-Meter.
+
+10
+
+

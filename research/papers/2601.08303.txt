@@ -1,0 +1,2184 @@
+arXiv:2601.08303v3 [cs.CV] 6 Jul 2026
+
+SnapGen++ : Unleashing Diffusion Transformers
+for Efficient High-Fidelity Image Generation
+on Edge Devices
+Dongting Hu1,2 Aarush Gupta1 Magzhan Gabidolla1 Arpit Sahni1
+Huseyin Coskun1 Yanyu Li1 Yerlan Idelbayev1 Ahsan Mahmood1
+Aleksei Lebedev1 Dishani Lahiri1 Anujraaj Goyal1 Ju Hu1
+Mingming Gong2,3 Sergey Tulyakov1 Anil Kag1
+Snap Inc. 2 University of Melbourne 3 MBZUAI
+Project Page: https://snap-research.github.io/snapgenplusplus/
+1
+
+Model Ours-small
+Param.
+0.4B
+
+Ours-full
+1.6B
+
+SANA
+1.6B
+
+SD3-M
+2B
+
+SD3.5-L
+8.1B
+
+Flux.1-dev
+12B
+
+HiDream-I1
+
+17B
+
+A dolphin is smoking a cigarette on a beach
+
+a woman … realism with fantasy elements, … emotion over realism, …
+
+Haunted mansion made out of pink flowers
+
+Fig. 1: Top: Our text-to-image Diffusion Transformer (0.4B parameters) generates
+diverse, high-fidelity 1K images in just 1.8 s on a mobile device. All examples are
+produced by this on-device model at a resolution of approximately 10242 . Bottom:
+Visual comparison across various text-to-image models. Both our on-device (small )
+and server-side (full ) variants achieve competitive image quality.
+
+2
+
+D. Hu et al.
+Abstract. Recent advances in Diffusion Transformers (DiTs) have set
+new standards in image generation, yet their substantial computational
+and memory demands make them impractical for on-device deployment.
+In this work, we present an efficient DiT framework tailored for mobile
+and edge devices, achieving transformer-level generation quality under
+strict resource constraints. Our approach consists of three key components. First, we design a compact DiT architecture with an adaptive
+global–local sparse attention mechanism that effectively balances global
+context modeling and local detail preservation. Second, we introduce
+an elastic training framework that jointly optimizes sub-DiTs of varying
+capacities within a unified supernetwork, enabling a single model to dynamically adjust for efficient inference across different hardware. Finally,
+to produce high-fidelity and low-latency generation (e.g., 4-step) suitable
+for real-time on-device use, we introduce K-DMD (Knowledge-guided
+Distribution Matching Distillation), a stability-oriented step-distillation
+framework that extends the DMD with knowledge transfer from a fewstep teacher. Together, these contributions enable efficient, scalable, and
+high-quality diffusion models for diverse hardware deployment.
+Keywords: Diffusion Transformers · On-Device Generation · Efficiency
+
+1
+
+Introduction
+
+Image generation models [18, 37, 55, 57, 71] have made remarkable progress, enabling a broad range of creative applications. Recent advances [12, 54] show a
+clear shift toward Diffusion Transformer (DiT) architectures, with large-scale
+models such as Flux [37] and Qwen-Image [71] achieving state-of-the-art image
+quality, editing flexibility, and personalization. However, these transformer-based
+models are extremely large—often containing tens of billions of parameters—and
+typically require server-grade GPUs and custom CUDA kernels [41] for inference,
+resulting in high computational cost and strong reliance on cloud infrastructure.
+To improve accessibility, recent works such as SnapFusion [42], Mobile Diffusion [86], and SnapGen [29] demonstrate efficient on-device image generation using lightweight U-Net backbones that achieve favorable quality–efficiency tradeoffs. While these on-device models alleviate latency and cloud dependence, their
+U-Net-based architectures lag far behind recent DiT models in scalability and
+generative performance. To bridge this architectural gap, we propose an Efficient Diffusion Transformer tailored for mobile and edge deployment, achieving server-level generation quality under strict resource constraints. To address
+the quadratic complexity of attention especially at high resolutions (e.g., 1K), we
+introduce a three-stage DiT with an adaptive global–local sparse attention mechanism that effectively combines coarse-grained Key–Value (KV) Compression
+for global context modeling with fine-grained Blockwise Neighborhood Attention
+for local spatial relation modeling. By dynamically allocating attention based
+on content, the model achieves flexible computation and high representational
+fidelity, outperforming U-Net–based systems such as SnapGen [29] in generation
+quality while maintaining comparable inference speed.
+
+SnapGen++
+
+3
+
+Deploying such models on real-world devices presents another key challenge:
+hardware heterogeneity. On-device generation must satisfy strict constraints
+on computation, memory, and power across diverse platforms, from entry-level
+smartphones to flagship devices and edge servers. A single static model cannot efficiently cover this spectrum, leading to fragmented development and suboptimal
+deployment. To address this, we introduce an Elastic Training Framework
+for generative diffusion transformers that jointly optimizes sub-DiTs of varying capacities within a unified DiT supernetwork. At inference, the appropriate
+sub-network could be selected dynamically to adapt to different hardware without retraining, enabling scalable and efficient deployment across heterogeneous
+devices while maintaining consistent generation quality.
+To narrow the performance gap between large-scale and compact diffusion
+models, we adopt a two-stage distillation strategy. We first perform Knowledge
+Distillation (KD) [29] from a cloud-scale full-step teacher to transfer generative capability to the compact student model. We then apply step distillation
+for efficient few-step inference. We observe that directly applying the standard
+Distribution Matching Distillation (DMD) objective [79, 80] to compact models
+often leads to unstable optimization and visual artifacts. To address this issue,
+we incorporate additional KD supervision from a few-step teacher alongside the
+DMD objective, which we refer to as Knowledge-guided DMD (K-DMD).
+This complementary guidance stabilizes training, enabling reliable low-latency,
+high-fidelity generation for real-time on-device deployment.
+In summary, we present a unified framework for scalable on-device image
+generation with diffusion transformers, integrating architectural efficiency, elastic deployment, and knowledge-guided distillation into a cohesive system. Our
+approach bridges the long-standing gap between U-Net–based mobile diffusion
+models and large-scale DiT systems, enabling high-fidelity image generation
+across heterogeneous hardware platforms. Notably, our approach demonstrates
+that DiTs can run efficiently on edge devices, achieving 1.8s inference on an
+iPhone 16 Pro Max while generating 1024×1024 images with strong quality
+(85.2% on DPG-Bench [31] and 0.70 on GenEval [19]). By jointly addressing
+model design, deployment flexibility, and training efficacy, our work takes a substantial step toward practical, high-quality on-device generative AI.
+
+2
+
+Related Work
+
+T2I Diffusion Models. Diffusion models [25, 37, 62, 71] have become the state
+of the art in text-to-image (T2I) generation, surpassing earlier GAN-based approaches [6,20] in fidelity and diversity. Early latent diffusion models [10, 35, 38–
+40,42,55,57,58] employed U-Net backbones for iterative denoising in latent space,
+balancing image quality and memory efficiency. Recent advances replace U-Nets
+with Diffusion Transformers (DiTs) [37,54,68,71], achieving improved scalability,
+quality, and generalization [34, 47, 51, 68, 71]. However, their billion-scale parameters and high computational cost make on-device deployment impractical.
+
+4
+
+D. Hu et al.
+
+Efficient Diffusion Transformers. Recent efforts [10, 13, 41, 48, 53, 77] aim
+to improve DiT efficiency. PixArt-Σ [10] introduces key–value compression for
+4K image generation, while SANA [77] employs linear self-attention to enable
+efficient synthesis on consumer GPUs. LinFusion [48] replaces quadratic attention in Stable Diffusion [57] with Mamba-based [14,21] attention. Hybrid designs
+such as Simple Diffusion [26, 27], HourGlass-DiT [13], and U-DiTs [66] combine
+convolutional and transformer blocks in U-Net–style hierarchies. U-ViT [4] introduces long-skip connections for faster convergence, and Playgroundv3 [46]
+reduces key/value dimensions to mimic single-level U-Nets. Despite these advances, DiTs still depend on quadratic attention and large memory footprints,
+limiting efficient high-resolution (e.g., 1024×1024) generation on mobile devices.
+On-Device Generative Models. To enable on-device deployment, prior works
+have explored quantization [41,63], pruning [29,42,73,74], and knowledge distillation [29, 36] to reduce model size and latency. Early on-device systems [9, 42, 86]
+pruned and distilled U-Net architectures to generate 5122 images within seconds. SnapGen [29] demonstrated 10242 image generation with a compact U-Net,
+though with trade-offs in quality and editing flexibility. To our knowledge, no
+prior work has deployed an efficient DiT for high-fidelity on-device generation.
+Elastic Networks. Once-for-All [7] and Slimmable Networks [82] pioneered supernetworks adaptable to varying computational budgets for recognition and detection tasks. Follow-up studies [17,28,67,70] extended this idea to transformers
+and large language models. However, elastic architectures remain underexplored
+in generative models. We build our model by introducing an Elastic DiT framework that enables flexible diffusion transformer deployment across heterogeneous
+devices without retraining separate models.
+Sparse Attention. [84] and [23] propose hardware-efficient sparse attention
+designs using block- or neighborhood-based formulations optimized for GPUs.
+For video generation, [85] and [75] exploit local and spatiotemporal sparsity
+for efficient attention, while [76] introduces adaptive sparse attention with online sparsity discovery without retraining. Unlike prior these block-wise methods
+that rely on selective activation or specialised parallel kernels (incompatible with
+mobile hardware), our method explicitly accounts for both global and local context modeling, achieving a balanced representation of long-range dependencies
+and fine-grained details. Our local component introduces a unified block-wise
+neighborhood formulation and is tailored for standard on-device deployment.
+Step Distillation. Step distillation accelerates diffusion inference by compressing multi-step sampling into a few denoising iterations [3, 43, 59, 61, 78, 79]. Progressive Distillation [50,59] first showed that student models can learn from intermediate teacher trajectories, while Consistency Models [11,61,69] enhance stability by enforcing cross-step prediction consistency. Adversarial Distillation [43,78]
+introduces GAN-style objectives for few-step, high-fidelity synthesis. Distribution Matching Distillation (DMD) [79, 80] aligns teacher–student noise distributions for improved perceptual quality, and has been widely adopted due to its
+simplicity and effectiveness [3, 33, 81].
+
+SnapGen++
+
+3
+
+5
+
+Method
+
+We introduce an efficient Diffusion Transformer (DiT) architecture, an elastic
+training framework, and a multi-stage distillation pipeline. Together, these components enable efficient high-fidelity image generation on edge devices.
+xt
+<latexit sha1_base64="nV8S5fEOaXU+/an5suun/YIlMhE=">AAAB6nicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGi/YA2lM120y7dbMLuRCyhP8GLB0W8+ou8+W/ctjlo64OBx3szzMwLEikMuu63s7K6tr6xWdgqbu/s7u2XDg6bJk414w0Wy1i3A2q4FIo3UKDk7URzGgWSt4LRzdRvPXJtRKwecJxwP6IDJULBKFrp/qmHvVLZrbgzkGXi5aQMOeq90le3H7M04gqZpMZ0PDdBP6MaBZN8UuymhieUjeiAdyxVNOLGz2anTsipVfokjLUthWSm/p7IaGTMOApsZ0RxaBa9qfif10kxvPIzoZIUuWLzRWEqCcZk+jfpC80ZyrEllGlhbyVsSDVlaNMp2hC8xZeXSfO84lUr1buLcu06j6MAx3ACZ+DBJdTgFurQAAYDeIZXeHOk8+K8Ox/z1hUnnzmCP3A+fwB0zo3u</latexit>
+
+h
+<latexit sha1_base64="6IEFCPMXj6hqrcGCpWbRrBoFopw=">AAAB6HicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rEF+wFtKJvtpF272YTdjVBCf4EXD4p49Sd589+4bXPQ1gcDj/dmmJkXJIJr47rfztr6xubWdmGnuLu3f3BYOjpu6ThVDJssFrHqBFSj4BKbhhuBnUQhjQKB7WB8N/PbT6g0j+WDmSToR3QoecgZNVZqjPqlsltx5yCrxMtJGXLU+6Wv3iBmaYTSMEG17npuYvyMKsOZwGmxl2pMKBvTIXYtlTRC7WfzQ6fk3CoDEsbKljRkrv6eyGik9SQKbGdEzUgvezPxP6+bmvDGz7hMUoOSLRaFqSAmJrOvyYArZEZMLKFMcXsrYSOqKDM2m6INwVt+eZW0LitetVJtXJVrt3kcBTiFM7gAD66hBvdQhyYwQHiGV3hzHp0X5935WLSuOfnMCfyB8/kD0YuM9w==</latexit>
+
+Patchify
+LN
+Scale, Shift
+
+DiT w/ ASSA
+×6
+
+SA
+
+ASSA
+
+Downsample
+
+Scale
+Middle
+Blocks
+
+DiT
+w/ SA
+×20
+
+Upsample
+
+Up
+Blocks
+
+DiT w/ ASSA
+×10
+
+Linear
+
+⨁
+
+GQA Linear
+
+k
+
+v
+
+LayerNorm
+
+LayerNorm
+
+LayerNorm
+
+RoPE
+
+RoPE
+
+<latexit sha1_base64="NsjKO6FvOGDmdJJbvTvwmNzF414=">AAAB6HicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rEF+wFtKJvtpF272YTdjVBCf4EXD4p49Sd589+4bXPQ1gcDj/dmmJkXJIJr47rfztr6xubWdmGnuLu3f3BYOjpu6ThVDJssFrHqBFSj4BKbhhuBnUQhjQKB7WB8N/PbT6g0j+WDmSToR3QoecgZNVZqjPulsltx5yCrxMtJGXLU+6Wv3iBmaYTSMEG17npuYvyMKsOZwGmxl2pMKBvTIXYtlTRC7WfzQ6fk3CoDEsbKljRkrv6eyGik9SQKbGdEzUgvezPxP6+bmvDGz7hMUoOSLRaFqSAmJrOvyYArZEZMLKFMcXsrYSOqKDM2m6INwVt+eZW0LitetVJtXJVrt3kcBTiFM7gAD66hBvdQhyYwQHiGV3hzHp0X5935WLSuOfnMCfyB8/kD1heM+g==</latexit>
+
+<latexit sha1_base64="fflT8DIRgZ1NzRM/p9XN3nEVhs4=">AAAB6HicbVDLTgJBEOzFF+IL9ehlIjHxRHaNQY9ELx4hkUcCGzI79MLI7Ow6M2tCCF/gxYPGePWTvPk3DrAHBSvppFLVne6uIBFcG9f9dnJr6xubW/ntws7u3v5B8fCoqeNUMWywWMSqHVCNgktsGG4EthOFNAoEtoLR7cxvPaHSPJb3ZpygH9GB5CFn1Fip/tgrltyyOwdZJV5GSpCh1it+dfsxSyOUhgmqdcdzE+NPqDKcCZwWuqnGhLIRHWDHUkkj1P5kfuiUnFmlT8JY2ZKGzNXfExMaaT2OAtsZUTPUy95M/M/rpCa89idcJqlByRaLwlQQE5PZ16TPFTIjxpZQpri9lbAhVZQZm03BhuAtv7xKmhdlr1Ku1C9L1ZssjjycwCmcgwdXUIU7qEEDGCA8wyu8OQ/Oi/PufCxac042cwx/4Hz+AN8vjQA=</latexit>
+
+Linear,
+Sigmoid
+
+<latexit sha1_base64="q1HaZbYry+LxnhTjsJoSeYOQa28=">AAAB6HicbVDLTgJBEOzFF+IL9ehlIjHxRHaNQY9ELx4hkUcCGzI7NDAyO7uZmSUhG77AiweN8eonefNvHGAPClbSSaWqO91dQSy4Nq777eQ2Nre2d/K7hb39g8Oj4vFJU0eJYthgkYhUO6AaBZfYMNwIbMcKaRgIbAXj+7nfmqDSPJKPZhqjH9Kh5APOqLFSfdIrltyyuwBZJ15GSpCh1it+dfsRS0KUhgmqdcdzY+OnVBnOBM4K3URjTNmYDrFjqaQhaj9dHDojF1bpk0GkbElDFurviZSGWk/DwHaG1Iz0qjcX//M6iRnc+imXcWJQsuWiQSKIicj8a9LnCpkRU0soU9zeStiIKsqMzaZgQ/BWX14nzauyVylX6tel6l0WRx7O4BwuwYMbqMID1KABDBCe4RXenCfnxXl3PpatOSebOYU/cD5/AObDjQU=</latexit>
+
+×8
+
+CA
+
+⨁
+LN
+Scale, Shift
+
+Text
+Embed
+
+Global
+
+q
+<latexit sha1_base64="fflT8DIRgZ1NzRM/p9XN3nEVhs4=">AAAB6HicbVDLTgJBEOzFF+IL9ehlIjHxRHaNQY9ELx4hkUcCGzI79MLI7Ow6M2tCCF/gxYPGePWTvPk3DrAHBSvppFLVne6uIBFcG9f9dnJr6xubW/ntws7u3v5B8fCoqeNUMWywWMSqHVCNgktsGG4EthOFNAoEtoLR7cxvPaHSPJb3ZpygH9GB5CFn1Fip/tgrltyyOwdZJV5GSpCh1it+dfsxSyOUhgmqdcdzE+NPqDKcCZwWuqnGhLIRHWDHUkkj1P5kfuiUnFmlT8JY2ZKGzNXfExMaaT2OAtsZUTPUy95M/M/rpCa89idcJqlByRaLwlQQE5PZ16TPFTIjxpZQpri9lbAhVZQZm03BhuAtv7xKmhdlr1Ku1C9L1ZssjjycwCmcgwdXUIU7qEEDGCA8wyu8OQ/Oi/PufCxac042cwx/4Hz+AN8vjQA=</latexit>
+
+KV Compression
+
+kc
+<latexit sha1_base64="pYOwzFreuMdrpbpDqpQq7I9kXSM=">AAAB6nicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGi/YA2ls120i7dbMLuRiihP8GLB0W8+ou8+W/ctjlo64OBx3szzMwLEsG1cd1vZ2V1bX1js7BV3N7Z3dsvHRw2dZwqhg0Wi1i1A6pRcIkNw43AdqKQRoHAVjC6mfqtJ1Sax/LBjBP0IzqQPOSMGivdjx5Zr1R2K+4MZJl4OSlDjnqv9NXtxyyNUBomqNYdz02Mn1FlOBM4KXZTjQllIzrAjqWSRqj9bHbqhJxapU/CWNmShszU3xMZjbQeR4HtjKgZ6kVvKv7ndVITXvkZl0lqULL5ojAVxMRk+jfpc4XMiLEllClubyVsSBVlxqZTtCF4iy8vk+Z5xatWqncX5dp1HkcBjuEEzsCDS6jBLdShAQwG8Ayv8OYI58V5dz7mrStOPnMEf+B8/gBFt43P</latexit>
+
+Local
+
+vc
+<latexit sha1_base64="w71gGGqNFs4ppEPiNJc/6ZvbBys=">AAAB6nicbVDLTgJBEOzFF+IL9ehlIjHxRHaNQY9ELx4xyiOBlcwOvTBhdnYzM0tCCJ/gxYPGePWLvPk3DrAHBSvppFLVne6uIBFcG9f9dnJr6xubW/ntws7u3v5B8fCooeNUMayzWMSqFVCNgkusG24EthKFNAoENoPh7cxvjlBpHstHM07Qj2hf8pAzaqz0MHpi3WLJLbtzkFXiZaQEGWrd4lenF7M0QmmYoFq3PTcx/oQqw5nAaaGTakwoG9I+ti2VNELtT+anTsmZVXokjJUtachc/T0xoZHW4yiwnRE1A73szcT/vHZqwmt/wmWSGpRssShMBTExmf1NelwhM2JsCWWK21sJG1BFmbHpFGwI3vLLq6RxUfYq5cr9Zal6k8WRhxM4hXPw4AqqcAc1qAODPjzDK7w5wnlx3p2PRWvOyWaO4Q+czx9WeY3a</latexit>
+
+Grouped Query Attn
+
+FFN
+
+Scale
+
+q
+<latexit sha1_base64="fflT8DIRgZ1NzRM/p9XN3nEVhs4=">AAAB6HicbVDLTgJBEOzFF+IL9ehlIjHxRHaNQY9ELx4hkUcCGzI79MLI7Ow6M2tCCF/gxYPGePWTvPk3DrAHBSvppFLVne6uIBFcG9f9dnJr6xubW/ntws7u3v5B8fCoqeNUMWywWMSqHVCNgktsGG4EthOFNAoEtoLR7cxvPaHSPJb3ZpygH9GB5CFn1Fip/tgrltyyOwdZJV5GSpCh1it+dfsxSyOUhgmqdcdzE+NPqDKcCZwWuqnGhLIRHWDHUkkj1P5kfuiUnFmlT8JY2ZKGzNXfExMaaT2OAtsZUTPUy95M/M/rpCa89idcJqlByRaLwlQQE5PZ16TPFTIjxpZQpri9lbAhVZQZm03BhuAtv7xKmhdlr1Ku1C9L1ZssjjycwCmcgwdXUIU7qEEDGCA8wyu8OQ/Oi/PufCxac042cwx/4Hz+AN8vjQA=</latexit>
+
+v
+<latexit sha1_base64="q1HaZbYry+LxnhTjsJoSeYOQa28=">AAAB6HicbVDLTgJBEOzFF+IL9ehlIjHxRHaNQY9ELx4hkUcCGzI7NDAyO7uZmSUhG77AiweN8eonefNvHGAPClbSSaWqO91dQSy4Nq777eQ2Nre2d/K7hb39g8Oj4vFJU0eJYthgkYhUO6AaBZfYMNwIbMcKaRgIbAXj+7nfmqDSPJKPZhqjH9Kh5APOqLFSfdIrltyyuwBZJ15GSpCh1it+dfsRS0KUhgmqdcdzY+OnVBnOBM4K3URjTNmYDrFjqaQhaj9dHDojF1bpk0GkbElDFurviZSGWk/DwHaG1Iz0qjcX//M6iRnc+imXcWJQsuWiQSKIicj8a9LnCpkRU0soU9zeStiIKsqMzaZgQ/BWX14nzauyVylX6tel6l0WRx7O4BwuwYMbqMID1KABDBCe4RXenCfnxXl3PpatOSebOYU/cD5/AObDjQU=</latexit>
+
+k
+<latexit sha1_base64="NsjKO6FvOGDmdJJbvTvwmNzF414=">AAAB6HicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rEF+wFtKJvtpF272YTdjVBCf4EXD4p49Sd589+4bXPQ1gcDj/dmmJkXJIJr47rfztr6xubWdmGnuLu3f3BYOjpu6ThVDJssFrHqBFSj4BKbhhuBnUQhjQKB7WB8N/PbT6g0j+WDmSToR3QoecgZNVZqjPulsltx5yCrxMtJGXLU+6Wv3iBmaYTSMEG17npuYvyMKsOZwGmxl2pMKBvTIXYtlTRC7WfzQ6fk3CoDEsbKljRkrv6eyGik9SQKbGdEzUgvezPxP6+bmvDGz7hMUoOSLRaFqSAmJrOvyYArZEZMLKFMcXsrYSOqKDM2m6INwVt+eZW0LitetVJtXJVrt3kcBTiFM7gAD66hBvdQhyYwQHiGV3hzHp0X5935WLSuOfnMCfyB8/kD1heM+g==</latexit>
+
+Blockwise Neighborhood Attn
+
+hlocal
+
+hglobal
+
+<latexit sha1_base64="3AXm4pr5hsWupxf/j3z8sK3U3cg=">AAAB9XicbVDLTgJBEOzFF+IL9ehlIzHxRHaNQY9ELx4xkUcCK5kdBpgwO7OZ6VXJhv/w4kFjvPov3vwbB9iDgpV0UqnqTndXGAtu0PO+ndzK6tr6Rn6zsLW9s7tX3D9oGJVoyupUCaVbITFMcMnqyFGwVqwZiULBmuHoeuo3H5g2XMk7HMcsiMhA8j6nBK10P+x2kD1hKhQlYtItlryyN4O7TPyMlCBDrVv86vQUTSImkQpiTNv3YgxSopFTwSaFTmJYTOiIDFjbUkkiZoJ0dvXEPbFKz+0rbUuiO1N/T6QkMmYchbYzIjg0i95U/M9rJ9i/DFIu4wSZpPNF/US4qNxpBG6Pa0ZRjC0hVHN7q0uHRBOKNqiCDcFffHmZNM7KfqVcuT0vVa+yOPJwBMdwCj5cQBVuoAZ1oKDhGV7hzXl0Xpx352PemnOymUP4A+fzBzKukvw=</latexit>
+
+<latexit sha1_base64="iOQpJbt3Q3hT7zVl0WUttK880Ao=">AAAB+HicbVBNSwMxEM3Wr1o/uurRS7AInsquSPVY9OKxgv2AdlmyadqGZpMlmRXr0l/ixYMiXv0p3vw3pu0etPXBwOO9GWbmRYngBjzv2ymsrW9sbhW3Szu7e/tl9+CwZVSqKWtSJZTuRMQwwSVrAgfBOolmJI4Ea0fjm5nffmDacCXvYZKwICZDyQecErBS6JZHYQ/YI2RDoSIipqFb8areHHiV+DmpoByN0P3q9RVNYyaBCmJM1/cSCDKigVPBpqVealhC6JgMWddSSWJmgmx++BSfWqWPB0rbkoDn6u+JjMTGTOLIdsYERmbZm4n/ed0UBldBxmWSApN0sWiQCgwKz1LAfa4ZBTGxhFDN7a2YjogmFGxWJRuCv/zyKmmdV/1atXZ3Ualf53EU0TE6QWfIR5eojm5RAzURRSl6Rq/ozXlyXpx352PRWnDymSP0B87nD2/Sk50=</latexit>
+
+⨁
+Unpatchify
+
+GQA Linear
+
+q
+
+Time
+
+MLP
+
+Down
+Blocks
+
+Per-Head Interpolate
+DiT Block
+
+h→
+<latexit sha1_base64="8C5LtdwbQnXoem2tqQTMjxakM2Y=">AAAB73icbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGC/YA2ls120i7dTeLuRiihf8KLB0W8+ne8+W/ctjlo64OBx3szzMwLEsG1cd1vZ2V1bX1js7BV3N7Z3dsvHRw2dZwqhg0Wi1i1A6pR8AgbhhuB7UQhlYHAVjC6mfqtJ1Sax9G9GSfoSzqIeMgZNVZqDx+6ieISe6WyW3FnIMvEy0kZctR7pa9uP2apxMgwQbXueG5i/Iwqw5nASbGbakwoG9EBdiyNqETtZ7N7J+TUKn0SxspWZMhM/T2RUan1WAa2U1Iz1IveVPzP66QmvPIzHiWpwYjNF4WpICYm0+dJnytkRowtoUxxeythQ6ooMzaiog3BW3x5mTTPK161Ur27KNeu8zgKcAwncAYeXEINbqEODWAg4Ble4c15dF6cd+dj3rri5DNH8AfO5w8tVJAU</latexit>
+
+v̂t
+<latexit sha1_base64="HZEF95+9FmA3RFccSNfllhmUyOE=">AAAB8HicbVBNS8NAEJ3Ur1q/qh69BIvgqSQi1WPRi8cKtlbaUDbbTbt0dxN2J4US+iu8eFDEqz/Hm//GbZuDtj4YeLw3w8y8MBHcoOd9O4W19Y3NreJ2aWd3b/+gfHjUMnGqKWvSWMS6HRLDBFesiRwFayeaERkK9hiObmf+45hpw2P1gJOEBZIMFI84JWilp+6QYDae9rBXrnhVbw53lfg5qUCORq/81e3HNJVMIRXEmI7vJRhkRCOngk1L3dSwhNARGbCOpYpIZoJsfvDUPbNK341ibUuhO1d/T2REGjORoe2UBIdm2ZuJ/3mdFKPrIOMqSZEpulgUpcLF2J197/a5ZhTFxBJCNbe3unRINKFoMyrZEPzll1dJ66Lq16q1+8tK/SaPowgncArn4MMV1OEOGtAEChKe4RXeHO28OO/Ox6K14OQzx/AHzucPQP2QuQ==</latexit>
+
+(a) Three-Stage Transformer
+
+(b) Adaptive Sparse Self-Attention (ASSA)
+
+Fig. 2: Efficient DiT Overview. Left: Our model consists of three stages: Down,
+Middle and Up. Down and Up blocks operate on high-resolution latent while using our
+novel Adaptive Sparse Self-Attention (ASSA) layers. Middle blocks operate at latents
+downsampled by 2×2 window and use standard Self-Attention (SA) layers. Other layers
+in the blocks are Cross-Attention (CA) for modulating with input text conditioning and
+Feed-Forward (FFN) layer. Right: Our ASSA layer consists of two parallel attention
+processing branches: (i) coarse-grained key-value compression for overall structure, and
+(ii) fine-grained blockwise neighborhood attention features. Finally, the two features
+are dynamically weighted per head through an input-dependent weighting function.
+
+3.1
+
+Efficient DiT Architecture
+
+Unlike U-Net baselines (e.g., SnapGen [29]) that save computation by removing
+Self-Attention in early stages, DiTs depend on attention throughout the network,
+necessitating a different strategy. We develop the efficient DiT through a series
+of key architectural design ablations. All variants are trained on the ImageNet1K [16] for conditional image generation at 256 × 256 resolution and evaluated
+using the validation loss (Val Loss) following the protocol of [68]. This metric
+shows stronger correlation with perceptual quality and human preference than
+conventional metrics like FID [24], particularly under architectural variations,
+aligned with the findings in [18]. Model efficiency is measured by parameter
+count and inference latency on iPhone 16 Pro Max. For consistency, all models
+employ the Flux VAE [37] and the CLIP-L [56] text encoder, and are trained for
+200K iterations using the flow-matching [45, 49]. As a reference, we implement
+the SnapGen [29] (Fig. 3, rightmost column) as our baseline, which achieves a
+latency of 274 ms and a Val Loss of 0.5131.
+
+Param. (M) / Latency (ms)
+
+6
+
+D. Hu et al.
+
+800
+700
+600
+500
+400
+300
+200
+100
+0
+
+(truncated)
+
+Param. (M)
+
+2,000
+
+5130
+
+5130
+
+5131
+
+550
+406
+
+429
+
+408
+293
+
+(A) Baseline
+Architecture
+
+Val Loss (×10 4 )
+
+5090
+
+5060
+
+424
+
+Latency (ms)
+
+(B) Three-Stage
+Transformer
+
+(C) ASSA at
+High-Resolution
+
+360
+
+372
+274
+
+(D) Additional
+Enhancements
+
+SnapGen (U-Net)
+
+Fig. 3: Efficient DiT Ablations. We plot the validation loss and model footprint
+(parameters & latency on iPhone 16 Pro Max) for various stages in our ablations.
+Using a baseline DiT yields extremely high latency. Our multi-stage design with ASSA
+layers and additional enhancements yields an Efficient DiT with comparable latency
+and better performance than the state-of-the-art on-device model SnapGen [29].
+
+(A) Baseline Architecture. Our design builds on the PixArt-α [12] DiT backbone, chosen for its strong balance between parameter efficiency and computational cost. To adapt it for edge deployment, we incorporate multi-query attention (MQA) [60] and reduce the feed-forward network (FFN) expansion ratio to
+three, yielding a compact 424M-parameter DiT. This baseline attains a validation loss of 0.506 with an inference latency of 2000 ms (Fig. 3, first column).
+Computation Analysis. The main computational bottleneck arises from SelfAttention (SA) at high resolutions. For a 10242 image, the VAE encoder yields
+a 1282 latent map. After patchification, this corresponds to 642 tokens (4096 in
+total), substantially increasing SA cost and often causing out-of-memory (OOM)
+errors on edge hardware. To address this, we introduce below macro- and microlevel modifications to improve efficiency while preserving generation fidelity.
+(B) Three-Stage Diffusion Transformer. Inspired by recent efficient multistage architectures [13, 66], we extend the baseline into a three-stage design
+(Fig. 2 (a), left). The three stages are denoted as Down, Middle, and Up. A
+single downsample layer is applied after the down stage and an upsample layer
+before the up stage, producing a compact latent representation of 1024 tokens
+(32 × 32) in the middle stage (bottleneck). Half of the transformer layers are
+assigned to the middle, while the remaining layers are divided between the down
+and up—with slightly more layers in the up blocks, inspired by the finding of
+SiD2 [27]. This design cuts latency from 2000 ms to 550 ms, while increasing the
+validation loss to 0.513 (Fig. 3, second column).
+(C) Adaptive Sparse Self-Attention (ASSA) at High-Resolution Stages.
+Although the three-stage design reduces the overall computational cost, the primary bottleneck remains in the SA operations in the down and up blocks. To
+alleviate this, we introduce an Adaptive Sparse Self-Attention (ASSA) (Fig. 2
+(b)) that replaces full SA over 4096 tokens with two complementary components:
+(i) Global Attention. We apply Key-Value (KV) compression by performing a 2×2 convolution with stride 2 on the k and v feature maps. Given the key
+
+SnapGen++
+
+7
+
+and value tensors k, v ∈ RH×W ×d , we compute the compressed tensors
+  k^c = \mathrm {Conv}_{2\times 2,\,s=2}(k), \quad v^c = \mathrm {Conv}_{2\times 2,\,s=2}(v), 
+H
+
+(1)
+
+W
+
+resulting in k c , v c ∈ R 2 × 2 ×d . This reduces the key/value token length by a
+factor of four, enabling each query to attend to a compressed global context
+with substantially lower memory and computational overhead.
+(ii) Local Attention. To preserve fine-grained spatial details, we introduce
+Blockwise Neighborhood Attention (BNA), a structured local attention mechanism tailored for mobile-efficient computation. As shown in Fig. 4(a), naive
+neighborhood attention [22] restricts each token to attending only to its spatial
+neighbors within a fixed window (e.g., 3×3), analogous to a convolutional receptive field. When visualized in the attention matrix, this local interaction pattern
+forms a band-diagonal structure, as shown in Fig. 4(b). While such localized
+attention is more efficient than full self-attention, it is not natively supported on
+mobile hardware and still incurs nontrivial overhead due to its fine-grained pertoken operations. To better align with mobile hardware, we first adopt a blockwise formulation, where the token grid is divided into B (a hyperparameter)
+non-overlapping spatial blocks. Specifically, the query, key, and value matrices
+q, k, v ∈ R(HW )×d are partitioned along the sequence dimension into B blocks:
+  q = [q_1; \dots ; q_B], k = [k_1; \dots ; k_B], v = [v_1; \dots ; v_B], 
+
+(2)
+
+where each block qb , kb , vb ∈ RNb ×d and block size Nb = HW/B. Rather than
+restricting attention strictly within each block or dynamically activating certain blocks [76, 84], we introduce a unified neighborhood formulation: for each
+query block qb , attention is computed over a neighboring set of key–value blocks
+Nr (b) = { b − r, . . . , b, . . . , b + r }, where r denotes the block neighborhood radius
+(bandwidth). The resulting Blockwise Neighborhood Attention is defined as
+  A_b = \operatorname {Softmax}\!\left ( \frac {q_b [k_{\mathcal {N}_r(b)}]^{\top }}{\sqrt {d}} \right ) [v_{\mathcal {N}_r(b)}], \quad b = 1, \dots , B, 
+
+(3)
+
+where [kNr (b) ] and [vNr (b) ] represent the concatenation of key and value blocks
+within the neighborhood Nr (b). As illustrated in Fig. 4(c), this formulation recovers token-level locality and can extend the effective receptive field beyond a
+fixed window, with complexity O(N 2 /B). Compared to per-token neighborhood
+attention, which incurs irregular memory access and high overhead on mobile devices, the blockwise neighborhood formulation leverages contiguous token chunks
+for efficient batched computations and improved hardware utilization. Different
+choices of block number B and neighborhood radius r allow flexible control of
+the token-level receptive field (see supplementary material for details).
+The final attention score is a linear interpolation between global attention and
+local attention, conditional on the input hidden states. This novel sparse attention design substantially reduces the overall attention overhead while preserving
+generation quality. As shown in Fig. 3 (third column), our sparse attention model
+achieves a latency of 293 ms without loss of generation quality (val loss of 0.513 ).
+
+8
+
+D. Hu et al.
+
+(a) Neighborhood Attention
+with 3 neighbors
+
+Key/Value Tokens
+
+Query Tokens
+
+Query Tokens
+
+Key/Value Tokens
+
+(b) Self Attention Mask
+with 3 neighbors
+
+(c) Blockwise Neighborhood Attention
+with 8 blocks
+
+Fig. 4: Illustration of Blockwise Neighborhood Attention. (a) Naive Neighborhood Attention, where each query attends to its local window of 3 neighboring
+tokens. (b) Corresponding self-attention mask showing the limited receptive field for
+each query. (c) Blockwise Neighborhood Attention extends this concept by grouping
+tokens into 8 non-overlapping local blocks and attending to neighboring blocks, enabling sparse computation while preserving token-level locality.
+
+(D) Additional Enhancements. We further apply the following refinements:
+– Dense long-range skip connections: Following [5], we add dense skip
+connections in the middle stage to increase the capacity of the bottleneck.
+– Grouped Query Attention (GQA): We employ GQA [2] by increasing
+the number of key/value heads to eight, improving multi-head diversity and
+reducing query–key bottlenecks with minimal parameter overhead.
+– Expanded FFN capacity: The FFN expansion ratio increases to four in
+down and up stages, improving representational capacity without incurring
+significant additional computational cost.
+– Layer redistribution: Four transformer layers are reassigned from the middle stage—two each to the down and up—to achieve a more balanced depth
+and better information hierarchy. Thanks to the efficiency of the proposed
+ASSA, this adjustment incurs only a modest computational overhead.
+As shown in Fig. 3 (fourth column), this configuration achieves a latency
+of 360 ms and a validation loss of 0.509, offering a strong trade-off between
+efficiency and accuracy. With all components combined, our efficient DiT architecture attains conv-level latency while surpassing it in both visual quality and
+scalability in image generation, outperforming SnapGen [29] by a large margin
+in validation loss. Some qualitative results are in the supplementary material.
+3.2
+
+Elastic DiT Framework
+
+Recent works such as Matformer [17] and Gemma-3n [64] demonstrate the importance of building unified yet adaptable LLM architectures that can be deployed efficiently across heterogeneous platforms (e.g., high-end smartphones,
+low-power devices, and server-side environments). Motivated by this, we design
+an Elastic DiT framework that enables a single diffusion transformer to flexibly
+scale its capacity according to available computational resources.
+
+SnapGen++
+
+Ldi!
+
+9
+
+<latexit sha1_base64="wDpYX8+P5VfNsdymvotQqnLlWhY=">AAACKXicbVC7TsMwFHXKq4RXgLFLRIXEUFUJQoWxgoWBoUj0IbVR5DhOa9VxIttBqqIMfA0DC3wKG7DyEaw4aQZoeyRL5557r+7x8WJKhLSsT62ytr6xuVXd1nd29/YPjMOjnogSjnAXRTTiAw8KTAnDXUkkxYOYYxh6FPe96U3e7z9iLkjEHuQsxk4Ix4wEBEGpJNeojUIoJwjS9C5z06LgYeqTIMgy16hbTauAuUzsktRBiY5r/Iz8CCUhZhJRKMTQtmLppJBLgijO9FEicAzRFI7xUFEGQyyctPhEZp4qxTeDiKvHpFmofzdSGAoxCz01mbsUi71cXNUbJjK4clLC4kRihuaHgoSaMjLzREyfcIwknSkCESfKq4kmkEMkVW6rrjRKJw0EGcI003WVlL2YyzLpnTftVrN1f1FvX5eZVUENnIAzYINL0Aa3oAO6AIEn8AxewZv2or1rH9rXfLSilTvH4B+071/7KqgP</latexit>
+
+Super
+Network
+
+½ hidden dim
+
+Few-Step
+Teacher
+
+<latexit sha1_base64="f4/mAkeiU9FGIND0ZGbSTxrJ0Gw=">AAACIHicbVDLSgNBEJyNrxhfUY9eBoMQIYRdkegx6MWjgtFAEpbZSScZMju7zPSKYcmvePCin+JNPOqPeHUS96BJChqKqm66qCCWwqDrfjq5peWV1bX8emFjc2t7p7i7d2eiRHNo8EhGuhkwA1IoaKBACc1YAwsDCffB8HLi3z+ANiJStziKoROyvhI9wRlayS/uPfhp+3YAyMblRx8rFI/9YsmtulPQeeJlpEQyXPvF73Y34kkICrlkxrQ8N8ZOyjQKLmFcaCcGYsaHrA8tSxULwXTSafYxPbJKl/YibUchnap/L1IWGjMKA7sZMhyYWW8iLvJaCfbOO6lQcYKg+O+jXiIpRnRSBO0KDRzlyBLGtbBZKR8wzTjauhZ9qWRJKpwpDnJcKNimvNle5sndSdWrVWs3p6X6RdZZnhyQQ1ImHjkjdXJFrkmDcPJInsgLeXWenTfn3fn4Xc052c0++Qfn6wdgn6Lp</latexit>
+
+v! (xt , t)
+
+<latexit sha1_base64="JiQP/pQpbYzc1qzyb88SgNelZzo=">AAACJHicbVA9SwNBFNzzM8avqGBjsxiECCHciUTLoI1lBKNCEo+9zYtZsrd37L4Tw5k/Y2GjP8VOLGz8G7ZukivUOPBgmHmPN0wQS2HQdT+cmdm5+YXF3FJ+eWV1bb2wsXlpokRzaPBIRvo6YAakUNBAgRKuYw0sDCRcBf3TkX91B9qISF3gIIZ2yG6V6ArO0Ep+YfvOT1v34qYVaxHCsHTvY5nivl8ouhV3DDpNvIwUSYa6X/hqdSKehKCQS2ZM03NjbKdMo+AShvlWYiBmvM9uoWmpYiGYdjrOP6R7VunQbqTtKKRj9edFykJjBmFgN0OGPfPXG4n/ec0Eu8ftVKg4QVB88qibSIoRHZVBO0IDRzmwhHEtbFbKe0wzjray/76UsyRlzhQHOcznbVPe316myeVBxatWqueHxdpJ1lmO7JBdUiIeOSI1ckbqpEE4eSCP5Jm8OE/Oq/PmvE9WZ5zsZov8gvP5DQLRpNM=</latexit>
+
+vω→ (xt , t)
+
+fω →
+<latexit sha1_base64="sBia1kBtbIFt0+JUB3UjI9PRQVg=">AAACGnicbVDLSsNAFJ3UV42vqks3wSK4KCURqS6LblxWsA9o0jKZ3rRDJ5MwMxFLyH+4cKOf4k7cuvFL3Dpts9C2By4czrmXezh+zKhUtv1tFNbWNza3itvmzu7e/kHp8Kglo0QQaJKIRaLjYwmMcmgqqhh0YgE49Bm0/fHt1G8/gpA04g9qEoMX4iGnASVYaakX9FP3ifbcWNAQsn6pbFftGaxl4uSkjHI0+qUfdxCRJASuCMNSdh07Vl6KhaKEQWa6iYQYkzEeQldTjkOQXjpLnVlnWhlYQST0cGXN1L8XKQ6lnIS+3gyxGslFbyqu8rqJCq69lPI4UcDJ/FGQMEtF1rQCa0AFEMUmmmAiqM5qkREWmChd1KovlTxJhWBOgGWmqZtyFntZJq2LqlOr1u4vy/WbvLMiOkGn6Bw56ArV0R1qoCYiSKBn9IrejBfj3fgwPuerBSO/OUb/YHz9Ah4voeY=</latexit>
+
+Lfeat
+
+Lout
+
+<latexit sha1_base64="RAEIjOXmUAgFzA5DVz0uFsLOqj4=">AAACKXicbVA9SwNBEN3zM8avqGWawyBYhHAnEi2DNhYWEcwHJCHMbeaSxb29Y3dPCMcV/hoLG/0pdmrrj7B1k1yhSR4svHkzw7x9XsSZ0o7zaa2srq1vbOa28ts7u3v7hYPDpgpjSbFBQx7KtgcKORPY0ExzbEcSIfA4tryH60m/9YhSsVDc63GEvQCGgvmMgjZSv1DsBqBHFHhym/aTaSGDxEfQadovlJyKM4W9SNyMlEiGer/w0x2ENA5QaMpBqY7rRLqXgNSMckzz3VhhBPQBhtgxVECAqpdMP5HaJ0YZ2H4ozRPanqp/NxIIlBoHnpmcuFTzvYm4rNeJtX/ZS5iIYo2Czg75Mbd1aE8SsQdMItV8bAhQyYxXm45AAtUmt2VXypmTMgVBkaf5vEnKnc9lkTTPKm61Ur07L9WussxypEiOySlxyQWpkRtSJw1CyRN5Jq/kzXqx3q0P62s2umJlO0fkH6zvXwbfqBY=</latexit>
+
+Ldist !
+→v !
+<latexit sha1_base64="HjxOhaGt5omIbeE5msi8zsT0udc=">AAACKXicbVC7TsMwFHXKq4RXgLFLRIXEUFUJQoWxgoWBoUj0IbVR5DhOa9VxIttBqqIMfA0DC3wKG7DyEaw4aQZoeyRL5557r8718WJKhLSsT62ytr6xuVXd1nd29/YPjMOjnogSjnAXRTTiAw8KTAnDXUkkxYOYYxh6FPe96U3e7z9iLkjEHuQsxk4Ix4wEBEGpJNeojUIoJwjS9C5z06LgYeor4yxzjbrVtAqYy8QuSR2U6LjGz8iPUBJiJhGFQgxtK5ZOCrkkiOJMHyUCxxBN4RgPFWUwxMJJi09k5qlSfDOIuHpMmoX6dyOFoRCz0FOT+ZVisZeLq3rDRAZXTkpYnEjM0NwoSKgpIzNPxPQJx0jSmSIQcaJuNdEEcoikym2VS6O8pIEgQ5hmuq6SshdzWSa986bdarbuL+rt6zKzKqiBE3AGbHAJ2uAWdEAXIPAEnsEreNNetHftQ/uaj1a0cucY/IP2/QsoT6gq</latexit>
+
+<latexit sha1_base64="Ia4O0HqSm8mA4gWgSE2MYYaD9Pk=">AAACKHicbZBNS8NAEIY3flu/ot70slgED6UkItWj6MVjBWuFppTJdtou3WzC7qZQQsBf48GL/hRv0qt/wqvbNge/Xlh4eWeGmX3CRHBtPG/iLCwuLa+srq2XNja3tnfc3b17HaeKYYPFIlYPIWgUXGLDcCPwIVEIUSiwGQ6vp/XmCJXmsbwz4wTbEfQl73EGxkYd9yBgIBmKLJAQCshpNuoEdwM0kHfcslf1ZqJ/jV+YMilU77ifQTdmaYTSMAFat3wvMe0MlOFMYF4KUo0JsCH0sWWthAh1O5v9IafHNunSXqzsk4bO0u8TGURaj6PQdkZgBvp3bRr+V2ulpnfRzrhMUoOSzRf1UkFNTKdAaJcrZEaMrQGmuL2VsgEoYMZi+29LpbikMieXl0qWlP+by19zf1r1a9Xa7Vn58qpgtkYOyRE5IT45J5fkhtRJgzDySJ7IC3l1np03592ZzFsXnGJmn/yQ8/EFMV+nEQ==</latexit>
+
+Same
+weights
+
+Sub
+Network
+
+ω
+<latexit sha1_base64="RbQVnj5J1n3D6VzUBJHyag8MylU=">AAACEHicbVDLSsNAFJ34rPFVdelmsAguSklEqsuiG5cV7APaUCbTm2boZBJmJkIJ/QUXbvRT3Ilb/8AvceukzULbHhg4nHMv98zxE86Udpxva219Y3Nru7Rj7+7tHxyWj47bKk4lhRaNeSy7PlHAmYCWZppDN5FAIp9Dxx/f5X7nCaRisXjUkwS8iIwECxglOpf6ScgG5YpTc2bAy8QtSAUVaA7KP/1hTNMIhKacKNVznUR7GZGaUQ5Tu58qSAgdkxH0DBUkAuVls6xTfG6UIQ5iaZ7QeKb+3chIpNQk8s1kRHSoFr1cXOX1Uh3ceBkTSapB0PmhIOVYxzj/OB4yCVTziSGESmayYhoSSag29ay6Ui2SVCkRFPjUtk1T7mIvy6R9WXPrtfrDVaVxW3RWQqfoDF0gF12jBrpHTdRCFIXoGb2iN+vFerc+rM/56JpV7Jygf7C+fgGNkZ1O</latexit>
+
+xt
+
+Student
+
+<latexit sha1_base64="MeKZQNOfWOnVgM6G6xCj0ngCiFg=">AAACM3icbVA9SwNBEN3zM8avqKXNYhAihHAnopZBG8sIiQpJOPY2k2TJ3t65OyeGI7/AX2Nho79E7MTW2tZNcoVGHww83pthZl4QS2HQdV+dufmFxaXl3Ep+dW19Y7OwtX1lokRzaPBIRvomYAakUNBAgRJuYg0sDCRcB4PzsX99B9qISNVxGEM7ZD0luoIztJJf2L/z01a9D8h8Q1smCQwg3NKpNCrd+1imeOAXim7FnYD+JV5GiiRDzS98tToRT0JQyCUzpum5MbZTplFwCaN8KzEQMz5gPWhaqlgIpp1O3hnRfat0aDfSthTSifpzImWhMcMwsJ0hw76Z9cbif14zwe5pOxUqThAUny7qJpJiRMfZ0I7QwFEOLWFcC3sr5X2mGUeb4H9bytklZc4UBznK521S3mwuf8nVYcU7rhxfHhWrZ1lmObJL9kiJeOSEVMkFqZEG4eSBPJJn8uI8OW/Ou/MxbZ1zspkd8gvO5zfVAqrT</latexit>
+
+<latexit sha1_base64="PtUhdsC8AAYJTVTaAkClWMXkKCY=">AAACHXicbVBNSwJRFH1jX2YfWi3bDElgIDITYS2lNi0N8gNUhjfPqz5882Z4744k4i9p0aZ+SrtoG/2Stj11FqUeuHA4517u4fiR4Bod59tKbWxube+kdzN7+weH2dzRcV2HsWJQY6EIVdOnGgSXUEOOApqRAhr4Ahr+8G7mN0agNA/lI44j6AS0L3mPM4pG8nLZkdfGASAtPHlYxAsvl3dKzhz2KnETkicJql7up90NWRyARCao1i3XibAzoQo5EzDNtGMNEWVD2oeWoZIGoDuTefCpfW6Urt0LlRmJ9lz9ezGhgdbjwDebAcWBXvZm4jqvFWPvpjPhMooRJFs86sXCxtCetWB3uQKGYmwIZYqbrDYbUEUZmq7WfSkmSYqMSgZimsmYptzlXlZJ/bLklkvlh6t85TbpLE1OyRkpEJdckwq5J1VSI4zE5Jm8kjfrxXq3PqzPxWrKSm5OyD9YX79COKHT</latexit>
+
+½ hidden dim
+
+vω (xt , t)
+
+fω
+<latexit sha1_base64="vJuhulsN+vM8D2EsXz1gA8u7dGQ=">AAACFHicbVDLSsNAFJ34rPFVdekmWAQXpSQi1WXRjcsK9gFtKJPpTTt0MgkzN0IJ/QkXbvRT3Ilb936JW6dtFtr2wMDhnHu5Z06QCK7Rdb+ttfWNza3two69u7d/cFg8Om7qOFUMGiwWsWoHVIPgEhrIUUA7UUCjQEArGN1N/dYTKM1j+YjjBPyIDiQPOaNopHbY6+IQkPaKJbfizuAsEy8nJZKj3iv+dPsxSyOQyATVuuO5CfoZVciZgIndTTUklI3oADqGShqB9rNZ3olzbpS+E8bKPInOTP27kdFI63EUmMmI4lAvelNxlddJMbzxMy6TFEGy+aEwFQ7GzvTzTp8rYCjGhlCmuMnqsCFVlKGpaNWVcp6kzKhkICa2bZryFntZJs3LiletVB+uSrXbvLMCOSVn5IJ45JrUyD2pkwZhRJBn8krerBfr3fqwPueja1a+c0L+wfr6BdNqnxA=</latexit>
+
+<latexit sha1_base64="nV8S5fEOaXU+/an5suun/YIlMhE=">AAAB6nicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGi/YA2lM120y7dbMLuRCyhP8GLB0W8+ou8+W/ctjlo64OBx3szzMwLEikMuu63s7K6tr6xWdgqbu/s7u2XDg6bJk414w0Wy1i3A2q4FIo3UKDk7URzGgWSt4LRzdRvPXJtRKwecJxwP6IDJULBKFrp/qmHvVLZrbgzkGXi5aQMOeq90le3H7M04gqZpMZ0PDdBP6MaBZN8UuymhieUjeiAdyxVNOLGz2anTsipVfokjLUthWSm/p7IaGTMOApsZ0RxaBa9qfif10kxvPIzoZIUuWLzRWEqCcZk+jfpC80ZyrEllGlhbyVsSDVlaNMp2hC8xZeXSfO84lUr1buLcu06j6MAx3ACZ+DBJdTgFurQAAYDeIZXeHOk8+K8Ox/z1hUnnzmCP3A+fwB0zo3u</latexit>
+
+v!s →! (xt , t)
+
+fc
+<latexit sha1_base64="pIhhngG00mW5NIZb6VASe/tHQ+0=">AAACD3icbVDLSsNAFL2prxpfVZdugkVwUUoiUl0W3bisaB/QhjKZ3rRDJ5MwMxFK6Se4cKOf4k7c+gl+iVunbRba9sDA4Zx7uWdOkHCmtOt+W7m19Y3Nrfy2vbO7t39QODxqqDiVFOs05rFsBUQhZwLrmmmOrUQiiQKOzWB4O/WbTygVi8WjHiXoR6QvWMgo0UZ6CLu0Wyi6ZXcGZ5l4GSlChlq38NPpxTSNUGjKiVJtz020PyZSM8pxYndShQmhQ9LHtqGCRKj88SzqxDkzSs8JY2me0M5M/bsxJpFSoygwkxHRA7XoTcVVXjvV4bU/ZiJJNQo6PxSm3NGxM/2302MSqeYjQwiVzGR16IBIQrVpZ9WVUpakRImgyCe2bZryFntZJo2LslcpV+4vi9WbrLM8nMApnIMHV1CFO6hBHSj04Rle4c16sd6tD+tzPpqzsp1j+Afr6xelB5zP</latexit>
+
+ω
+
+xt
+
+<latexit sha1_base64="w9hvxVEtH0CwHtdl/UDboK03PwY=">AAAB73icbVBNS8NAEJ3Ur1q/qh69LBbBU0lEqseiF48V7Ae0oWy2k3bpZhN3N0IJ/RNePCji1b/jzX/jts1BWx8MPN6bYWZekAiujet+O4W19Y3NreJ2aWd3b/+gfHjU0nGqGDZZLGLVCahGwSU2DTcCO4lCGgUC28H4dua3n1BpHssHM0nQj+hQ8pAzaqzU6WGiuYhlv1xxq+4cZJV4OalAjka//NUbxCyNUBomqNZdz02Mn1FlOBM4LfVSjQllYzrErqWSRqj9bH7vlJxZZUDCWNmShszV3xMZjbSeRIHtjKgZ6WVvJv7ndVMTXvsZl0lqULLFojAVxMRk9jwZcIXMiIkllClubyVsRBVlxkZUsiF4yy+vktZF1atVa/eXlfpNHkcRTuAUzsGDK6jDHTSgCQwEPMMrvDmPzovz7nwsWgtOPnMMf+B8/gBQY5Ar</latexit>
+
+<latexit sha1_base64="nV8S5fEOaXU+/an5suun/YIlMhE=">AAAB6nicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGi/YA2lM120y7dbMLuRCyhP8GLB0W8+ou8+W/ctjlo64OBx3szzMwLEikMuu63s7K6tr6xWdgqbu/s7u2XDg6bJk414w0Wy1i3A2q4FIo3UKDk7URzGgWSt4LRzdRvPXJtRKwecJxwP6IDJULBKFrp/qmHvVLZrbgzkGXi5aQMOeq90le3H7M04gqZpMZ0PDdBP6MaBZN8UuymhieUjeiAdyxVNOLGz2anTsipVfokjLUthWSm/p7IaGTMOApsZ0RxaBa9qfif10kxvPIzoZIUuWLzRWEqCcZk+jfpC80ZyrEllGlhbyVsSDVlaNMp2hC8xZeXSfO84lUr1buLcu06j6MAx3ACZ+DBJdTgFurQAAYDeIZXeHOk8+K8Ox/z1hUnnzmCP3A+fwB0zo3u</latexit>
+
+Ldi!
+<latexit sha1_base64="wDpYX8+P5VfNsdymvotQqnLlWhY=">AAACKXicbVC7TsMwFHXKq4RXgLFLRIXEUFUJQoWxgoWBoUj0IbVR5DhOa9VxIttBqqIMfA0DC3wKG7DyEaw4aQZoeyRL5557r+7x8WJKhLSsT62ytr6xuVXd1nd29/YPjMOjnogSjnAXRTTiAw8KTAnDXUkkxYOYYxh6FPe96U3e7z9iLkjEHuQsxk4Ix4wEBEGpJNeojUIoJwjS9C5z06LgYeqTIMgy16hbTauAuUzsktRBiY5r/Iz8CCUhZhJRKMTQtmLppJBLgijO9FEicAzRFI7xUFEGQyyctPhEZp4qxTeDiKvHpFmofzdSGAoxCz01mbsUi71cXNUbJjK4clLC4kRihuaHgoSaMjLzREyfcIwknSkCESfKq4kmkEMkVW6rrjRKJw0EGcI003WVlL2YyzLpnTftVrN1f1FvX5eZVUENnIAzYINL0Aa3oAO6AIEn8AxewZv2or1rH9rXfLSilTvH4B+071/7KqgP</latexit>
+
+x0
+<latexit sha1_base64="GIKDn9uSq/AAhnEr2/7KvaugpSA=">AAAB6nicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGi/YA2lM120y7dbMLuRCyhP8GLB0W8+ou8+W/ctjlo64OBx3szzMwLEikMuu63s7K6tr6xWdgqbu/s7u2XDg6bJk414w0Wy1i3A2q4FIo3UKDk7URzGgWSt4LRzdRvPXJtRKwecJxwP6IDJULBKFrp/qnn9kplt+LOQJaJl5My5Kj3Sl/dfszSiCtkkhrT8dwE/YxqFEzySbGbGp5QNqID3rFU0YgbP5udOiGnVumTMNa2FJKZ+nsio5Ex4yiwnRHFoVn0puJ/XifF8MrPhEpS5IrNF4WpJBiT6d+kLzRnKMeWUKaFvZWwIdWUoU2naEPwFl9eJs3ziletVO8uyrXrPI4CHMMJnIEHl1CDW6hDAxgM4Ble4c2Rzovz7nzMW1ecfOYI/sD5/AENvo2q</latexit>
+
+x0
+<latexit sha1_base64="GIKDn9uSq/AAhnEr2/7KvaugpSA=">AAAB6nicbVBNS8NAEJ34WetX1aOXxSJ4KolI9Vj04rGi/YA2lM120y7dbMLuRCyhP8GLB0W8+ou8+W/ctjlo64OBx3szzMwLEikMuu63s7K6tr6xWdgqbu/s7u2XDg6bJk414w0Wy1i3A2q4FIo3UKDk7URzGgWSt4LRzdRvPXJtRKwecJxwP6IDJULBKFrp/qnn9kplt+LOQJaJl5My5Kj3Sl/dfszSiCtkkhrT8dwE/YxqFEzySbGbGp5QNqID3rFU0YgbP5udOiGnVumTMNa2FJKZ+nsio5Ex4yiwnRHFoVn0puJ/XifF8MrPhEpS5IrNF4WpJBiT6d+kLzRnKMeWUKaFvZWwIdWUoU2naEPwFl9eJs3ziletVO8uyrXrPI4CHMMJnIEHl1CDW6hDAxgM4Ble4c2Rzovz7nzMW1ecfOYI/sD5/AENvo2q</latexit>
+
+ω → x0
+
+→ω LDMD
+
+Critic
+
+xˆ0
+<latexit sha1_base64="Iyd5flBTDzkV9EdDTirN5ZSjryk=">AAACFXicbVC7TsMwFHV4lvAqMLJYVEgMVZUgVBgrWBiLRB+ojSrHvWmtOk5kO4gqylcwsMCnsCFWZr6EFbfNAG2PZOnonHt1j48fc6a043xbK6tr6xubhS17e2d3b794cNhUUSIpNGjEI9n2iQLOBDQ00xzasQQS+hxa/uhm4rceQSoWiXs9jsELyUCwgFGijfTQHRKdPvWcrFcsORVnCrxI3JyUUI56r/jT7Uc0CUFoyolSHdeJtZcSqRnlkNndREFM6IgMoGOoICEoL50GzvCpUfo4iKR5QuOp+ncjJaFS49A3kyHRQzXvTcRlXifRwZWXMhEnGgSdHQoSjnWEJ7/HfSaBaj42hFDJTFZMh0QSqk1Hy66U8yRlSgQFntm2acqd72WRNM8rbrVSvbso1a7zzgroGJ2gM+SiS1RDt6iOGoiiED2jV/RmvVjv1of1ORtdsfKdI/QP1tcvnQefew==</latexit>
+
+<latexit sha1_base64="0VXYpGBntTlyPMnHkcvLSFtCUCs=">AAACM3icbVDLSsNAFJ34tr6qLt0Ei+BCSiKiLkVduFCoYFVoSriZ3trBySTM3Agl5Av8Ghdu9EvEnbh17dZpm4WvAwOHc+7lnjlRKoUhz3txxsYnJqemZ2Yrc/MLi0vV5ZVLk2SaY5MnMtHXERiUQmGTBEm8TjVCHEm8im6PBv7VHWojEnVB/RTbMdwo0RUcyEphdSNQEEkIA+ohQRAD9TjI/LQIh1zH+fHZcRFWa17dG8L9S/yS1FiJRlj9DDoJz2JUxCUY0/K9lNo5aBJcYlEJMoMp8Fu4wZalCmI07Xz4ncLdsErH7SbaPkXuUP2+kUNsTD+O7OQgo/ntDcT/vFZG3f12LlSaESo+OtTNpEuJO+jG7QiNnGTfEuBa2Kwu74EGTrbB/65slUm2OCiOsqhUbFP+717+ksvtur9b3z3fqR0clp3NsDW2zjaZz/bYATthDdZknN2zB/bEnp1H59V5c95Ho2NOubPKfsD5+AKfDqvi</latexit>
+
+fω
+<latexit sha1_base64="fQ28R/EW7uFUl3DZ4FjOZqwEn7o=">AAACEXicbVDLTsJAFL3FF9YX6tLNRGLigpDWGHRJdOMSEwsk0JDpMIUJ02kzMzWShm9w4UY/xZ1x6xf4JW4doAsFTjLJyTn35p45QcKZ0o7zbRXW1jc2t4rb9s7u3v5B6fCoqeJUEuqRmMeyHWBFORPU00xz2k4kxVHAaSsY3U791iOVisXiQY8T6kd4IFjICNZG8sJe94n1SmWn6syAlombkzLkaPRKP91+TNKICk04VqrjOon2Myw1I5xO7G6qaILJCA9ox1CBI6r8bBZ2gs6M0kdhLM0TGs3UvxsZjpQaR4GZjLAeqkVvKq7yOqkOr/2MiSTVVJD5oTDlSMdo+nPUZ5ISzceGYCKZyYrIEEtMtOln1ZVKnqRCsCCUT2zbNOUu9rJMmhdVt1at3V+W6zd5Z0U4gVM4BxeuoA530AAPCDB4hld4s16sd+vD+pyPFqx85xj+wfr6BVvlnb0=</latexit>
+
+<latexit sha1_base64="pKzaJKgswKSGL0eqgwZHVqjSAcY=">AAAB9XicbVDLSgNBEOz1GeMr6tHLYBC8GHZFosegF48RzAOSNcxOepMhs7PLzKwalvyHFw+KePVfvPk3Th4HTSxoKKq66e4KEsG1cd1vZ2l5ZXVtPbeR39za3tkt7O3XdZwqhjUWi1g1A6pRcIk1w43AZqKQRoHARjC4HvuNB1Sax/LODBP0I9qTPOSMGivdtzHRXMSSnJKnjtspFN2SOwFZJN6MFGGGaqfw1e7GLI1QGiao1i3PTYyfUWU4EzjKt1ONCWUD2sOWpZJGqP1scvWIHFulS8JY2ZKGTNTfExmNtB5Gge2MqOnreW8s/ue1UhNe+hmXSWpQsumiMBXExGQcAelyhcyIoSWUKW5vJaxPFWXGBpW3IXjzLy+S+lnJK5fKt+fFytUsjhwcwhGcgAcXUIEbqEINGCh4hld4cx6dF+fd+Zi2LjmzmQP4A+fzB3kxkds=</latexit>
+
+: Few-Step LoRA
+
+Fig. 5: Elastic Training Framework.
+Given a supernetwork, we define subnetworks as different granularities of the
+hidden dimension. During training, we
+sample sub-networks uniformly and supervise them using the output from the
+supernetwork. In addition, we use standard diffusion loss on all granularities.
+
+<latexit sha1_base64="IJWXyJd5oyeMN88BXAugux0aJwk=">AAACKHicbVDLSsNAFJ3UV42vqDvdDBbBRSmJSHVZdOPCRQX7gDaEyXTaDp1MwsxEKCHg17hwo5/iTrr1J9w6SbPQtgcGzj33Xu6Z40eMSmXbM6O0tr6xuVXeNnd29/YPrMOjtgxjgUkLhywUXR9JwignLUUVI91IEBT4jHT8yV3W7zwTIWnIn9Q0Im6ARpwOKUZKS5510g+QGmPEkofUS/JCBEkYqzT1rIpds3PAZeIUpAIKND3rpz8IcRwQrjBDUvYcO1JugoSimJHU7MeSRAhP0Ij0NOUoINJN8j+k8FwrAzgMhX5cwVz9u5GgQMpp4OvJzKRc7GXiql4vVsMbN6E8ihXheH5oGDOoQpgFAgdUEKzYVBOEBdVeIR4jgbDSsa26Ui2cVDHimLDUNHVSzmIuy6R9WXPqtfrjVaVxW2RWBqfgDFwAB1yDBrgHTdACGLyAV/AOPow349P4Mmbz0ZJR7ByDfzC+fwFfoKfE</latexit>
+
+Teacher
+
+Fig. 6: Knowledge-guided Distribution Matching Distillation (KDMD). Our step distillation method
+combines the distribution matching objective from a full-step teacher with
+knowledge transfer from a few-step
+teacher (implemented via LoRA).
+
+Framework Design. To enable such flexibility, we identify a structural decomposition that supports parameter sharing across subnetworks of varying
+widths [82], slicing the projection matrices in the attention and FFN layers
+along the hidden dimension to sample subnetworks of varying sizes from a single
+supernetwork. In Cross-Attention layers, the key and value projections remain
+unsliced, as they are independent of the model width. Parameters strictly tied
+to the hidden-state length—such as those in layer normalization and modulation layers—are kept separate, due to their lightweight and dimension-specific
+nature. This design produces three model variants: a tiny 0.3B model (0.375×
+width) for low-end Android devices, a small 0.4B model (0.5× width) for highend smartphones, and a full 1.6B supernetwork (1× width) that can be quantized
+for on-device deployment or server-side inference.
+Training Recipe. Naively optimizing multiple subnetworks with shared weights
+often leads to unstable gradient updates, even under low learning rates. To mitigate this issue, we propose a unified elastic training strategy that stabilizes
+joint optimization across subnetworks of different widths (Fig. 5). At each iteration, subnetworks parameterized by Θs ⊆ Θ are sampled alongside the full
+supernetwork Θ and optimized under a shared flow-matching objective:
+ \label {eq:loss_diff} \mathcal {L}_{\mathrm {diff}}(\theta ) = \mathbb {E}_{\epsilon \sim \mathcal {N}(0,I),\, t} \Big [ \| (\epsilon - x_0) - v_{\theta }(x_t, t) \|_2^2 \Big ], 
+
+(4)
+
+where θ ∈ {Θ, Θs }. Their gradients are then aggregated using adaptive scaling to ensure balanced updates across subnetworks. Additionally, a lightweight
+distillation loss is applied between each subnetwork and the supernetwork to
+
+10
+
+D. Hu et al.
+
+further improve training stability and ensure consistent convergence behavior:
+(5)
+
+ \label {eq:loss_dist} \mathcal {L}_{\mathrm {dist}}(\Theta _s) = \big \| v_{\Theta _s}(x_t, t) - \cancel {\nabla }v_{\Theta }(x_t, t) \big \|_2^2, 
+
+where ∇ denotes the stop-gradient operator. This elastic training framework
+enables DiT models to be deployed seamlessly across heterogeneous platforms
+while maintaining strong performance and visual fidelity. As shown in Tab. 1,
+the elastic training recipe achieves comparable validation loss and DINO-FID to
+standalone training while reducing the overall model-state footprint through parameter sharing. Note that these results are obtained from relatively small-scale
+experiments on ImageNet, where the overhead from data loading and embedding
+computation is limited. When scaling to large-scale text-to-image (T2I) training
+and distillation, this overhead becomes significantly more pronounced, as the
+data pipeline and larger teacher components dominate the total training cost.
+Table 1: Comparison between Standalone and Elastic training for 0.4B and 1.6B
+models. Elastic training reuses parameters between model scales, reducing memory
+allocation while maintaining similar validation loss and DINO-FID.
+Training Recipe Model Val Loss DINO FID Training Footprint
+
+3.3
+
+Standalone
+
+0.4B
+1.6B
+
+0.5090
+0.5073
+
+128
+109
+
+6.6 GB
+18.8 GB
+
+Elastic
+
+0.4B
+1.6B
+
+0.5093
+0.5071
+
+125
+110
+
+–
+18.8 GB
+
+Distillation Pipelines
+
+During the pretraining stage, we apply both the flow-matching loss (Eq. (4))
+and the elastic distillation loss (Eq. (5)). Following the SnapGen [29] pipeline,
+we then adopt a two-stage distillation strategy: (i) large-scale knowledge distillation (KD) from a full-step teacher to enhance the performance of compact
+student models; (ii) step distillation to reduce sampling steps, enabling efficient
+inference and real-time generation on edge devices.
+Knowledge Distillation. A large cloud-scale teacher [71] (denoted as ξ) supervises the training of the elastic DiT models through both output- and featurelevel distillation. The student θ ∈ {Θ, Θs } is first encouraged to match the
+teacher’s velocity predictions:
+ \label {eq:loss_output} \mathcal {L}_{\mathrm {out}}^{\xi }(\theta ) = \big \| v_{\xi }(x_t, t) - v_{\theta }(x_t, t) \big \|_2^2, 
+
+(6)
+
+and further aligns its internal representations via feature distillation:
+ \label {eq:loss_feat} \mathcal {L}_{\mathrm {feat}}^{\xi }(\theta , \phi ) = \big \| f_{\xi }(x_t, t) - \phi \big (f_{\theta }(x_t, t)\big ) \big \|_2^2, 
+
+(7)
+
+SnapGen++
+
+11
+
+where ϕ is the projector on the final transformer layer. The overall distillation
+objective combines both levels of supervision with timestep-aware scaling [29]:
+ \label {eq:loss_kd} \mathcal {L}_{\mathrm {KD}}(\theta , \phi ) = \mathcal {S} \big (\mathcal {L}_{\mathrm {diff}},\, \mathcal {L}_{\mathrm {out}}^{\xi }\big ) + \mathcal {L}_{\mathrm {feat}}^{\xi }, 
+
+(8)
+
+where S(·) the timestep-aware scaling operator.
+Step Distillation. Following recent few-step distillation methods [79, 80], we
+adopt Distribution Matching Distillation (DMD) for step distillation, where the
+KL divergence is computed between the real score from the full-step teacher ξ
+and the student distribution (fake score) estimated by a critic model c:
+ \label {eq:loss_dmd} \begin {aligned} \nabla _{\theta } \mathcal {L}_{\mathrm {DMD}}^{\xi }(\theta ) &= \Big [f_c\big (\mathcal {F}(\hat {x}_0,\tau ),\tau \big )-f_\xi \big (\mathcal {F}(\hat {x}_0,\tau ),\tau \big )\Big ] \frac {d\hat {x}_0}{d\theta },\\[-1pt] \text {with}\quad \hat {x}_0 &= x_t - \sigma _t\, v_\theta (x_t,t), \end {aligned} 
+
+(9)
+
+where τ is randomly sampled to diffuse (via F ) the input x̂0 before passing into
+teacher ξ and critic c. However, standard DMD is sensitive to hyperparameter
+choices such as teacher guidance scale and auxiliary loss weight. We observe that
+optimal settings vary across model capacities, and applying to compact models
+with only millions of parameters often causes unstable convergence (Fig. 8).
+To address this issue and leverage rich knowledge from cloud-scale teachers,
+we introduce Knowledge-guided DMD (K-DMD), a practical stability-oriented
+extension of DMD that incorporates additional knowledge transfer from a fewstep teacher [52] (denoted as ξ ′ ) (Fig. 6). Specifically, we feed the same input xt
+′
+′
+as the student and incorporate Lξout and Lξfeat (Eqs. (6) and (7)) into the training
+objective:
+ \label {eq:loss_kdmd} \mathcal {L}_{\mathrm {K\text {-}DMD}}(\theta , \phi ) = \mathcal {L}_{\mathrm {DMD}}^{\xi } + \mathcal {L}_{\mathrm {out}}^{\xi ^\prime } + \mathcal {L}_{\mathrm {feat}}^{\xi ^\prime }. 
+
+(10)
+
+This combined objective stabilizes training across models of varying capacities
+without requiring additional hyperparameter tuning, which is particularly important for our compact elastic networks. Rather than introducing a new distillation paradigm, our goal is to integrate complementary supervision signals that
+support scalable and reliable deployment under diverse hardware constraints.
+In practice, the few-step teacher is activated by enabling the few-step LoRA [30]
+with no additional memory overhead (Fig. 6). The critic c is updated with flowmatching (Eq. (4)) on xˆ0 aligned with previous works [3, 33, 81]. We note that
+similar supervision strategies could be incorporated into other step distillation
+methods; here we focus on DMD due to its simplicity and widespread adoption.
+
+4
+
+Experiments
+
+In this section, we evaluate our framework on generation quality (Tab. 2, Fig. 7),
+deployment scalability (Tab. 3), and step distillation effectiveness (Figs. 8 and 9).
+
+12
+
+4.1
+
+D. Hu et al.
+
+Experimental Setup
+
+T2I Configuration. We use the 1.6B parameter efficient DiT (Sec. 3.1) as the
+supernetwork for our elastic training (Sec. 3.2) which embeds two sub-networks
+of 0.3B and 0.4B parameters. We employ TinyCLIP [72] and Gemma3-4b-it [65]
+as text encoders with token-wise concatenation for rich semantic embeddings.
+Since we use Qwen-Image [71] as our teacher, we use their VAE to align the latent
+space. We also train a tiny decoder similar to [29] for on-device generation.
+Training Recipe. Inspired by recent works [71], we use multi-aspect ratio data
+to pre-train the elastic model using flow-matching loss [18, 49] at 256 resolution,
+followed by 1024 base resolution. In the next stage, we use knowledge distillation
+from Qwen-Image [71] and K-DMD step-distillation training with Qwen-ImageLightning [52]. We provide more details in the supplementary material.
+On-Device Runtime. The VAE decoder takes 120 ms, while the DiT (0.4B)
+has a per-step latency of 360 ms, resulting in a total runtime of about 1.8 s for
+4-step generation on the iPhone 16 Pro Max, including system overhead. Further
+details of all variants are provided in the supplementary material.
+4.2
+
+Evaluations
+
+Quantitative Results. We evaluate our full-step models against standard baselines on DPG-Bench [31], GenEval [19], and T2I-CompBench [32] to assess key
+generation attributes. Following [29], we also report CLIP-Score [56] on a subset of MS-COCO [44]. Results for the tiny (0.3B), small (0.4B), and full (1.6B)
+variants of our elastic model, together with several representative prior models,
+are shown in Tab. 2, with main findings summarized below:
+– Across all benchmarks, our models demonstrate strong performance at multiple scales. The full 1.6B variant achieves results comparable to large serverside models such as Flux.1-dev [37] and SD3.5-Large [1], while the on-device
+0.4B small variant remains highly competitive despite notably reduced size.
+– The small variant (0.4B) surpasses models up to 8B parameters (20×) on
+multiple benchmarks while retaining on-device efficiency comparable to SnapGen, and the tiny variant (0.3B) achieves the highest throughput.
+– The elastic design enables a controllable quality–efficiency trade-off within
+a single unified model, allowing different width configurations to adapt to
+diverse hardware constraints without retraining.
+Qualitative Results. To visually assess image–text alignment and overall aesthetics, we compare images generated by different models in Fig. 1. Despite
+their compact size, our models—benefiting from knowledge distillation—remain
+robust in following prompts and capturing complex concepts. In contrast, many
+existing models often produce overly stylized or less realistic images, failing to
+fully reflect the prompt and occasionally omitting important visual elements.
+We include more comparisons in the supplementary material.
+
+SnapGen++
+
+13
+
+Table 2: Quantitative Evaluation. Scores are reported on DPG-Bench, GenEval,
+T2I-CompBench, and CLIP (COCO). The number of model parameters is reported
+in billions. We use the default inference step count (NFE) for each model. Throughput/FPS (samples/s) is measured on a single 80GB A100 GPU using the largest batch
+size that fits for 1024 × 1024 images, while latency (ms) is measured on an iPhone 16
+Pro Max with one single forward pass. Best, second-best, and third-best results are
+marked by bold, underline, and italics, respectively.
+Model
+
+Arch. Param. NFE FPS ↑ Latency↓ DPG ↑ GenEval ↑ T2I-C.B. ↑ CLIP ↑
+
+SnapGen [29]
+U-Net
+PixArt-α [12]
+DiT
+PixArt-Σ [10]
+DiT
+SANA [77]
+Hybrid
+DiT
+LUMINA-Next [87]
+SD3-Medium [18]
+DiT
+SDXL i̧tepodell2023sdxl U-Net
+Playgroundv2.5 [38]
+DiT
+IF-XL [15]
+U-Net
+SD3.5-Large [1]
+DiT
+Flux.1-dev [37]
+DiT
+
+0.4
+0.6
+0.6
+1.6
+2.0
+2.0
+2.6
+2.6
+5.5
+8.1
+12
+
+28
+20
+20
+20
+30
+28
+50
+50
+50
+28
+50
+
+0.51
+0.42
+0.46
+0.91
+0.06
+0.28
+0.18
+0.18
+0.06
+0.08
+0.04
+
+274
+†
+†
+†
+†
+†
+†
+†
+†
+†
+†
+
+81.1
+71.1
+80.5
+84.8
+74.6
+84.1
+74.7
+75.5
+75.6
+85.6
+83.8
+
+0.66
+0.48
+0.53
+0.66
+0.46
+0.68
+0.55
+0.56
+0.61
+0.71
+0.66
+
+–
+0.351
+0.427
+0.476
+0.353
+0.522
+0.402
+0.237
+0.421
+0.507
+0.471
+
+0.332
+0.316
+0.317
+0.327
+0.309
+0.323
+0.301
+0.319
+0.311
+0.326
+0.316
+
+Ours-tiny
+Ours-small
+Ours-full
+
+0.3
+0.4
+1.6
+
+28
+28
+28
+
+0.81
+0.62
+0.28
+
+280
+360
+1580∗
+
+84.6
+85.2
+87.2
+
+0.69
+0.70
+0.76
+
+0.502
+0.506
+0.536
+
+0.330
+0.332
+0.338
+
+DiT
+DiT
+DiT
+
+Note. “†”: out-of-memory (OOM) at 10242 resolution. “∗”: 4-bit weight quantized
+
+Human Preference Study. For a thorough comparison between baselines, we
+conduct a user study following the widely used Parti prompts [83]. We include
+SANA (1.6B), SD3-M (2B), and Flux.1-dev (12B) as the baselines and ask participants to select images with better attributes between the baselines and our
+models. The evaluation considers three key aspects: realism, visual fidelity, and
+text alignment. As shown in Fig. 7, our full variant surpasses all baselines in
+fidelity, realism and image–text alignment. The small variant also demonstrates
+robust performance, outperforming baselines such as SANA and SD3-M on most
+attributes while remaining competitive with Flux.1-dev.
+Cross-Device Deployment. To validate the hardware adaptivity enabled by
+our Elastic Training Framework, we measure the inference latency of sub-networks
+(small and tiny variants) across multiple commercial mobile devices (Tab. 3).
+
+Table 3: Forward latency (ms) of our small and tiny variants on different devices.
+
+Model
+
+Param. iPhone 16PM iPhone 14PM Samsung S25 Samsung S23
+
+Ours-tiny
+Ours-small
+
+0.3B
+0.4B
+
+280
+360
+
+413
+531
+
+751
+1125
+
+998
+1443
+
+14
+
+D. Hu et al.
+
+Fig. 7: Human Evaluation. A user study comparing our small (0.4B) and full
+(1.6B) variants with three baselines—SANA (1.6B), SD3-Medium (2B), and Flux.1-dev
+(12B)—across three key attributes: realism, visual fidelity, and text–image alignment.
+
+Few-Step Generation. After applying Knowledge-guided Distribution Matching Distillation (K-DMD), our models are capable of generating high-quality
+images in only four steps. As shown in Fig. 9, we compare the performance of
+the 28-step base models with the 4-step distilled models using DPG-Bench and
+GenEval scores. The results indicate that the distilled 4-step models achieve performance comparable to the 28-step baselines, despite the significant reduction in
+sampling steps. Importantly, by introducing KD-based regularization, K-DMD
+mitigates the over-saturation and grainy artifacts commonly observed when applying standard DMD to compact models (Fig. 8). Overall, although a slight
+drop in scores is observed, the quality remains largely preserved, highlighting
+the effectiveness of our step-distillation approach.
+Ours-tiny (0.3B)
+
+Ours-small (0.4B)
+
+Ours-full (1.6B)
+
+28 Steps
+w/o
+K-DMD
+
+84.6 / 0.69
+
+85.2 / 0.70
+
+87.2 / 0.76
+
+81.6 / 0.66
+
+82.7 / 0.69
+
+85.6 / 0.76
+
+4 Steps
+w/
+K-DMD
+
+Fig. 8: DMD vs. K-DMD. By introducing KD regularization, K-DMD (bottom) mitigates the over-saturation and
+grainy artifacts observed with standard
+DMD (top) on compact models.
+
+Fig. 9: Few-step Generation. Comparison of tiny (0.3B), small (0.4B), and
+full (1.6B) models under 28-step (w/o KDMD) and 4-step (w/ K-DMD) settings.
+Numbers denote DPG / GenEval scores.
+
+SnapGen++
+
+5
+
+15
+
+Conclusion
+
+In this work, we present an efficient Diffusion Transformer framework that enables high-quality image generation on mobile and edge devices. Our architecture
+combines a multi-stage design, adaptive global–local sparse attention, and several
+lightweight optimizations to reduce computational and memory overhead while
+preserving fidelity under strict resource constraints. To support scalable deployment, we propose an elastic training framework that unifies width-adjustable
+subnetworks within a single supernetwork, allowing dynamic adaptation to heterogeneous hardware. Furthermore, we introduce Knowledge-guided Distribution
+Matching Distillation (K-DMD), which stabilizes step distillation in compact
+models and enables reliable few-step generation for low-latency inference. Extensive experiments demonstrate that our models achieve competitive quality
+compared to large server-side systems while operating efficiently on-device. Together, these contributions establish a comprehensive and scalable approach for
+bringing diffusion transformers to real-world edge deployment.
+
+References
+1. AI, S.: Stable diffusion 3.5. https://github.com/Stability-AI/sd3.5 (2024)
+2. Ainslie, J., Lee-Thorp, J., de Jong, M., Zemlyanskiy, Y., Lebron, F., Sanghai, S.:
+GQA: Training generalized multi-query transformer models from multi-head checkpoints. In: Bouamor, H., Pino, J., Bali, K. (eds.) Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing. pp. 4895–4901. Association for Computational Linguistics, Singapore (Dec 2023). https://doi.org/
+10.18653/v1/2023.emnlp-main.298, https://aclanthology.org/2023.emnlpmain.298/
+3. Bandyopadhyay, H., Entezari, R., Scott, J., Adithyan, R., Song, Y.Z., Jampani,
+V.: Sd3.5-flash: Distribution-guided distillation of generative flows (2025), https:
+//arxiv.org/abs/2509.21318
+4. Bao, F., Nie, S., Xue, K., Cao, Y., Li, C., Su, H., Zhu, J.: All are worth words: A
+vit backbone for diffusion models. In: CVPR (2023)
+5. Bao, F., Nie, S., Xue, K., Cao, Y., Li, C., Su, H., Zhu, J.: All are worth words: A
+vit backbone for diffusion models. In: CVPR (2023)
+6. Brock, A., Donahue, J., Simonyan, K.: Large scale gan training for high fidelity
+natural image synthesis. In: International Conference on Learning Representations
+(ICLR) (2019)
+7. Cai, H., Gan, C., Wang, T., Zhang, Z., Han, S.: Once-for-all: Train one network
+and specialize it for efficient deployment. In: International Conference on Learning
+Representations (ICLR) (2020)
+8. Cai, Q., Chen, J., Chen, Y., Li, Y., Long, F., Pan, Y., Qiu, Z., Zhang, Y., Gao,
+F., Xu, P., Wang, Y., Yu, K., Chen, W., Feng, Z., Gong, Z., Pan, J., Peng, Y.,
+Tian, R., Wang, S., Zhao, B., Yao, T., Mei, T.: Hidream-i1: A high-efficient image generative foundation model with sparse diffusion transformer. arXiv preprint
+arXiv:2505.22705 (2025)
+9. Castells, T., Song, H.K., Piao, T., Choi, S., Kim, B.K., Yim, H., Lee, C., Kim,
+J.G., Kim, T.H.: EdgeFusion: On-Device Text-to-Image Generation. arXiv preprint
+arXiv:2404.11925 (2024)
+
+16
+
+D. Hu et al.
+
+10. Chen, J., Ge, C., Xie, E., Wu, Y., Yao, L., Ren, X., Wang, Z., Luo, P., Lu, H., Li,
+Z.: Pixart-σ: Weak-to-strong training of diffusion transformer for 4k text-to-image
+generation. arXiv preprint arXiv:2403.04692 (2024)
+11. Chen, J., Xue, S., Zhao, Y., Yu, J., Paul, S., Chen, J., Cai, H., Han, S., Xie,
+E.: Sana-sprint: One-step diffusion with continuous-time consistency distillation
+(2025), https://arxiv.org/abs/2503.09641
+12. Chen, J., YU, J., GE, C., Yao, L., Xie, E., Wang, Z., Kwok, J., Luo, P., Lu, H., Li,
+Z.: Pixart-α: Fast training of diffusion transformer for photorealistic text-to-image
+synthesis. In: The Twelfth International Conference on Learning Representations
+(2024), https://openreview.net/forum?id=eAKmQPe3m1
+13. Crowson, K., Baumann, S.A., Birch, A., Abraham, T.M., Kaplan, D.Z., Shippole,
+E.: Scalable high-resolution pixel-space image synthesis with hourglass diffusion
+transformers. In: Salakhutdinov, R., Kolter, Z., Heller, K., Weller, A., Oliver, N.,
+Scarlett, J., Berkenkamp, F. (eds.) Proceedings of the 41st International Conference on Machine Learning. Proceedings of Machine Learning Research, vol. 235,
+pp. 9550–9575. PMLR (21–27 Jul 2024), https://proceedings.mlr.press/v235/
+crowson24a.html
+14. Dao, T., Gu, A.: Transformers are SSMs: Generalized models and efficient algorithms through structured state space duality. In: International Conference on
+Machine Learning (ICML) (2024)
+15. DeepFloyd: Deepfloyd. https://github.com/deep-floyd/IF (2023)
+16. Deng, J., Dong, W., Socher, R., Li, L.J., Li, K., Fei-Fei, L.: Imagenet: A largescale hierarchical image database. In: 2009 IEEE conference on computer vision
+and pattern recognition. pp. 248–255. Ieee (2009)
+17. Devvrit, K., Kudugunta, S., Kusupati, A., Dettmers, T., Chen, K., Dhillon, I.S.,
+Tsvetkov, Y., Hajishirzi, H., Kakade, S.M., Farhadi, A., Jain, P.: Matformer: Nested
+transformer for elastic inference. In: The Thirty-eighth Annual Conference on Neural Information Processing Systems (2024), https://openreview.net/forum?id=
+fYa6ezMxD5
+18. Esser, P., Kulal, S., Blattmann, A., Entezari, R., Müller, J., Saini, H., Levi, Y.,
+Lorenz, D., Sauer, A., Boesel, F., Podell, D., Dockhorn, T., English, Z., Lacey,
+K., Goodwin, A., Marek, Y., Rombach, R.: Scaling rectified flow transformers for
+high-resolution image synthesis (2024), https://arxiv.org/abs/2403.03206
+19. Ghosh, D., Hajishirzi, H., Schmidt, L.: Geneval: An object-focused framework for
+evaluating text-to-image alignment. Advances in Neural Information Processing
+Systems 36 (2024)
+20. Goodfellow, I., Pouget-Abadie, J., Mirza, M., Xu, B., Warde-Farley, D., Ozair,
+S., Courville, A., Bengio, Y.: Generative adversarial nets. In: Advances in Neural
+Information Processing Systems (NeurIPS) (2014)
+21. Gu, A., Dao, T.: Mamba: Linear-time sequence modeling with selective state
+spaces. arXiv preprint arXiv:2312.00752 (2023)
+22. Hassani, A., Walton, S., Li, J., Li, S., Shi, H.: Neighborhood attention transformer.
+In: IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)
+(2023)
+23. Hassani, A., Walton, S., Shi, H., et al.: Generalized neighborhood attention: Multidimensional sparse attention at the speed of light. arXiv preprint arXiv:2504.16922
+(2025)
+24. Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., Hochreiter, S.: Gans trained
+by a two time-scale update rule converge to a local nash equilibrium. Advances in
+neural information processing systems 30 (2017)
+
+SnapGen++
+
+17
+
+25. Ho, J., Jain, A., Abbeel, P.: Denoising diffusion probabilistic models. Advances in
+Neural Information Processing Systems (NeurIPS) (2020)
+26. Hoogeboom, E., Heek, J., Salimans, T.: simple diffusion: End-to-end diffusion for
+high resolution images. In: Krause, A., Brunskill, E., Cho, K., Engelhardt, B.,
+Sabato, S., Scarlett, J. (eds.) Proceedings of the 40th International Conference
+on Machine Learning. Proceedings of Machine Learning Research, vol. 202, pp.
+13213–13232. PMLR (23–29 Jul 2023), https://proceedings.mlr.press/v202/
+hoogeboom23a.html
+27. Hoogeboom, E., Mensink, T., Heek, J., Lamerigts, K., Gao, R., Salimans, T.: Simpler diffusion: 1.5 fid on imagenet512 with pixel-space diffusion. In: Proceedings of
+the Computer Vision and Pattern Recognition Conference. pp. 18062–18071 (2025)
+28. Hou, L., Huang, Z., Shang, L., Jiang, X., Chen, X., Liu, Q.: Dynabert:
+Dynamic bert with adaptive width and depth. In: Larochelle, H., Ranzato,
+M., Hadsell, R., Balcan, M., Lin, H. (eds.) Advances in Neural Information Processing Systems. vol. 33, pp. 9782–9793. Curran Associates, Inc.
+(2020), https : / / proceedings . neurips . cc / paper _ files / paper / 2020 / file /
+6f5216f8d89b086c18298e043bfe48ed-Paper.pdf
+29. Hu, D., Chen, J., Huang, X., Coskun, H., Sahni, A., Gupta, A., Goyal, A., Lahiri,
+D., Singh, R., Idelbayev, Y., Cao, J., Li, Y., Cheng, K.T., Chan, S.H., Gong,
+M., Tulyakov, S., Kag, A., Xu, Y., Ren, J.: Snapgen: Taming high-resolution
+text-to-image models for mobile devices with efficient architectures and training.
+arXiv:2412.09619 [cs.CV] (2024)
+30. Hu, E.J., yelong shen, Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., Chen,
+W.: LoRA: Low-rank adaptation of large language models. In: International Conference on Learning Representations (2022), https://openreview.net/forum?id=
+nZeVKeeFYf9
+31. Hu, X., Wang, R., Fang, Y., Fu, B., Cheng, P., Yu, G.: Ella: Equip diffusion models
+with llm for enhanced semantic alignment. arXiv preprint arXiv:2403.05135 (2024)
+32. Huang, K., Duan, C., Sun, K., Xie, E., Li, Z., Liu, X.: T2I-CompBench++: An Enhanced and Comprehensive Benchmark for Compositional Text-to-Image Generation . IEEE Transactions on Pattern Analysis Machine Intelligence (01), 1–17 (Jan
+5555), https://doi.ieeecomputersociety.org/10.1109/TPAMI.2025.3531907
+33. Huang, X., Li, Z., He, G., Zhou, M., Shechtman, E.: Self forcing: Bridging the
+train-test gap in autoregressive video diffusion. arXiv preprint arXiv:2506.08009
+(2025)
+34. Jin, X., Zhong, Y., Tian, Y.: TP-blend: Textual-prompt attention pairing for precise object-style blending in diffusion models. Transactions on Machine Learning
+Research (2025), https://openreview.net/forum?id=q6M73uOBZE
+35. Kag, A., Coskun, H., Chen, J., Cao, J., Menapace, W., Siarohin, A., Tulyakov, S.,
+Ren, J.: Ascan: Asymmetric convolution-attention networks for efficient recognition
+and generation. arXiv preprint arXiv:2411.04967 (2024)
+36. Kim, B.K., Song, H.K., Castells, T., Choi, S.: Bk-sdm: Architecturally Compressed
+Stable Diffusion for Efficient Text-to-Image Generation. In: Workshop on Efficient
+Systems for Foundation Models@ ICML2023 (2023)
+37. Labs, B.F.: Flux: A generative model by black forest labs. https://github.com/
+black-forest-labs/flux (2024), accessed: 2025-05-14
+38. Li, D., Kamko, A., Akhgari, E., Sabet, A., Xu, L., Doshi, S.: Playground V2. 5:
+Three Insights towards Enhancing Aesthetic Quality in Text-to-Image Generation.
+arXiv preprint arXiv:2402.17245 (2024)
+39. Li, D., Kamko, A., Sabet, A., Akhgari, E., Xu, L., Doshi, S.: Playground v1,
+https://huggingface.co/playgroundai/playground-v1
+
+18
+
+D. Hu et al.
+
+40. Li, D., Kamko, A., Sabet, A., Akhgari, E., Xu, L., Doshi, S.: Playground v2,
+https://huggingface.co/playgroundai/playground-v2-1024px-aesthetic
+41. Li*, M., Lin*, Y., Zhang*, Z., Cai, T., Li, X., Guo, J., Xie, E., Meng, C., Zhu, J.Y.,
+Han, S.: Svdquant: Absorbing outliers by low-rank components for 4-bit diffusion
+models. In: The Thirteenth International Conference on Learning Representations
+(2025)
+42. Li, Y., Wang, H., Jin, Q., Hu, J., Chemerys, P., Fu, Y., Wang, Y., Tulyakov, S.,
+Ren, J.: Snapfusion: Text-to-Image Diffusion Model on Mobile Devices within Two
+Seconds. Advances in Neural Information Processing Systems 36 (2024)
+43. Lin, S., Wang, A., Yang, X.: SDXL-Lightning: Progressive Adversarial Diffusion
+Distillation (2024)
+44. Lin, T.Y., Maire, M., Belongie, S., Hays, J., Perona, P., Ramanan, D., Dollár, P.,
+Zitnick, C.L.: Microsoft coco: Common objects in context. In: Computer Vision–
+ECCV 2014: 13th European Conference, Zurich, Switzerland, September 6-12,
+2014, Proceedings, Part V 13. pp. 740–755. Springer (2014)
+45. Lipman, Y., Chen, R.T., Ben-Hamu, H., Nickel, M., Le, M.: Flow matching for
+generative modeling. arXiv preprint arXiv:2210.02747 (2022)
+46. Liu, B., Akhgari, E., Visheratin, A., Kamko, A., Xu, L., Shrirao, S., Souza, J.,
+Doshi, S., Li, D.: Playground v3: Improving text-to-image alignment with deepfusion large language models. arXiv preprint arXiv:2409.10695 (2024)
+47. Liu, R., Li, J., Peebles, W., Xie, S.: Magicedit: High-fidelity and temporally coherent video editing. arXiv preprint arXiv:2303.08354 (2023)
+48. Liu, S., Yu, W., Tan, Z., Wang, X.: Linfusion: 1 gpu, 1 minute, 16k image. arXiv
+preprint arXiv:2409.02097 (2024)
+49. Liu, X., Gong, C., Liu, Q.: Flow straight and fast: Learning to generate and transfer
+data with rectified flow. arXiv preprint arXiv:2209.03003 (2022)
+50. Meng, C., Gao, R., Kingma, D.P., Ermon, S., Ho, J., Salimans, T.: On distillation
+of guided diffusion models. In: NeurIPS 2022 Workshop on Score-Based Methods
+(2022), https://openreview.net/forum?id=6QHpSQt6VR51. Meng, C., He, Y., Song, Y., Song, J., Wu, J., Zhu, J.Y., Ermon, S.: SDEdit: Guided
+image synthesis and editing with stochastic differential equations. In: International
+Conference on Learning Representations (2022)
+52. ModelTC: Qwen-image-lightning: Distilled qwen-image models for fast, highfidelity text-to-image generation. https://github.com/ModelTC/Qwen- ImageLightning (2025), version V1.x/ V2.x available; Apache-2.0 license
+53. Park, D., Haji-Ali, M., Li, Y., Menapace, W., Tulyakov, S., Kim, H.J., Siarohin,
+A., Kag, A.: Sprint: Sparse-dense residual fusion for efficient diffusion transformers
+(2025), https://arxiv.org/abs/2510.21986
+54. Peebles, W., Xie, S.: Scalable diffusion models with transformers. arXiv preprint
+arXiv:2212.09748 (2023)
+55. Podell, D., English, Z., Lacey, K., Blattmann, A., Dockhorn, T., Müller, J., Penna,
+J., Rombach, R.: Sdxl: Improving latent diffusion models for high-resolution image
+synthesis. arXiv preprint arXiv:2307.01952 (2023)
+56. Radford, A., Kim, J.W., Hallacy, C., Ramesh, A., Goh, G., Agarwal, S., Sastry, G.,
+Askell, A., Mishkin, P., Clark, J., et al.: Learning transferable visual models from
+natural language supervision. In: International conference on machine learning. pp.
+8748–8763. PMLR (2021)
+57. Rombach, R., Blattmann, A., Lorenz, D., Esser, P., Ommer, B.: High-resolution
+image synthesis with latent diffusion models. In: IEEE Conference on Computer
+Vision and Pattern Recognition (CVPR) (2022)
+
+SnapGen++
+
+19
+
+58. Saharia, C., Chan, W., Saxena, S., Li, L., Whang, J., Denton, E.L., Ghasemipour,
+K., Gontijo Lopes, R., Karagol Ayan, B., Salimans, T., Ho, J., Fleet, D.J., Norouzi,
+M.: Photorealistic text-to-image diffusion models with deep language understanding. In: Koyejo, S., Mohamed, S., Agarwal, A., Belgrave, D., Cho, K., Oh, A. (eds.)
+Advances in Neural Information Processing Systems. vol. 35, pp. 36479–36494.
+Curran Associates, Inc. (2022), https://proceedings.neurips.cc/paper_files/
+paper/2022/file/ec795aeadae0b7d230fa35cbaf04c041-Paper-Conference.pdf
+59. Salimans, T., Ho, J.: Progressive distillation for fast sampling of diffusion models. In: International Conference on Learning Representations (2022), https:
+//openreview.net/forum?id=TIdIXIpzhoI
+60. Shazeer, N.: Fast transformer decoding: One write-head is all you need. arXiv
+preprint arXiv:1911.02150 (2019)
+61. Song, Y., Meng, C., Ermon, S.: Consistency models. International Conference on
+Machine Learning (ICML) (2023)
+62. Song, Y., Sohl-Dickstein, J., Kingma, D.P., Kumar, A., Ermon, S., Poole, B.: Scorebased generative modeling through stochastic differential equations. International
+Conference on Learning Representations (ICLR) (2021)
+63. Sui, Y., Li, Y., Kag, A., Idelbayev, Y., Cao, J., Hu, J., Sagar, D., Yuan, B.,
+Tulyakov, S., Ren, J.: Bitsfusion: 1.99 bits weight quantization of diffusion model.
+In: Globerson, A., Mackey, L., Belgrave, D., Fan, A., Paquet, U., Tomczak, J.,
+Zhang, C. (eds.) Advances in Neural Information Processing Systems. vol. 37, pp.
+76775–76818. Curran Associates, Inc. (2024), https://proceedings.neurips.cc/
+paper _ files / paper / 2024 / file / 8c64bc3f7796d31caa7c3e6b969bf7da - Paper Conference.pdf
+64. Team, G.: Gemma 3n (2025), https://ai.google.dev/gemma/docs/gemma-3n
+65. Team, G., Kamath, A., Ferret, J., Pathak, S., Vieillard, N., Merhej, R., Perrin,
+S., Matejovicova, T., Ramé, A., Rivière, M., Rouillard, L., Mesnard, T., Cideron,
+G., bastien Grill, J., Ramos, S., Yvinec, E., Casbon, M., Pot, E., Penchev, I.,
+Liu, G., Visin, F., Kenealy, K., Beyer, L., Zhai, X., Tsitsulin, A., Busa-Fekete, R.,
+Feng, A., Sachdeva, N., Coleman, B., Gao, Y., Mustafa, B., Barr, I., Parisotto,
+E., Tian, D., Eyal, M., Cherry, C., Peter, J.T., Sinopalnikov, D., Bhupatiraju, S.,
+Agarwal, R., Kazemi, M., Malkin, D., Kumar, R., Vilar, D., Brusilovsky, I., Luo, J.,
+Steiner, A., Friesen, A., Sharma, A., Sharma, A., Gilady, A.M., Goedeckemeyer,
+A., Saade, A., Feng, A., Kolesnikov, A., Bendebury, A., Abdagic, A., Vadi, A.,
+György, A., Pinto, A.S., Das, A., Bapna, A., Miech, A., Yang, A., Paterson, A.,
+Shenoy, A., Chakrabarti, A., Piot, B., Wu, B., Shahriari, B., Petrini, B., Chen,
+C., Lan, C.L., Choquette-Choo, C.A., Carey, C., Brick, C., Deutsch, D., Eisenbud,
+D., Cattle, D., Cheng, D., Paparas, D., Sreepathihalli, D.S., Reid, D., Tran, D.,
+Zelle, D., Noland, E., Huizenga, E., Kharitonov, E., Liu, F., Amirkhanyan, G.,
+Cameron, G., Hashemi, H., Klimczak-Plucińska, H., Singh, H., Mehta, H., Lehri,
+H.T., Hazimeh, H., Ballantyne, I., Szpektor, I., Nardini, I., Pouget-Abadie, J.,
+Chan, J., Stanton, J., Wieting, J., Lai, J., Orbay, J., Fernandez, J., Newlan, J.,
+yeong Ji, J., Singh, J., Black, K., Yu, K., Hui, K., Vodrahalli, K., Greff, K., Qiu,
+L., Valentine, M., Coelho, M., Ritter, M., Hoffman, M., Watson, M., Chaturvedi,
+M., Moynihan, M., Ma, M., Babar, N., Noy, N., Byrd, N., Roy, N., Momchev, N.,
+Chauhan, N., Sachdeva, N., Bunyan, O., Botarda, P., Caron, P., Rubenstein, P.K.,
+Culliton, P., Schmid, P., Sessa, P.G., Xu, P., Stanczyk, P., Tafti, P., Shivanna, R.,
+Wu, R., Pan, R., Rokni, R., Willoughby, R., Vallu, R., Mullins, R., Jerome, S.,
+Smoot, S., Girgin, S., Iqbal, S., Reddy, S., Sheth, S., Põder, S., Bhatnagar, S.,
+Panyam, S.R., Eiger, S., Zhang, S., Liu, T., Yacovone, T., Liechty, T., Kalra, U.,
+
+20
+
+D. Hu et al.
+
+Evci, U., Misra, V., Roseberry, V., Feinberg, V., Kolesnikov, V., Han, W., Kwon,
+W., Chen, X., Chow, Y., Zhu, Y., Wei, Z., Egyed, Z., Cotruta, V., Giang, M., Kirk,
+P., Rao, A., Black, K., Babar, N., Lo, J., Moreira, E., Martins, L.G., Sanseviero,
+O., Gonzalez, L., Gleicher, Z., Warkentin, T., Mirrokni, V., Senter, E., Collins, E.,
+Barral, J., Ghahramani, Z., Hadsell, R., Matias, Y., Sculley, D., Petrov, S., Fiedel,
+N., Shazeer, N., Vinyals, O., Dean, J., Hassabis, D., Kavukcuoglu, K., Farabet, C.,
+Buchatskaya, E., Alayrac, J.B., Anil, R., Dmitry, Lepikhin, Borgeaud, S., Bachem,
+O., Joulin, A., Andreev, A., Hardin, C., Dadashi, R., Hussenot, L.: Gemma 3
+technical report (2025), https://arxiv.org/abs/2503.19786
+66. Tian, Y., Tu, Z., Chen, H., Hu, J., Xu, C., Wang, Y.: U-dits: Downsample tokens
+in u-shaped diffusion transformers (2024)
+67. Valipour, M., Rezagholizadeh, M., Rajabzadeh, H., Kavehzadeh, P., Tahaei, M.,
+Chen, B., Ghodsi, A.: Sortednet: A scalable and generalized framework for training
+modular deep neural networks (2024), https://arxiv.org/abs/2309.00255
+68. Wan, T., Wang, A., Ai, B., Wen, B., Mao, C., Xie, C.W., Chen, D., Yu, F., Zhao,
+H., Yang, J., Zeng, J., Wang, J., Zhang, J., Zhou, J., Wang, J., Chen, J., Zhu, K.,
+Zhao, K., Yan, K., Huang, L., Feng, M., Zhang, N., Li, P., Wu, P., Chu, R., Feng,
+R., Zhang, S., Sun, S., Fang, T., Wang, T., Gui, T., Weng, T., Shen, T., Lin, W.,
+Wang, W., Wang, W., Zhou, W., Wang, W., Shen, W., Yu, W., Shi, X., Huang,
+X., Xu, X., Kou, Y., Lv, Y., Li, Y., Liu, Y., Wang, Y., Zhang, Y., Huang, Y., Li,
+Y., Wu, Y., Liu, Y., Pan, Y., Zheng, Y., Hong, Y., Shi, Y., Feng, Y., Jiang, Z.,
+Han, Z., Wu, Z.F., Liu, Z.: Wan: Open and advanced large-scale video generative
+models. arXiv preprint arXiv:2503.20314 (2025)
+69. Wang, F.Y., Huang, Z., Bergman, A.W., Shen, D., Gao, P., Lingelbach, M., Sun,
+K., Bian, W., Song, G., Liu, Y., et al.: Phased consistency model. arXiv preprint
+arXiv:2405.18407 (2024)
+70. Wang, H., Wu, Z., Liu, Z., Cai, H., Zhu, L., Gan, C., Han, S.: Hat: Hardware-aware
+transformers for efficient natural language processing. In: Annual Conference of the
+Association for Computational Linguistics (2020)
+71. Wu, C., Li, J., Zhou, J., Lin, J., Gao, K., Yan, K., ming Yin, S., Bai, S., Xu, X.,
+Chen, Y., Chen, Y., Tang, Z., Zhang, Z., Wang, Z., Yang, A., Yu, B., Cheng, C.,
+Liu, D., Li, D., Zhang, H., Meng, H., Wei, H., Ni, J., Chen, K., Cao, K., Peng,
+L., Qu, L., Wu, M., Wang, P., Yu, S., Wen, T., Feng, W., Xu, X., Wang, Y.,
+Zhang, Y., Zhu, Y., Wu, Y., Cai, Y., Liu, Z.: Qwen-image technical report (2025),
+https://arxiv.org/abs/2508.02324
+72. Wu, K., Peng, H., Zhou, Z., Xiao, B., Liu, M., Yuan, L., Xuan, H., Valenzuela,
+M., Chen, X.S., Wang, X., Chao, H., Hu, H.: Tinyclip: Clip distillation via affinity
+mimicking and weight inheritance. In: Proceedings of the IEEE/CVF International
+Conference on Computer Vision (ICCV). pp. 21970–21980 (October 2023)
+73. Wu, Y., Li, Y., Kag, A., Skorokhodov, I., Menapace, W., Ma, K., Sahni, A., Hu,
+J., Siarohin, A., Sagar, D., Wang, Y., Tulyakov, S.: Taming diffusion transformer
+for efficient mobile video generation in seconds (2025), https://arxiv.org/abs/
+2507.13343
+74. Wu, Y., Zhang, Z., Li, Y., Xu, Y., Kag, A., Sui, Y., Coskun, H., Ma, K., Lebedev,
+A., Hu, J., Metaxas, D.N., Wang, Y., Tulyakov, S., Ren, J.: Snapgen-v: Generating
+a five-second video within five seconds on a mobile device. In: Proceedings of the
+Computer Vision and Pattern Recognition Conference (CVPR). pp. 2479–2490
+(June 2025)
+
+SnapGen++
+
+21
+
+75. Xi, R., Zhang, Q., Gao, H., et al.: Sparse videogen: Accelerating video diffusion transformers with spatial-temporal sparsity. arXiv preprint arXiv:2502.01776
+(2025)
+76. Xia, Y., Ling, S., Fu, F., Wang, Y., Li, H., Xiao, X., Cui, B.: Training-free
+and adaptive sparse attention for efficient long video generation. arXiv preprint
+arXiv:2502.21079 (2025)
+77. Xie, E., Chen, J., Chen, J., Cai, H., Tang, H., Lin, Y., Zhang, Z., Li, M., Zhu, L.,
+Lu, Y., Han, S.: SANA: Efficient high-resolution text-to-image synthesis with linear
+diffusion transformers. In: The Thirteenth International Conference on Learning
+Representations (2025), https://openreview.net/forum?id=N8Oj1XhtYZ
+78. Xu, Y., Zhao, Y., Xiao, Z., Hou, T.: Ufogen: You forward once large scale text-toimage generation via diffusion gans. In: Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition. pp. 8196–8206 (2024)
+79. Yin, T., Gharbi, M., Park, T., Zhang, R., Shechtman, E., Durand, F., Freeman,
+W.T.: Improved distribution matching distillation for fast image synthesis. arXiv
+preprint arXiv:2405.14867 (2024)
+80. Yin, T., Gharbi, M., Zhang, R., Shechtman, E., Durand, F., Freeman, W.T., Park,
+T.: One-step diffusion with distribution matching distillation. In: CVPR (2024)
+81. Yin, T., Zhang, Q., Zhang, R., Freeman, W.T., Durand, F., Shechtman, E., Huang,
+X.: From slow bidirectional to fast autoregressive video diffusion models. In: CVPR
+(2025)
+82. Yu, J., Huang, L., Wang, S., Efrat, A., Cho, J., Brandt, J., Gao, T., Chen, W.,
+Han, T.: Slimmable neural networks. In: International Conference on Learning
+Representations (ICLR) (2019)
+83. Yu, J., Xu, Y., Koh, J.Y., Luong, T., Baid, G., Wang, Z., Vasudevan, V., Ku,
+A., Yang, Y., Ayan, B.K., Hutchinson, B., Han, W., Parekh, Z., Li, X., Zhang,
+H., Baldridge, J., Wu, Y.: Scaling autoregressive models for content-rich text-toimage generation. Transactions on Machine Learning Research (2022), https://
+openreview.net/forum?id=AFDcYJKhND, featured Certification
+84. Yuan, Y., Zhang, J., Sun, P., et al.: Native sparse attention: Hardware-aligned and
+natively trainable sparse attention. arXiv preprint arXiv:2502.11089 (2025)
+85. Zhang, Z., Xu, W., Wang, Y., et al.: Fast video generation with sliding tile attention. arXiv preprint arXiv:2502.04507 (2025)
+86. Zhao, Y., Xu, Y., Xiao, Z., Hou, T.: Mobilediffusion: Subsecond text-to-image
+generation on mobile devices. arXiv preprint arXiv:2311.16567 (2023)
+87. Zhuo, L., Du, R., Xiao, H., Li, Y., Liu, D., Huang, R., Liu, W., Zhu, X., Wang,
+F.Y., Ma, Z., Luo, X., Wang, Z., Zhang, K., Zhao, L., Liu, S., Yue, X., Ouyang, W.,
+Qiao, Y., Li, H., Gao, P.: Lumina-next : Making lumina-t2x stronger and faster
+with next-dit. In: Globerson, A., Mackey, L., Belgrave, D., Fan, A., Paquet, U.,
+Tomczak, J., Zhang, C. (eds.) Advances in Neural Information Processing Systems. vol. 37, pp. 131278–131315. Curran Associates, Inc. (2024). https://doi.
+org/10.52202/079017-4172, https://proceedings.neurips.cc/paper_files/
+paper/2024/file/ed2dad593d87ca474a636cba610a29d3-Paper-Conference.pdf
+
+Supplementary Material for SnapGen++ :
+Unleashing Diffusion Transformers for Efficient
+High-Fidelity Image Generation on Edge Devices
+
+A
+
+Discussion of On-Device Latency
+
+We report the per-step denoising latency and total generation time in Tab. 1.
+Note that the VAE decoder requires approximately 120 ms [29], and additional
+components such as latent scaling, scheduler stepping, and CLIP embedding
+introduce negligible latency, similar to observations in [29, 42]. Thanks to our
+proposed Adaptive Sparse Self-Attention, the quantized full model runs on mobile devices without out-of-memory issues, even with attention computed over
+4096 tokens at a dimension of 1024.
+Table 1: Latency and Generation Time of Our Models
+Model
+Ours-tiny
+Ours-small
+Ours-full*
+
+Param.(B)
+
+Per-step
+Latency(ms)
+
+4-step
+Generation(s)
+
+0.3
+0.4
+1.6
+
+280
+360
+1580
+
+1.2
+1.8
+6.7
+
+“∗”: 4-bit weight quantized
+
+B
+
+Demo on Mobile Device
+
+We include an on-device demonstration on the project page, showcasing our
+small model (0.4B). It achieves a generation time of 1.8 s per image and produces high-quality outputs at 1024×1024 resolution on an iPhone 16 Pro Max.
+The application is implemented using the open-source Swift Core ML Diffusers
+framework. Two screenshots of on-device generation on an iPhone 16 Pro Max
+are shown in Fig. 1, featuring results from our small and full variant with 4bit quantization. Upon launching the app, users can input textual prompts and
+generate corresponding images by simply tapping the “Generate” button.
+
+23
+
+Ours-small (0.4B)
+
+Ours-full (1.6B)
+w/ 4-bit quantization
+
+Fig. 1: On-device Demo. Screenshots from our on-device application running on an
+iPhone 16 Pro Max. The left panel shows results from the small model (0.4B), and the
+right panel shows results from the full variant (1.6B) with 4-bit quantization.
+
+24
+
+C
+
+On-device Deployment Details
+
+To enable mobile-friendly deployment, we optimize the model to minimize computational overhead by reducing operations such as transpose and reshape. We
+structure the model in a convolutional fashion, where the channel dimension is
+placed as the third-to-last dimension (i.e., (B, C, H, W )), rather than following
+the conventional transformer layout of (B, L, D). We reimplement the attention mechanism using split einsum operations to improve on-device efficiency.
+For Blockwise Neighborhood Attention (BNA), computations for each block are
+executed in parallel through a for-loop, enabling efficient execution on mobile
+hardware. Finally, the model is exported via CoreML to generate a computation
+graph for deployment.
+To deploy the full model (1.6B) on deivce, we quantize all linear and convolutional layer weights using k-means clustering over their values. Most layers
+are quantized to 4 bits (16 clusters), while more sensitive layers are assigned 8
+bits. Sensitivity is determined with a simple heuristic: for each layer, we measure the mean-squared error (MSE) between the layer’s quantized output and
+the corresponding output from the unquantized model, when quantizing that
+layer in isolation. Layers with the largest degradation in MSE are designated as
+sensitive and quantized at 8 bits, resulting in an overall average quantization of
+4.3 bits. After quantization, we freeze the weights and fine-tune the remaining
+parameters, such as biases and normalization layers, using self-distillation for
+several thousand iterations.
+
+D
+
+Training Implementation Details
+
+We adopt FSDP2 for distributed training across 32 nodes, each equipped with
+8 A100 GPUs (80 GB). The model is initially trained at a resolution of 2562
+with a global batch size of 8192 using the Adam optimizer and a learning rate of
+1 × 10−4 for 400K iterations under elastic training. Subsequently, the resolution
+is increased to 10242 with a global batch size of 2048 and gradient checkpointing enabled. This stage incorporates knowledge distillation (KD) and continues
+under elastic training for an additional 100K iterations.
+For the step-distillation stage (K-DMD), we set the time shift to 3, following
+the few-step teacher configuration in [52]. The teacher in the DMD objective
+employs cfg = 4, consistent with the default setting of Qwen-Image [71]. We
+apply LoRA to both the student network and the critic, using a rank of 64 and
+α = 128. The student is updated every 5 iterations. Training is conducted for
+10K iterations across 4 nodes (global batch size 512) using the Adam optimizer
+with a learning rate of 1 × 10−4 and β = (0, 0.99).
+
+25
+
+E
+
+Additional Illustration of Blockwise Neighborhood
+Attention
+
+In Fig. 2, we illustrate BNA under different configurations. Specifically, configurations (b) and (c) in BNA produce spatial neighbor coverage similar to the
+standard neighborhood attention with three token-level spatial neighbors in (a),
+while configurations (e) and (f) correspond closely to the five-neighbor case in
+(d). By adjusting the block number b and neighborhood radius r, one can flexibly
+control the sparsity of BNA to balance computational efficiency and representational fidelity. In our experiments setting we set b to 16 and r to 1, essentially
+yields 9 spatial neighbor tokens at 10242 resolution.
+
+(a) Self Attention Mask
+with 3 spatial neighbors
+
+(b) Blockwise Neighborhood
+Attention with (b=8, r=1)
+
+(c) Blockwise Neighborhood
+Attention with (b=16, r=3)
+
+(d) Self Attention Mask
+with 5 spatial neighbors
+
+(e) Blockwise Neighborhood
+Attention with (b=8, r=2)
+
+(f) Blockwise Neighborhood
+Attention with (b=16, r=5)
+
+Fig. 2: Illustration of Blockwise Neighborhood Attention. Visualization of BNA
+under different hyperparameter settings of block number (b) and neighborhood radius
+(r), showing the corresponding spatial neighbor coverage and attention sparsity.
+
+F
+
+Detailed Results on T2I Benchmarks
+
+We present detailed results for DPG-Bench in Tab. 2, GenEval in Tab. 3 and
+T2I-CompBench in Tab. 4.
+
+26
+
+Table 2: Detailed Results of DPG-Bench Comparisons.
+Model
+
+Param.(B) Global Entity Attribute Relation Other Overall ↑
+
+SnapGen [29]
+PixArt-α [12]
+PixArt-Σ [10]
+SANA [77]
+LUMINA-Next [87]
+SD3-Medium [18]
+SDXL [55]
+Playgroundv2.5 [38]
+IF-XL [15]
+SD3.5-Large [1]
+Flux.1-dev [37]
+HiDream-I1-Full [8]
+Qwen-Image [71]
+
+0.4
+0.6
+0.6
+1.6
+2.0
+2.0
+2.6
+2.6
+5.5
+8.1
+12
+17
+20
+
+88.3
+75.0
+86.9
+86.0
+82.8
+83.5
+83.3
+83.1
+77.7
+87.4
+74.4
+76.4
+91.3
+
+85.1
+79.3
+82.9
+91.5
+88.7
+89.6
+82.4
+82.6
+81.2
+92.1
+90.0
+90.2
+91.6
+
+87.0
+78.6
+88.9
+88.9
+86.4
+86.7
+80.9
+81.2
+83.3
+90.0
+89.9
+89.5
+92.0
+
+87.3
+82.6
+86.6
+91.9
+80.5
+93.2
+86.8
+84.1
+81.8
+88.2
+90.9
+93.7
+94.3
+
+87.6
+77.0
+87.7
+90.7
+81.8
+92.5
+80.4
+83.5
+82.9
+88.1
+88.3
+91.8
+92.7
+
+81.1
+71.1
+80.5
+84.8
+74.6
+85.1
+74.7
+75.5
+75.6
+85.6
+83.8
+85.9
+88.3
+
+Ours-tiny
+Ours-small
+Ours-full
+
+0.3
+0.4
+1.6
+
+88.5
+84.2
+85.7
+
+90.2
+90.9
+91.5
+
+88.8
+89.0
+89.6
+
+92.6
+93.1
+94.5
+
+78.8
+79.6
+80.4
+
+84.6
+85.2
+87.2
+
+Table 3: Detailed Results of GenEval Bench Comparisons.
+Model
+
+Param.(B)
+
+Single Two
+Color
+Counting Colors Position
+Overall ↑
+Object Objects
+Attr.
+
+SnapGen [29]
+PixArt-α [12]
+PixArt-Σ [10]
+SANA [77]
+LUMINA-Next [87]
+SD3-Medium [18]
+SDXL [55]
+Playgroundv2.5 [38]
+IF-XL [15]
+SD3.5-Large [1]
+FLUX.1-dev [37]
+HiDream-I1-Full [8]
+Qwen-Image [71]
+
+0.4
+0.6
+0.6
+1.6
+2.0
+2.0
+2.6
+2.6
+5.5
+8.1
+12
+17
+20
+
+1.00
+0.98
+0.99
+0.99
+0.92
+0.98
+0.98
+0.98
+0.97
+0.98
+0.98
+1.00
+0.99
+
+0.84
+0.50
+0.65
+0.77
+0.46
+0.74
+0.74
+0.77
+0.74
+0.89
+0.81
+0.98
+0.92
+
+0.60
+0.44
+0.46
+0.62
+0.48
+0.63
+0.39
+0.52
+0.66
+0.73
+0.74
+0.79
+0.89
+
+0.88
+0.80
+0.82
+0.88
+0.70
+0.67
+0.85
+0.84
+0.81
+0.83
+0.79
+0.91
+0.88
+
+0.18
+0.08
+0.12
+0.21
+0.09
+0.34
+0.15
+0.11
+0.13
+0.34
+0.22
+0.60
+0.76
+
+0.45
+0.07
+0.12
+0.47
+0.13
+0.36
+0.23
+0.17
+0.35
+0.47
+0.45
+0.72
+0.77
+
+0.66
+0.48
+0.53
+0.66
+0.46
+0.62
+0.55
+0.56
+0.61
+0.71
+0.66
+0.83
+0.87
+
+Ours-tiny
+Ours-small
+Ours-full
+
+0.3
+0.4
+1.6
+
+1.00
+1.00
+1.00
+
+0.91
+0.91
+0.97
+
+0.62
+0.64
+0.66
+
+0.85
+0.89
+0.90
+
+0.26
+0.22
+0.32
+
+0.56
+0.55
+0.70
+
+0.69
+0.70
+0.76
+
+27
+Table 4: Detailed Results of T2I CompBench Comparisons.
+Model
+
+Param.(B) Color Complex Nonspatial Shape Spatial Texture Overall↑
+
+PixArt-α [12]
+PixArt-Σ [10]
+SANA [77]
+LUMINA-Next [87]
+SD3-Medium [18]
+SDXL [55]
+Playgroundv2.5 [38]
+IF-XL [15]
+SD3.5-Large [1]
+FLUX.1-dev [37]
+HiDream-I1-Full [8]
+Qwen-Image [71]
+
+0.6
+0.6
+1.6
+2.0
+2.0
+2.6
+2.6
+5.5
+8.1
+12
+17
+20
+
+0.416
+0.585
+0.660
+0.511
+0.794
+0.570
+0.644
+0.591
+0.768
+0.764
+0.749
+0.836
+
+0.334
+0.380
+0.377
+0.350
+0.384
+0.331
+0.364
+0.354
+0.382
+0.374
+0.401
+0.399
+
+0.308
+0.309
+0.312
+0.303
+0.315
+0.311
+0.308
+0.311
+0.316
+0.307
+0.314
+0.317
+
+0.389
+0.479
+0.529
+0.333
+0.582
+0.481
+0.486
+0.512
+0.591
+0.501
+0.592
+0.605
+
+0.197
+0.244
+0.322
+0.185
+0.324
+0.199
+0.217
+0.182
+0.275
+0.253
+0.399
+0.443
+
+0.461
+0.566
+0.652
+0.438
+0.731
+0.520
+0.607
+0.577
+0.712
+0.627
+0.696
+0.743
+
+0.351
+0.427
+0.476
+0.353
+0.522
+0.402
+0.437
+0.421
+0.507
+0.471
+0.525
+0.557
+
+Ours-tiny
+Ours-small
+Ours-full
+
+0.3
+0.4
+1.6
+
+0.765
+0.770
+0.794
+
+0.372
+0.370
+0.375
+
+0.316
+0.316
+0.316
+
+0.545 0.331
+0.551 0.350
+0.600 0.419
+
+0.680
+0.679
+0.712
+
+0.502
+0.506
+0.536
+
+G
+
+Qualitative Comparison on ImageNet
+
+We present some visual results of ImageNet-1K between our 0.4B small model
+(Validation Loss = 0.5090) and SnapGen U-Net [29] (0.4B, Validation Loss =
+0.5131) in Fig. 3. Our model produces sharper textures, more consistent colors,
+and improved structural fidelity across diverse categories.
+
+H
+
+Additional Qualitative Comparison on T2I
+
+To further demonstrate the visual fidelity and prompt adherence of our model,
+we provide additional qualitative comparisons on text-to-image (T2I) generation
+tasks. Our models are evaluated across diverse prompts spanning objects, scenes,
+and artistic compositions, highlighting their ability to produce high-quality, semantically accurate, and visually consistent outputs. As shown in Fig. 4 and
+Fig. 5, our approach demonstrates competitive visual quality and strong alignment with textual descriptions, while achieving results comparable to or better
+than baseline methods with significantly larger parameter counts.
+
+28
+
+Fig. 3: Qualitative comparison on ImageNet-1K. Visual comparison between ondevice models SnapGen [29] (0.4B, left in each pair, Val Loss = 0.5131) and our small
+model (0.4B, right in each pair, Val Loss = 0.5090). Our model produces sharper textures, more consistent colors, and improved structural fidelity across diverse categories.
+
+29
+
+Ours-small
+0.4B
+
+Ours-full
+1.6B
+
+SANA
+1.6B
+
+SD3-M
+2B
+
+SD3.5-L
+8.1B
+
+Flux.1-dev
+12B
+
+HiDream-I1
+17B
+
+Handsome man, serious, white hair, fantasy, looks away, book cover
+
+Epic long distance cityscape photo of New York City …in rainforest, at sunset, …, golden light
+
+a bloody mary cocktail next to a napkin
+
+…, of a two women, skin to skin touch face, …, skin texture, Rembrandt light, soft shadows
+
+cute rusty cyberpunk alien robot carrying a backpack, …
+
+realist portrait …, sensual bengali girl, full body green water algae …, very detailed faces
+
+A dog that has been meditating all the time
+
+Fig. 4: Additional Qualitative Comparison. Our models demonstrate competitive
+visual quality and superior prompt-following ability. Input text prompts are shown
+above each image grid; all images are generated at 10242 resolution. Zoom in for details.
+
+30
+
+Ours-small
+0.4B
+
+Ours-full
+1.6B
+
+SANA
+1.6B
+
+SD3-M
+2B
+
+SD3.5-L
+8.1B
+
+Flux.1-dev
+12B
+
+HiDream-I1
+17B
+
+beautiful lady, …, dark makeup, wearing a floral blue vest top, soft light, dark grey background
+
+Photo of a rhino dressed suit and tie sitting at a table in a bar with a bar stools, …
+
+California santa monica, sunsetsparkling, ..., ultra photoreal, full color, …, high contrast
+
+…, lit by the soft glow of a neon sign in a dimly lit, …, hinting at a narrative of longing and nostalgia.
+…
+
+outdoor white bed with a view
+
+female 1950s detective in futuristic city, fedora, realistic colour
+…
+
+hyperealistic pirate skull
+
+Fig. 5: Additional Qualitative Comparison. Our models demonstrate competitive
+visual quality and superior prompt-following ability. Input text prompts are shown
+above each image grid; all images are generated at 10242 resolution. Zoom in for details.
+
+

@@ -1,0 +1,2649 @@
+Technical Report
+
+S ANA : E FFICIENT H IGH -R ESOLUTION I MAGE S YN THESIS WITH L INEAR D IFFUSION T RANSFORMERS
+Enze Xie1∗ , Junsong Chen1∗ , Junyu Chen2,3 , Han Cai1 , Haotian Tang2 ,
+Yujun Lin2 , Zhekai Zhang2 , Muyang Li2 , Ligeng Zhu1 , Yao Lu1 , Song Han1,2
+1
+
+NVIDIA 2 MIT 3 Tsinghua University
+Project Page: nvlabs.github.io/Sana
+
+arXiv:2410.10629v3 [cs.CV] 20 Oct 2024
+
+Res:4352x3584
+
+E6F0E7 F7E8E6 E
+
+Res:4096x4096
+
+(a). Generation results from our 1.6B models
+Flux-Dev
+
+TODO: x the teaser
+
+23.0 Flux-Dev
+
+SD3
+
+4.4
+
+PixArt-Σ
+
+SD3
+
+2.7
+
+SANA-1.6B
+
+1.2
+
+SANA-0.6B
+
+0.9
+0
+
+1,023.0
+230.0
+
+PixArt-Σ
+
+25x
+6
+
+12
+
+18
+
+186.0
+
+SANA-1.6B
+
+15.9
+
+SANA-0.6B
+
+9.6
+
+24
+
+0
+
+(b). Generation latency (s) on 1024x1024
+
+106x
+275
+
+550
+
+825
+
+1100
+
+(c). Generation latency (s) on 4096x4096
+
+Figure 1: An overview of generated images and inference latency of Sana.
+
+A BSTRACT
+
+￼
+
+We introduce Sana, a text-to-image framework that can efficiently generate images
+up to 4096×4096 resolution. Sana can synthesize high-resolution, high-quality
+images
+with strong text-image alignment at a remarkably fast speed, deployable
+fi
+on laptop GPU. Core designs include: (1) Deep compression autoencoder: unlike traditional AEs, which compress images only 8×, we trained an AE that can
+compress images 32×, effectively reducing the number of latent tokens. (2) Linear DiT: we replace all vanilla attention in DiT with linear attention, which is
+more efficient at high resolutions without sacrificing quality. (3) Decoder-only
+text encoder: we replaced T5 with modern decoder-only small LLM as the text
+encoder and designed complex human instruction with in-context learning to enhance the image-text alignment. (4) Efficient training and sampling: we propose
+Flow-DPM-Solver to reduce sampling steps, with efficient caption labeling and
+selection to accelerate convergence. As a result, Sana-0.6B is very competitive
+with modern giant diffusion model (e.g. Flux-12B), being 20 times smaller and
+100+ times faster in measured throughput. Moreover, Sana-0.6B can be deployed
+on a 16GB laptop GPU, taking less than 1 second to generate a 1024×1024 resolution image. Sana enables content creation at low cost. Code and model will be
+publicly released.
+∗ Project co-lead.
+
+1
+
+working
+
+Technical Report
+
+1
+
+I NTRODUCTION
+
+In the past year, latent diffusion models have made significant progress in text-to-image research
+and have generated substantial commercial value. On one hand, there is a growing consensus among
+researchers regarding several key points: (1) Replace U-Net with Transformer architectures (Chen
+et al., 2024b;a; Esser et al., 2024; Labs, 2024), (2) Using Vision Language Models (VLM) for
+auto-labelling images (Chen et al., 2024b; OpenAI, 2023; Zhuo et al., 2024; Liu et al., 2024) (3)
+Improving Variational Autoencoders (VAEs) and Text encoder (Podell et al., 2023; Esser et al.,
+2024; Dai et al., 2023) (4) Achieving ultra High-resolution image generation (Chen et al., 2024a),
+etc. On the other hand, industry models are becoming increasingly large, with parameter counts
+escalating from PixArt’s 0.6B parameters to SD3 at 8B, LiDiT at 10B, Flux at 12B, and Playground
+v3 at 24B. This trend results in extremely high training and inference costs, creating challenges for
+most consumers who find these models difficult and expensive to use. Given these challenges, a
+pivotal question arises: Can we develop a high-quality and high-resolution image generator that is
+computationally efficient and runs very fast on both cloud and edge devices?
+Flux-dev
+
+1023
+469
+
+Sana Baseline
++ Deep Compression
+AutoEncoder
+
+41
+
++ Linear DiT
+
+24
+
++ Kernel Fusion
+
+21
+
++ Flow DPM-Solver
+(Sana nal version)
+
+9.6
+
+1.7x
+
+Params: 12B, GenEval: 0.67, DPG: 84.0
+
+11.4x
+
+1.1x
+2.2x
+Params: 0.6B, GenEval: 0.64, DPG:83.6
+
+106x
+
+Figure 2: Algorithm and system co-optimize reduce the inference latency of 4096×4096 image
+generation, from 469 seconds to 9.6 seconds, and achieve 106× faster than the current SOTA model,
+FLUX. The numbers are measured with batch size 1 on an A100 GPU.
+This paper proposes Sana, a pipeline designed to efficiently and cost-effectively train and synthesize
+images at resolutions ranging from 1024×1024 to 4096×4096 with high quality. To our knowledge, no published works have directly explored 4K resolution image generation, except for PixArtΣ (Chen et al., 2024a). However, PixArt-Σ is limited to generating images close to 4K resolution
+(3840×2160) and is relatively slow when producing such high-resolution images. To achieve this
+ambitious goal, we propose several core designs:
+Deep Compression Autoencoder: We introduce a new Autoencoder (AE) in Section 2.1 that aggressively increases the scaling factor to 32. In the past, mainstream AEs only compressed the
+image’s length and width with a factor of 8 (AE-F8). Compared with AE-F8, our AE-F32 outputs
+16 × fewer latent tokens, which is crucial for efficient training and generating ultra-high-resolution
+images, such as 4K resolution.
+Efficient Linear DiT: We introduce a new linear DiT to replace vanilla quadratic attention modules
+(Section 2.2). The computational complexity of the original DiT’s11.4x
+self-attention is O(N2 ), which
+increases quadratically when processing high-resolution
+images.
+We
+replace all vanilla attention
+1.7x
+with linear attention, reducing the computational complexity from O(N2 ) to O(N). At the same
+time, we propose Mix-FFN, which integrates 3×31.1x
+depth-wise convolution into MLP to aggregate
+the local information of tokens. We argue that linear attention can achieve results comparable to
+2.2x
+vanilla attention with proper design and is more efficient
+for high-resolution image generation (e.g.,
+accelerating by 1.7× at 4K). Additionally, the indirect benefit of Mix-FFN is that we do not need
+position encoding (NoPE). For the first time, we removed the positional embedding in DiT and find
+no quality loss.
+fi
+
+Decoder-only Small LLM as Text Encoder: In Section 2.3, we utilize the latest Large Language
+Model (LLM), Gemma, as our text encoder to enhance the understanding and reasoning capabilities
+regarding user prompts. Although text-to-image generation models have advanced significantly over
+the years, most existing models still rely on CLIP or T5 for text encoding, which often lack robust
+text comprehension and instruction-following abilities. Decoder-only LLMs, such as Gemma, exhibit strong text understanding and reasoning capabilities, demonstrating an ability to follow human
+instructions effectively. In this work, we first address the training instability issues that arise from directly adopting an LLM as a text encoder. Secondly, we design complex human instructions (CHI) to
+2
+
+E6
+
+Technical Report
+
+leverage the LLM’s powerful instruction-following, in-context learning, and reasoning capabilities
+to improve image-text alignment.
+Efficient Training and Inference Strategy: In Section 3.1, we propose a set of automatic labelling
+and training strategies to improve the consistency between text and images. First, for each image, we
+utilize multiple VLMs to generate re-captions. Although the capabilities of these VLMs vary, their
+complementary strengths improve the diversity of the captions. In addition, we propose a clipscorebased training strategy (Section 3.2), where we dynamically select captions with high clip scores
+for the multiple captions corresponding to an image based on probability. Experiments show that
+this approach improve training convergence and text-image alignment. Furthermore, We propose a
+Flow-DPM-Solver that reduces the inference sampling steps from 28-50 to 14-20 steps compared to
+the widely used Flow-Euler-Solver, while achieving better results.
+In conclusion, our Sana-0.6B achieves a throughput that is over 100× faster than the current state-ofthe-art method (FLUX) for 4K image generation (Figure 2), and 40× faster for 1K resolution (Figure 4), while delivering competitive results across many benchmarks. In addition, we quantize
+Sana-0.6B and deploy it on an edge device, as detailed in Section 4. It takes only 0.37s to generate
+a 1024×1024 resolution image on a customer-grade 4090 GPU, providing a powerful foundation
+model for real-time image generation. We hope that our model can be efficiently utilized by all
+industry professionals and everyday users, offering them significant business value.
+
+2
+
+M ETHODS
+
+2.1
+
+D EEP C OMPRESSION AUTOENCODER
+
+2.1.1
+
+P RELIMINARY
+
+To mitigate the excessive training and inference costs associated with directly running diffusion
+models in pixel space, Rombach et al. (2022) proposed latent diffusion models that operate in a
+compressed latent space produced by pre-trained autoencoders. The most commonly used autoencoders in previous latent diffusion works (Peebles & Xie, 2023; Bao et al., 2022; Cai et al., 2024;
+Esser et al., 2024; Dai et al., 2023; Chen et al., 2024b;a) feature a down-sampling factor of F = 8,
+H
+W
+mapping images from pixel space RH×W ×3 to latent space R 8 × 8 ×C , where C represents the
+number of latent channels. In DiT-based methods (Peebles & Xie, 2023), the number of tokens processed by the diffusion models is also influenced by another hyper-parameter, P , known as patch
+size. The latent features are grouped into patches of size P × P , resulting in PHF × PWF tokens. A
+typical patch size in previous works is 2.
+In summary, previous latent diffusion models (LDM), e.g. PixArt (Chen et al., 2024b), SD3 (Esser
+et al., 2024) and Flux (Labs, 2024), usually employ AE-F8C4P2 or AE-F8C16P2, where the AE
+compresses images by 8× and DiT compresses by 2×. In our Sana, we aggressively scale the
+compression factor to 32× and propose several techniques to maintain the quality.
+2.1.2
+
+AUTOENCODER D ESIGN P HILOSOPHY
+
+Unlike the previous AE-F8, we aim to increase the compression ratio more aggressively. The motivation is that high-resolution images naturally contain more redundant information. Moreover,
+efficient training and inference of high-resolution images (e.g., 4K) necessitate a high compression
+ratio for the autoencoder. Table 1 illustrates that on MJHQ-30K, although previous methods (e.g.,
+SDv1.5) have attempted to use AE-F32C64, the quality remains significantly inferior to that of AEF8C4. Our AE-F32C32 effectively bridges this quality gap, achieving reconstruction capabilities
+comparable to SDXL’s AE-F8C4. We believe that the minor difference in AE will not become a
+bottleneck for DiT’s capability.
+Moreover, instead of increasing the patch size P , we argue that the autoencoders should take full
+responsibility for compression, allowing the latent diffusion models to focus solely on denoising.
+Therefore, we develop an AE with a down-sampling factor of F = 32, Channel C = 32, and run
+diffusion models in its latent space with a patch size of 1 (AE-F32C32P1). This design reduces the
+number of tokens by 4×, significantly improving training and inference speed while lowering GPU
+memory requirements.
+3
+
+Technical Report
+
+2.1.3
+
+A BLATION OF AUTO E NCODER D ESIGNS
+
+From the perspective of model structure, we implement several adjustments to accelerate convergence. Specifically, We replace the vanilla self attention mechanism with linear attention blocks to
+improve the efficiency of high-resolution generation. Additionally, from a training standpoint, we
+propose a multi-stage training strategy to improve training stability, which involving finetune our
+AE-F32C32 on 1024 × 1024 images to achieve better reconstruction results on high-resolution data.
+Can we compress tokens in DiT using a
+larger patch size? We compare AE-F8C16P4, Table 1: Reconstruction capability of different
+AE-F16C32P2 and AE-F32C32P1. These three Autoencoders.
+settings compress a 1024×1024 image into the
+Autoencoder
+rFID ↓ PSNR ↑ SSIM ↑ LPIPS ↓
+same number of token numbers 32 × 32. As
+F8C4 (SDXL)1
+0.31
+31.41
+0.88
+0.04
+shown in Figure 3(a), although AE-F8C16 exF32C64 (SD)2
+0.82
+27.17
+0.79
+0.09
+F32C32 (Ours)
+0.34
+29.29
+0.84
+0.05
+hibits the best reconstruction ability (rFID:
+F8C16<F16C32<F32C32), we empirically
+find that the generation results of F32C32 are superior (FID: F32C32P1<F16C32P2<F8C16P4).
+This indicates that allowing the autoencoder to focus solely on high-ratio compression and the diffusion model to concentrate on denoising is the optimal choice.
+F8C16P4
+
+F16C32P2
+
+(rFID=0.09)
+
+(rFID=0.16)
+
+150
+
+F32C32P1
+
+F32C16P1
+
+(rFID=0.46)
+
+(rFID=0.86)
+
+26.2
+
+F32C64P1
+
+33
+
+100
+
+F32C32P1
+
+(rFID=0.31)
+
+(rFID=0.46)
+
+26
+
+24
+22.1
+
+23.8
+15
+
+50
+0
+
+6
+
+18
+5k
+
+10k
+
+17k
+
+35k
+
+FID comparison (steps)
+
+5k
+
+10k
+
+17k
+
+5k
+
+35k
+
+CLIP score comparison (steps)
+
+10k
+
+17k
+
+21.6
+35k
+5k
+
+FID comparison (steps)
+
+(a) Ablation on where to compress: AE / DiT
+
+10k
+
+17k
+
+35k
+
+CLIP score comparison (steps)
+
+(b) Ablation on the effect #channels of AE-F32.
+
+Figure 3: Ablation study on our deep compression autoencoder (AE).
+TODO: in latex caption, describe what is F, C, P, and share the ablation insights.
+
+Different Channels in AE-F32: We explore various channel configurations and finally choose C=32
+as our optimal setting. As shown in Figure 3(b), fewer channels converge more quickly, but the
+reconstruction quality is worse. We observe that after 35K training steps, the convergence speeds of
+C=16 and C=32 are similar; however, C=32 yields better reconstruction metrics, resulting in better
+FID and CLIP scores. Although C=64 offers superior reconstruction, its following DiT’s training
+convergence speed is significantly slower than that of C=32.
+
+Done
+
+2.2
+
+E FFICIENT L INEAR D I T D ESIGN
+
+(b). CLIP score comparison of different DiT
+scaling.
+
+(a). FID comparison of different DiT scaling.
+
+The self-attention used by DiT has a computational complexity of O(N2 ), resulting in
+low computational efficiency when processing
+high-resolution images and incurring significant overhead. To address this issue, we first
+proposed linear DiT, which completely replaces
+the original self-attention with linear attention,
+achieving higher computational efficiency in
+high-resolution generation without compromising performance. In addition, we employ MixFFN to replace the original MLP-FFN, incorporating 3×3 depth-wise convolution to better
+aggregate token information. These micro designs are inspired by Cai et al. (2023); Xie et al.
+(2021), but we keep DiT’s macro architecture
+design to maintain simplicity and scalability.
+
+FLUX-Schnell
+
+FLUX-Dev
+
+Sana-1.6B (Ours)
+SD3-Medium
+
+Sana-0.6B (Ours)
+
+590M Params
+0.64 GenEval
+
+40x acceleration
+PlayGroundv2.5
+PixArt-Σ
+SDXL
+LUMINA-Next
+
+Figure 4: Comparison between Sana and state-ofthe-art diffusion models under 1024×1024 resolution. All models are tested on an A100 GPU.
+Sana provides 0.64 GenEval overall performance
+with only 590M model parameters.
+
+1 https://huggingface.co/stabilityai/sdxl-vae
+2 https://github.com/CompVis/latent-diffusion
+
+4
+
+E6F0E F7E8E
+7
+6
+
+Technical Report
+
+Linear Attention
+
+<Complex Human Instruction> <User Prompt>
+Given a user prompt, generate an "Enhanced prompt"
+that provides detailed visual descriptions suitable for
+image generation. Evaluate the level of detail in the
+user prompt:
+- If the prompt is simple, focus on adding specifics
+about colors, shapes, sizes, textures, and spatial
+relationships to create vivid and concrete scenes.
+Examples of how to transform or refine prompts:
+- User Prompt: A cat sleeping -> Enhanced: A small,
+fluffy white cat curled up in a round shape, sleeping
+peacefully on a warm sunny windowsill, surrounded by
+pots of blooming red flowers.
+Please generate only the enhanced description for the
+prompt below and avoid including any additional
+commentary or evaluations:
+
+Small LLM
+
+E6F0E7 F7E8E6
+
+Mix-FFN
+
+nxd
+
+Scale
+
+1 x 1 ConvLayer
+
+nxd
+
+Time Emb
+
+MatMul
+dxd
+
+nxd
+
+MatMul
+
+Pos Emb
+
+User Prompt: A cyberpunk cat with a
+neon sign that says "SANA" .
+
+ReLU
+
+dxn
+
+Mix FFN
+
+Cross Attn
+
+Deep
+Compression
+AutoEncoder (32x)
+
+Linear Attn
+
+ReLU
+
+Linear DiT (N x Blocks)
+
+(a). Architecture overview of our Sana.
+
+nxd
+
+ReLU
+
+nxd
+
+3 x 3 ConvLayer
+
+dxn
+
+Linear
+
+Linear
+
+Linear
+
+Q
+
+K
+
+V
+
+1 x 1 ConvLayer
+
+nxd
+
+Cost : O(n)
+
+Scale
+
+(b). Linear DiT Module.
+
+nxd
+
+Figure 5: Overview of Sana: Fig. (a) describes the high-level training pipeline, containing our 32×
+deep compression Autoencoder, Linear DiT, and complex human instruction. Note that Positional
+embedding is not required in our framework. Fig. (b) describes the detailed design of the Linear
+Attention and Mix-FFN in Linear DiT.
+
+MatMul
+
+User Prompt
+
+Complex human instruction
+
+<Complex Human Instruction> <User Prompt>
+
+Given a user prompt, generate an "Enhanced prompt" that
+provides detailed visual descriptions suitable for image
+generation. Evaluate the level of detail in the user prompt:
+- If the prompt is simple, focus on adding specifics about
+colors, shapes, sizes, textures, and spatial relationships to
+create vivid and concrete scenes.
+Examples of how to transform or refine prompts:
+- User Prompt: A cat sleeping -> Enhanced: A small, fluffy
+white cat curled up in a round shape, sleeping peacefully on
+a warm sunny windowsill, surrounded by pots of blooming
+red flowers.
+Please generate only the enhanced description for the
+prompt below and avoid including any additional
+commentary or evaluations:
+
+Linear Attention block. An illustration of our utilized linear attention module is provided in Figure 5. To reduce computational complexity, we replace the traditional softmax attention with ReLU
+linear attention (Katharopoulos et al., 2020). While ReLU linear attention and other variants (Cai
+et al., 2023; Wang et al., 2020; Shen et al., 2021; Bolya et al., 2022) have primarily been explored in
+high-resolution dense prediction tasks, our work represents an early exploration to demonstrate the
+effectiveness of linear attention in image generation.
+User Prompt: A cat and a dog.
+
+nxd
+
+M
+
+dx
+
+Relu
+nxd
+
+Relu
+
+dx
+
+Linea
+
+Linea
+
+Q
+
+K
+
+TODO: @enze,
+replace
+the prompt with a shorter
+one.
+The computational benefits of our approach are evident in1.the
+implementation.
+As shown
+in Eq. 1,
+
+Working
+
+instead of computing attention for each query, we compute shared terms
+P
+
+N
+T
+j=1 ReLU(Kj )
+
+
+
+d×1
+
+P
+
+N
+T
+j=1 ReLU(Kj ) Vj
+
+
+
+∈ Rd×d
+
+∈R
+and
+only once. These shared terms can then be reused for each query,
+leading to a linear computational complexity of O(N ) in both memory and computation.
+
+  \vspace {-0.5em} \scalebox {1}{ $O_i = \sum _{j=1}^{N} \frac {\text {ReLU}(Q_i) \text {ReLU}(K_j)^T V_j}{\sum _{j=1}^{N} \text {ReLU}(Q_i) \text {ReLU}(K_j)^T} = \frac {\text {ReLU}(Q_i) \left ( \sum _{j=1}^{N} \text {ReLU}(K_j)^T V_j \right )}{\text {ReLU}(Q_i) \left ( \sum _{j=1}^{N} \text {ReLU}(K_j)^T \right )}$ } \label {eq:relu_linear_attention} \vspace {-0.5em} 
+
+(1)
+
+Mix-FFN block. As discussed in EfficientViT (Cai et al., 2023), linear attention models benefit from
+reduced computational complexity and lower latency compared to softmax attention. However, the
+absence of a non-linear similarity function may lead to sub-optimal performance. We observe a similar conclusion in image generation, where linear attention models suffer from much slower convergence despite eventually achieving comparable performance. To further improve training efficiency,
+we replace the original MLP-FFN with Mix-FFN. The Mix-FFN consists of an inverted residual
+block, a 3×3 depth-wise convolution, and a Gated Linear Unit (GLU) (Dauphin et al., 2017). The
+depth-wise convolution enhances the model’s ability to capture local information, compensating for
+the weaker local information-capturing ability of ReLU linear attention. Performance ablations for
+the model design space are shown in Table 8.
+DiT without Positional Encoding (NoPE). We are surprised that we can remove Positional Embedding without any loss in performance. Some earlier theoretical and practical works have mentioned
+that introducing 3×3 convolution with zero padding can implicitly incorporate the position information (Islam et al., 2020; Xie et al., 2021). In contrast to previous DiT-based methods that mostly
+use absolute PE, learnable PE, and RoPE, we propose NoPE, the first design that entirely omits positional embedding in DiT. Recent cutting-edge research in the LLM field (Kazemnejad et al., 2024;
+Haviv et al., 2022) has also indicated that NoPE may offer better length generalization ability.
+Triton Acceleration Training/Inference. To further accelerate linear attention, we use Triton (Tillet et al., 2019) to fuse kernels for both the forward and backward passes of the linear attention blocks to speed up training and inference. By fusing all element-wise operations—including
+activation functions, precision conversions, padding operations, and divisions—into matrix multiplications, we reduce the overhead associated with data transfer. We attach more details and benefits
+coming from Triton to the appendix.
+5
+
+Technical Report
+
+2.3
+
+T EXT E NCODER D ESIGN
+
+Why Replace T5 to Decoder-only LLM as Text Encoder? The most advanced LLMs nowadays
+are decoder-only GPT architectures that are trained on a larger scale of data. Compared to T5 (a
+method proposed in 2019), decoder-only LLMs possess powerful reasoning capabilities. They can
+follow complex human instructions by using Chain-of-Thought (CoT) (Wei et al., 2022) and Incontext-learning (ICL) (Brown, 2020). In addition, some small LLMs, such as Gemma-2 (Team
+et al., 2024), can rival the performance of large LLMs while being very efficient. Therefore, we
+choose to adopt Gemma-2 as our text encoder.
+As shown in Table. 9, Compared to T5-XXL, Gemma-2-2B has an inference speed that is 6× faster,
+while the performance of Gemma-2B is comparable to T5-XXL in terms of Clip Score and FID.
+Stabilize Training using LLM as Text encoder: We extract the last layer of features of the Gemma2 decoder as text embedding. We empirically find that directly following the approach of using T5
+text embedding as key, value, and image tokens (as the query) for cross-attention training results in
+extreme instability, with training loss frequently becoming NaN.
+We find that the variance of T5’s text embedding is several orders of magnitude smaller than that of
+the decoder-only LLMs (Gemma-1-2B, Gemma-2-2B, Qwen-2-0.5B), indicating that there are many
+large absolute values in the text embedding output. To address this issue, we add a normalization
+layer (i.e., RMSNorm) after the decoder-only text encoder, which normalizes the variance of the text
+embeddings to 1.0. In addition, we discover a useful trick that further accelerates model convergence
+by initializing a small learnable scale factor (e.g., 0.01) and multiplying it by the text embedding.
+The results are shown in Figure 6.
+Table 2: Ablation study of whether using
+Complex Human Instruction (CHI).
+
+scale=1.0
+
+26
+
+scale=0.01
+
+27.5
+25
+
+Prompt
+
+Train Step
+
+GenEval
+
+18
+
+User
+CHI + User
+
+52K
+
+45.5
+47.7 (+2.2)
+
+10
+16K
+
+User
+CHI + User
+
+140K
++ 5K(finetune)
+
+52.8
+54.8 (+2.0)
+
+22.5
+34K
+
+52K
+
+FID comparison (steps)
+
+20
+16K
+
+34K
+
+Done
+
+52K
+
+CLIP score comparison (steps)
+
+Figure 6: Ablation study of whether using text
+embedding normalization and small scale factor.
+TODO: Mention W/o text embedding=Nan in caption
+
+Complex Human Instruction Improves TextImage Alignment: As mentioned above,
+Gemma has better instruction-following capabilities than T5. We can further leverage this capability to strengthen text embedding. Gemma
+is a chat model, and although it possesses
+strong capabilities, it can be somehow unpredictable, thus we need to add instructions to
+help it focus on extracting and enhancing the
+prompt itself. LiDiT (Ma et al., 2024) is the first
+to combine simple human instruction with user
+prompts. Here, we further expand it by using
+in-context learning of LLM to design a complex
+human instruction (CHI). As shown in Table 2,
+incorporating CHI during train—whether from
+scratch or through fine-tuning—can further improve the image-text alignment capability.
+
+User prompt: A cat
+w/o Complex Human Instruction
+
+w/ Complex Human Instruction
+
+scale=1
+26
+
+1
+
+w/o Text Embed Norm: NaN
+
+27.5
+
+25
+18
+
+0
+
+22.5
+10
+16K
+
+34K
+
+52K
+
+FID comparison (steps)
+
+Details
+✗
+Missing
+
+Artifacts ✗
+
+Realistic ✓
+
+Rich
+✓
+Details
+
+Figure 7: Generations w/ or w/o ComplexAdditionally, as shown in Figure 7, we find that Human-Instruction (CHI). Without CHI, a simple
+when given a short prompt such as ”a cat”, CHI prompt may lead to inferior generations, includhelps the model generate more stable content. ing artifacts and less-detailed results.
+This is evident in the fact that models without
+CHI often output content unrelated to the prompt.
+6
+
+9
+
+20
+16
+
+CLI
+
+Done
+
+Technical Report
+
+3
+
+E FFICIENT T RAINING /I NFERENCE
+
+3.1
+
+DATA C URATION AND B LENDING
+
+Multi-Caption Auto-labelling Pipeline: For each image, whether or not it contains an original prompt, we will use four VLMs to label it: VILA-3B/13B (Lin et al., 2024), InternVL28B/26B (Chen et al., 2024d). Multiple VLMs can make the caption more accurate and more diverse.
+CLIP-Score-based Caption Sampler: One problem multi-captioning presents is selecting the corresponding one for an image during training. The naive approach randomly selects a caption, which
+may select low-quality text and affect model performance.
+We propose a clip score-based sampler, the motivation is to sample high-quality text with greater
+probability. We first calculate the clip score ci for all captions corresponding to an image, and then,
+when sampling, we sample according to the probability based on the clip score. Here, we introduce
+i /τ )
+an additional hyper-parameter, temperature τ , into the probability formulation P (ci ) = PNexp(c
+.
+j=1 exp(cj /τ )
+The temperature can be used to adjust the sampling intensity. If the temperature is near 0, only the
+text with the highest clip score is sampled. The results in Table 4 show that variations in captions
+have minimal impact on image quality (FID) while improving semantic alignment during training.
+Cascade Resolution Training: Benefiting from using AE-F32C32P1, we skip the 256px pretraining and start pre-training directly at a resolution of 512px, gradually fine-tuning the model
+to 1024px, 2K and 4K resolution. We believe that the traditional practice of pre-training at 256px
+is too cost-effective, as images at 256 resolution lose too much detailed information, resulting in
+slower learning for the model in terms of image-text alignment.
+Flow-Euler
+
+Flow-DPM-Solver
+
+30
+
+27
+
+25
+
+26
+
+20
+
+25
+
+15
+
+Table 3: Comparison of different training schedules on 256×256 resolution.
+
+14
+
+20
+
+28
+
+FID comparison
+(sampling steps)
+
+50
+
+10
+
+14
+
+20
+
+28
+
+CLIP ↑
+
+Iterations
+
+DDPM
+Flow Matching
+
+19.5
+16.9
+
+24.6
+25.7
+
+120K
+120K
+
+Table 4: Comparison of image-text pair sampling strategies during training.
+
+50
+
+CLIP score comparison
+(sampling steps)
+
+Figure 8: Impact of sampling steps on FID
+and CLIP-Score: A Comparison between FlowDPM-Solver and Flow-Euler.
+
+3.2
+
+FID ↓
+
+Done
+
+24
+10
+
+Schedule
+
+Prompt Strategy
+
+FID ↓
+
+CLIP ↑
+
+Iterations
+
+Single
+Multi-random
+Multi-clipscore
+
+6.13
+6.15
+6.12
+
+27.10
+27.13
+27.26
+
+65K
+65K
+65K
+
+F LOW- BASED T RAINING / I NFERENCE
+
+Flow-based Training: We analyze the superior performance of Rectified Flow from SD3 (Esser
+et al., 2024) and find that, unlike DDPM (Ho et al., 2020), which rely on noise prediction, both
+1-Rectified Flow (RF) (Lipman et al., 2022) and EDM (Karras et al., 2022) use data or velocity prediction, resulting in faster convergence and improved performance. Specifically, all these methods
+follow a common diffusion formulation: xt = αt · x0 + σt · ϵ, where x0 represents the image data, ϵ
+denotes random noise, and αt and σt are hyper-parameters of the diffusion process. In DDPM training, the objective is noise prediction, defined as ϵθ (xt , t) = ϵt . However, both EDM and RF follow
+a different approach: EDM aims for data prediction with the objective xθ (xt , t) = x0 , while RF
+uses velocity prediction with the objective vθ (xt , t) = ϵ − x0 . This transition from noise prediction
+to data or velocity prediction is critical near t = T , where noise prediction can lead to instability,
+while data or velocity prediction provides more precise and stable estimates. As noted by Balaji
+et al. (2022), attention activation near t = T is stronger, further emphasizing the importance of
+accurate predictions at this critical point. This shift effectively reduces cumulative errors during
+sampling, resulting in faster convergence and improved performance. Further details can be found
+in Appendix B.
+7
+
+Technical Report
+
+Flow-based Inference: In our work, we modify the original DPM-Solver++ (Lu et al., 2022b)
+adapting the Rectified Flow formulation, named Flow-DPM-Solver. The key adjustments involve
+substituting the scaling factor αt with 1 − σt , where σt remains unchanged but time-steps are redefined over the range [0, 1] instead of [1, 1000], with a time-step shift applied to achieve a lower
+signal-noise ratio, following SD3 (Esser et al., 2024). Additionally, our model predicts the velocity
+field, which differs from the data prediction in the original DPM-Solver++. Specifically, data is
+derived from the relation: data ← x0 = xT − σT · vθ (xT , tT ), where vθ (·) is the velocity predicted
+by the model.
+As a result, in Figure 8, our Flow-DPM-Solver converges at 14∼20 steps with better performance,
+while the Flow-Euler sampler needs 28∼50 steps for convergence with a worse result.
+
+4
+
+O N - DEVICE D EPLOYMENT
+
+To enhance edge deployment, we quantize our model with 8-bit integers. Specifically, we adopt pertoken symmetric INT8 quantization for activation and per-channel symmetric INT8 quantization
+for weights. Moreover, to preserve a high semantic similarity to the 16-bit variant while incurring
+minimal runtime overhead, we retain normalization layers, linear attention, and key-value projection
+layers within the cross-attention block at full precision.
+Table 5: On-device Deployment: our inference engine with W8A8 quantization realized a 2.4×
+speedup when generating 1024px images on the laptop GPU. The performance of Sana is assessed
+with the CLIP-Score on MJHQ-30K (Li et al., 2024a) and the Image-Reward (Xu et al., 2024) on its
+first 1K images.
+Methods
+Sana (FP16)
++ W8A8 Quantization
+
+Latency (s)
+
+CLIP-Score ↑
+
+Image-Reward ↑
+
+0.88
+0.37
+
+28.5
+28.3
+
+1.03
+0.96
+
+We implement our W8A8 GEMM kernel in CUDA C++ and employ kernel fusion techniques to
+mitigate the overhead associated with unnecessary activation loads and stores, thereby enhancing
+overall performance. Specifically, we integrate the ReLU(K)T V product of linear attention (Equation 1) with the QKV -projection layer; we also fuse the Gated Linear Unit (GLU) with the quantization kernel in Mix-FFN, and combine other element-wise operations. Additionally, we adjust the
+activation layout to avoid any transpose operations in GEMM and Conv kernels.
+Table 5 shows the speed comparison before and after our deployment optimization on a laptop GPU.
+For generating a 1024px image, our optimized implementation achieves 2.4× speedup, taking only
+0.37 seconds, while maintaining almost lossless image quality.
+
+5
+
+E XPERIMENTS
+
+Model Details. Table 6 describes the details of the network architecture. Our Sana-0.6B only
+contains 590M parameters, and the number of layers and channels is almost identical to those of the
+original DiT-XL and PixArt-Σ. Our Sana-1.6B increases the parameters to 1.6B, with 20 layers and
+2240 channels per layer, and increases the channels to 5600 in FFN. We believe that keeping the
+model layers between 20 and 30 strikes a good balance between efficiency and quality.
+Evaluation Details. We use five mainstream evaluation metrics to evaluate the performance of
+our Sana, namely FID, Clip Score, GenEval (Ghosh et al., 2024), DPG-Bench (Hu et al., 2024), and
+ImageReward (Xu et al., 2024), comparing it with SOTA methods. FID and Clip Score are evaluated
+on the MJHQ-30K (Li et al., 2024a) dataset, which contains 30K images from Midjourney. GenEval
+and DPG-Bench both focus on measuring text-image alignment, with 533 and 1,065 test prompts,
+respectively. ImageReward assesses human preference performance and includes 100 prompts.
+Table 6: Architecture details of the proposed Sana.
+Model
+
+Width
+
+Depth
+
+FFN
+
+#Heads
+
+Sana-0.6B
+
+1152
+
+28
+
+2880
+
+36
+
+590
+
+Sana-1.6B
+
+2240
+
+20
+
+5600
+
+70
+
+1604
+
+8
+
+#Param (M)
+
+Technical Report
+
+Table 7: Comprehensive comparison of our method with SOTA approaches in efficiency and
+performance. The speed is tested on one A100 GPU with FP16 Precision. Throughput: Measured
+with batch=16. Latency: Measured with batch=1 and sampling step=20. We highlight the best,
+second best, and third best entries.
+Throughput
+(samples/s)
+
+Latency
+(s)
+
+Params
+(B)
+
+Speedup
+
+FID ↓
+
+CLIP ↑
+
+GenEval ↑
+
+DPG ↑
+
+PixArt-α (Chen et al., 2024b)
+PixArt-Σ (Chen et al., 2024a)
+
+1.5
+1.5
+
+1.2
+1.2
+
+0.6
+0.6
+
+1.0×
+1.0×
+
+6.14
+6.34
+
+27.55
+27.62
+
+0.48
+0.52
+
+71.6
+79.5
+
+Sana-0.6B
+Sana-1.6B
+
+6.7
+3.8
+
+0.8
+0.6
+
+0.6
+1.6
+
+5.0×
+2.5×
+
+5.67
+5.16
+
+27.92
+28.19
+
+0.64
+0.66
+
+84.3
+85.5
+
+LUMINA-Next (Zhuo et al., 2024)
+SDXL (Podell et al., 2023)
+PlayGroundv2.5 (Li et al., 2024a)
+Hunyuan-DiT (Li et al., 2024c)
+PixArt-Σ (Chen et al., 2024a)
+DALLE3 (OpenAI, 2023)
+SD3-medium (Esser et al., 2024)
+FLUX-dev (Labs, 2024)
+FLUX-schnell (Labs, 2024)
+
+0.12
+0.15
+0.21
+0.05
+0.4
+0.28
+0.04
+0.5
+
+9.1
+6.5
+5.3
+18.2
+2.7
+4.4
+23.0
+2.1
+
+2.0
+2.6
+2.6
+1.5
+0.6
+2.0
+12.0
+12.0
+
+2.8×
+3.5×
+4.9×
+1.2×
+9.3×
+6.5×
+1.0×
+11.6×
+
+7.58
+6.63
+6.09
+6.54
+6.15
+11.92
+10.15
+7.94
+
+26.84
+29.03
+29.13
+28.19
+28.26
+27.83
+27.47
+28.14
+
+0.46
+0.55
+0.56
+0.63
+0.54
+0.67
+0.62
+0.67
+0.71
+
+74.6
+74.7
+75.5
+78.9
+80.5
+83.5
+84.1
+84.0
+84.8
+
+Sana-0.6B
+Sana-1.6B
+
+1.7
+1.0
+
+0.9
+1.2
+
+0.6
+1.6
+
+39.5×
+23.3×
+
+5.81
+5.76
+
+28.36
+28.67
+
+0.64
+0.66
+
+83.6
+84.8
+
+Methods
+512 ×512 resolution
+
+1024 ×1024 resolution
+
+Table 8: Performance of Sana block design space. The speed is tested on one A100 GPU with
+FP16 Precision with 1024 image size. MACs: Multi-accumulate operations for a single forward
+pass. TP (Throughput): Measured with batch=16. Latency: Measured with batch=1.
+Blocks
+
+5.1
+
+AE
+
+MACs (T)
+
+TP (/s)
+
+Latency (ms)
+
+FullAttn & FFN
++ LinearAttn
++ MixFFN
++ Kernel Fusion
+
+F8C4P2
+F8C4P2
+F8C4P2
+F8C4P2
+
+6.48
+4.30
+4.19
+4.19
+
+0.49
+0.52
+0.46
+0.53
+
+2250
+1931
+2425
+2139
+
+LinearAttn & MixFFN
++Kernel Fusion
+
+F32C32P1
+F32C32P1
+
+1.08
+1.08
+
+1.75
+2.06
+
+826
+748
+
+P ERFORMANCE C OMPARISON AND A NALYSIS
+
+We compare Sana with the most advanced text-to-image diffusion models in Table 7. For 512 × 512
+resolution, Sana-0.6 demonstrates a throughput that is 5× faster than PixArt-Σ, which has a similar
+model size, and significantly outperforms it in FID, Clip Score, GenEval, and DPG-Bench. For
+1024 × 1024 resolution, Sana is considerably stronger than most models with <3B parameters and
+excels in inference latency. Our models achieve competitive performance even when compared to
+the most advanced large model FLUX-dev. For instance, while the accuracy on DPG-Bench is
+equivalent and slightly lower on GenEval, Sana-0.6B’s throughput is 39× faster, and Sana-1.6B is
+23× faster.
+In Table 8, we analyze the efficiency of replacing the original DiT’s modules with the corresponding
+linear DiT’s modules under the 1024 × 1024 resolution setting. We observe that using AE-F8C4P2,
+replacing the original full attention with linear attention can reduce latency from 2250ms to 1931ms,
+but the generation results are worse. Replacing the original FFN with our Mix-FFN compensates
+for the performance loss, although it sacrifices some efficiency. With Triton kernel fusion, our
+linear DiT can ultimately be slightly faster than the original DiT at the 1024px scale and faster at
+higher resolution. Moreover, when upgrading from AE-F8C4P2 to AE-F32C32P1, the MACs can
+be further reduced by 4×, and throughput can also be improved by 4×. Triton kernel fusion can
+bring ∼10% speed acceleration.
+The left side of Figure 9 compares the generation results of Sana, Flux-dev, SD3, and PixArt-Σ.
+In the first row of text rendering, PixArt-Σ lacks text rendering capability, while Sana can render
+text accurately. In the second row, the quality of the images generated by our Sana and FLUX is
+comparable, while SD3’s text understanding is inaccurate. The right side of Figure 9 shows that
+Sana can be successfully deployed on a laptop locally. A Demo video is provided in the appendix.
+9
+
+Technical Report
+
+Table 9: Comparison of different Text-Encoders. All models are tested with an A100 GPU with
+FP16 precision. Gemma-2B models achieve better performance than T5-large at a similar speed and
+comparable performance to the larger, much slower T5-XXL.
+
+Sana-1.6B (1.2s)
+
+Text-Encoder
+
+#Params (M)
+
+Latency (s)
+
+FID ↓
+
+CLIP ↑
+
+T5-XXL
+T5-Large
+Gemma2-2B
+Gemma-2B-IT
+Gemma2-2B-IT
+
+4762
+341
+2614
+2506
+2614
+
+1.61
+0.17
+0.28
+0.21
+0.28
+
+6.1
+6.1
+6.0
+5.9
+6.1
+
+27.1
+26.2
+26.9
+26.8
+26.9
+
+FLUX-dev (23s)
+
+SD3 (4.4s)
+
+PixArt-Σ (2.7s)
+
+Done
+
+a cyberpunk cat with a neon sign that says "Fast"
+
+Sana is locally
+deployable on a laptop
+A very detailed and realistic full body photo set of a tall, slim, and athletic Shiba Inu in a
+white oversized straight t-shirt, white shorts, and short white shoes.
+
+Figure 9: Left: Visualization comparison of Sana-1.6B vs FLUX-dev, SD3 and PixArt-Σ. The
+speed is tested on an A100 GPU with FP16 precision. Right: Quantize Sana-1.6B is deployable on
+a GPU laptop generating an 1K×1K image within 1 seconds.
+
+6
+
+R ELATED W ORK
+
+We put a relatively brief overview of related work in the main text, with a more comprehensive
+version available in the supplementary material. In terms of generative model architecture, Diffusion
+Transformer (Peebles & Xie, 2022) and DiT-based Text-to-image extensions (Chen et al., 2024b;
+Esser et al., 2024; Labs, 2024) have made significant progress over the past year. Regarding text
+encoder, the earliest work (Rombach et al., 2022) uses CLIP, while subsequent works (Saharia et al.,
+2022; Chen et al., 2024b;a) adopt T5-XXL. There are also efforts that combine T5 and CLIP (Balaji
+et al., 2022; Esser et al., 2024). For high-resolution generation, PixArt-Σ (Chen et al., 2024a) is the
+first model capable of directly generating images at 4K resolution. Additionally, GigaGAN (Kang
+et al., 2023) can generate 4K images using a super-resolution model. In the context of on-device
+deployment, Zhao et al. (2023); Li et al. (2024b) have explored the deployment of diffusion models
+on mobile devices.
+
+7
+
+C ONCLUSION
+
+This paper builds a new efficient text-to-image pipeline named Sana. We have made improvements
+in the following dimensions: we propose a deep compression autoencoder, widely use linear attention to replace self-attention in DiT, utilize decoder-only LLM as text encoder with complex human
+instruction, establish an automatic image caption pipeline, and propose flow-based DPM-Solver to
+accelerate sampling. Sana can generate images at a maximum resolution of 4096×4096, delivering
+throughput more than 100× higher than the SOTA methods while maintaining competitive generation results.
+In the future, we will consider building an efficient video generation pipeline based on Sana. A
+potential limitation of this work is that it cannot fully guarantee the safety and controllability of the
+generated image content. Additionally, challenges remain in certain complex cases, such as text
+rendering and the generation of faces and hands.
+10
+
+Technical Report
+
+Acknowledgements. We would like to thank Shuchen Xue from UCAS, Cheng Lu from OpenAI,
+Jincheng Yu from HKUST, and Chongjian Ge from HKU for discussions and data collection.
+
+R EFERENCES
+Yogesh Balaji, Seungjun Nah, Xun Huang, Arash Vahdat, Jiaming Song, Qinsheng Zhang, Karsten
+Kreis, Miika Aittala, Timo Aila, Samuli Laine, et al. ediff-i: Text-to-image diffusion models with
+an ensemble of expert denoisers. arXiv preprint arXiv:2211.01324, 2022.
+Fan Bao, Chongxuan Li, Yue Cao, and Jun Zhu. All are worth words: a vit backbone for score-based
+diffusion models. In NeurIPS 2022 Workshop on Score-Based Methods, 2022.
+Daniel Bolya, Cheng-Yang Fu, Xiaoliang Dai, Peizhao Zhang, and Judy Hoffman. Hydra attention:
+Efficient attention with many heads. In European Conference on Computer Vision, pp. 35–49.
+Springer, 2022.
+Tom B Brown. Language models are few-shot learners. arXiv preprint arXiv:2005.14165, 2020.
+Han Cai, Junyan Li, Muyan Hu, Chuang Gan, and Song Han. Efficientvit: Lightweight multi-scale
+attention for high-resolution dense prediction. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, pp. 17302–17313, 2023.
+Han Cai, Muyang Li, Qinsheng Zhang, Ming-Yu Liu, and Song Han. Condition-aware neural network for controlled image generation. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pp. 7194–7203, 2024.
+Yaohui Cai, Zhewei Yao, Zhen Dong, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer.
+Zeroq: A novel zero shot quantization framework. 2020 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pp. 13166–13175, 2020.
+Junsong Chen, Chongjian Ge, Enze Xie, Yue Wu, Lewei Yao, Xiaozhe Ren, Zhongdao Wang, Ping
+Luo, Huchuan Lu, and Zhenguo Li. Pixart-σ: Weak-to-strong training of diffusion transformer
+for 4k text-to-image generation. arXiv preprint arXiv:2403.04692, 2024a.
+Junsong Chen, YU Jincheng, GE Chongjian, Lewei Yao, Enze Xie, Zhongdao Wang, James Kwok,
+Ping Luo, Huchuan Lu, and Zhenguo Li. Pixart-α: Fast training of diffusion transformer for
+photorealistic text-to-image synthesis. In International Conference on Learning Representations,
+2024b.
+Junyu Chen, Han Cai, Junsong Chen, Enze Xie, Shang Yang, Haotian Tang, Muyang Li, Yao Lu, and
+Song Han. Deep compression autoencoder for efficient high-resolution diffusion models. arXiv
+preprint arXiv:2410.10733, 2024c.
+Zhe Chen, Jiannan Wu, Wenhai Wang, Weijie Su, Guo Chen, Sen Xing, Muyan Zhong, Qinglong
+Zhang, Xizhou Zhu, Lewei Lu, et al. Internvl: Scaling up vision foundation models and aligning
+for generic visual-linguistic tasks. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pp. 24185–24198, 2024d.
+Xiaoliang Dai, Ji Hou, Chih-Yao Ma, Sam Tsai, Jialiang Wang, Rui Wang, Peizhao Zhang, Simon
+Vandenhende, Xiaofang Wang, Abhimanyu Dubey, et al. Emu: Enhancing image generation
+models using photogenic needles in a haystack. arXiv preprint arXiv:2309.15807, 2023.
+Yann N Dauphin, Angela Fan, Michael Auli, and David Grangier. Language modeling with gated
+convolutional networks. In International conference on machine learning, pp. 933–941. PMLR,
+2017.
+Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam
+Levi, Dominik Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling rectified flow transformers for
+high-resolution image synthesis. In Forty-first International Conference on Machine Learning,
+2024.
+Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt. Geneval: An object-focused framework
+for evaluating text-to-image alignment. Advances in Neural Information Processing Systems, 36,
+2024.
+11
+
+Technical Report
+
+Cong Guo, Yuxian Qiu, Jingwen Leng, Xiaotian Gao, Chen Zhang, Yunxin Liu, Fan Yang, Yuhao
+Zhu, and Minyi Guo. Squant: On-the-fly data-free quantization via diagonal hessian approximation. ArXiv, abs/2202.07471, 2022.
+Adi Haviv, Ori Ram, Ofir Press, Peter Izsak, and Omer Levy. Transformer language models without
+positional encodings still learn positional information. arXiv preprint arXiv:2203.16634, 2022.
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. Advances in
+neural information processing systems, 33:6840–6851, 2020.
+Xiwei Hu, Rui Wang, Yixiao Fang, Bin Fu, Pei Cheng, and Gang Yu. Ella: Equip diffusion models
+with llm for enhanced semantic alignment. arXiv preprint arXiv:2403.05135, 2024.
+Md Amirul Islam, Sen Jia, and Neil DB Bruce. How much position information do convolutional
+neural networks encode? arXiv preprint arXiv:2001.08248, 2020.
+Minguk Kang, Jun-Yan Zhu, Richard Zhang, Jaesik Park, Eli Shechtman, Sylvain Paris, and Taesung
+Park. Scaling up gans for text-to-image synthesis. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pp. 10124–10134, 2023.
+Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine. Elucidating the design space of diffusionbased generative models. Advances in neural information processing systems, 35:26565–26577,
+2022.
+Angelos Katharopoulos, Apoorv Vyas, Nikolaos Pappas, and François Fleuret. Transformers are
+rnns: Fast autoregressive transformers with linear attention. In International conference on machine learning, pp. 5156–5165. PMLR, 2020.
+Amirhossein Kazemnejad, Inkit Padhi, Karthikeyan Natesan Ramamurthy, Payel Das, and Siva
+Reddy. The impact of positional encoding on length generalization in transformers. Advances
+in Neural Information Processing Systems, 36, 2024.
+Black Forest Labs. Flux, 2024. URL https://blackforestlabs.ai/.
+Daiqing Li, Aleks Kamko, Ehsan Akhgari, Ali Sabet, Linmiao Xu, and Suhail Doshi. Playground
+v2. 5: Three insights towards enhancing aesthetic quality in text-to-image generation. arXiv
+preprint arXiv:2402.17245, 2024a.
+Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+and Kurt Keutzer. Q-diffusion: Quantizing diffusion models. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV), pp. 17535–17545, October 2023.
+Yanyu Li, Huan Wang, Qing Jin, Ju Hu, Pavlo Chemerys, Yun Fu, Yanzhi Wang, Sergey Tulyakov,
+and Jian Ren. Snapfusion: Text-to-image diffusion model on mobile devices within two seconds.
+Advances in Neural Information Processing Systems, 36, 2024b.
+Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang, and
+Shi Gu. {BRECQ}: Pushing the limit of post-training quantization by block reconstruction. In
+International Conference on Learning Representations, 2021. URL https://openreview.
+net/forum?id=POWv6hDd9XH.
+Zhimin Li, Jianwei Zhang, Qin Lin, Jiangfeng Xiong, Yanxin Long, Xinchi Deng, Yingfang Zhang,
+Xingchao Liu, Minbin Huang, Zedong Xiao, et al. Hunyuan-dit: A powerful multi-resolution
+diffusion transformer with fine-grained chinese understanding. arXiv preprint arXiv:2405.08748,
+2024c.
+Ji Lin, Hongxu Yin, Wei Ping, Pavlo Molchanov, Mohammad Shoeybi, and Song Han. Vila: On pretraining for visual language models. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pp. 26689–26699, 2024.
+Yaron Lipman, Ricky TQ Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching
+for generative modeling. arXiv preprint arXiv:2210.02747, 2022.
+12
+
+Technical Report
+
+Bingchen Liu, Ehsan Akhgari, Alexander Visheratin, Aleks Kamko, Linmiao Xu, Shivam Shrirao,
+Joao Souza, Suhail Doshi, and Daiqing Li. Playground v3: Improving text-to-image alignment
+with deep-fusion large language models. arXiv preprint arXiv:2409.10695, 2024.
+Cheng Lu. Research on reversible generative models and their efficient algorithms, 2023. URL
+https://luchengthu.github.io/files/chenglu_dissertation.pdf.
+Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. Dpm-solver: A fast
+ode solver for diffusion probabilistic model sampling in around 10 steps. Advances in Neural
+Information Processing Systems, 35:5775–5787, 2022a.
+Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. Dpm-solver++: Fast
+solver for guided sampling of diffusion probabilistic models. arXiv preprint arXiv:2211.01095,
+2022b.
+Bingqi Ma, Zhuofan Zong, Guanglu Song, Hongsheng Li, and Yu Liu. Exploring the role of large
+language models in prompt encoding for diffusion models. arXiv preprint arXiv:2406.11831,
+2024.
+OpenAI. Dalle-3, 2023. URL https://openai.com/dall-e-3.
+William Peebles and Saining Xie. Scalable diffusion models with transformers. arXiv preprint
+arXiv:2212.09748, 2022.
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of
+the IEEE/CVF International Conference on Computer Vision, pp. 4195–4205, 2023.
+Pablo Pernias, Dominic Rampas, Mats L. Richter, Christopher J. Pal, and Marc Aubreville. Wuerstchen: An efficient architecture for large-scale text-to-image diffusion models, 2023.
+Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe
+Penna, and Robin Rombach. Sdxl: Improving latent diffusion models for high-resolution image
+synthesis. arXiv preprint arXiv:2307.01952, 2023.
+Jingjing Ren, Wenbo Li, Haoyu Chen, Renjing Pei, Bin Shao, Yong Guo, Long Peng, Fenglong
+Song, and Lei Zhu. Ultrapixel: Advancing ultra-high-resolution image synthesis to new peaks.
+arXiv preprint arXiv:2407.02158, 2024.
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. Highresolution image synthesis with latent diffusion models. In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pp. 10684–10695, 2022.
+Chitwan Saharia, William Chan, Saurabh Saxena, Lala Li, Jay Whang, Emily L Denton, Kamyar
+Ghasemipour, Raphael Gontijo Lopes, Burcu Karagol Ayan, Tim Salimans, et al. Photorealistic
+text-to-image diffusion models with deep language understanding. Advances in neural information processing systems, 35:36479–36494, 2022.
+Zhuoran Shen, Mingyuan Zhang, Haiyu Zhao, Shuai Yi, and Hongsheng Li. Efficient attention:
+Attention with linear complexities. In Proceedings of the IEEE/CVF winter conference on applications of computer vision, pp. 3531–3539, 2021.
+Gemma Team, Morgane Riviere, Shreya Pathak, Pier Giuseppe Sessa, Cassidy Hardin, Surya Bhupatiraju, Léonard Hussenot, Thomas Mesnard, Bobak Shahriari, Alexandre Ramé, et al. Gemma
+2: Improving open language models at a practical size. arXiv preprint arXiv:2408.00118, 2024.
+Yao Teng, Yue Wu, Han Shi, Xuefei Ning, Guohao Dai, Yu Wang, Zhenguo Li, and Xihui Liu. Dim:
+Diffusion mamba for efficient high-resolution image synthesis. arXiv preprint arXiv:2405.14224,
+2024.
+Yuchuan Tian, Zhijun Tu, Hanting Chen, Jie Hu, Chao Xu, and Yunhe Wang. U-dits: Downsample
+tokens in u-shaped diffusion transformers. arXiv preprint arXiv:2405.02730, 2024.
+Philippe Tillet, Hsiang-Tsung Kung, and David Cox. Triton: an intermediate language and compiler
+for tiled neural network computations. In Proceedings of the 3rd ACM SIGPLAN International
+Workshop on Machine Learning and Programming Languages, pp. 10–19, 2019.
+13
+
+Technical Report
+
+Sinong Wang, Belinda Z Li, Madian Khabsa, Han Fang, and Hao Ma. Linformer: Self-attention
+with linear complexity. arXiv preprint arXiv:2006.04768, 2020.
+Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten Bosma, Fei Xia, Ed Chi, Quoc V Le, Denny
+Zhou, et al. Chain-of-thought prompting elicits reasoning in large language models. Advances in
+neural information processing systems, 35:24824–24837, 2022.
+Enze Xie, Wenhai Wang, Zhiding Yu, Anima Anandkumar, Jose M Alvarez, and Ping Luo. Segformer: Simple and efficient design for semantic segmentation with transformers. Advances in
+neural information processing systems, 34:12077–12090, 2021.
+Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and Yuxiao
+Dong. Imagereward: Learning and evaluating human preferences for text-to-image generation.
+Advances in Neural Information Processing Systems, 36, 2024.
+Jing Nathan Yan, Jiatao Gu, and Alexander M Rush. Diffusion models without attention. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pp. 8239–8249,
+2024.
+Yang Zhao, Yanwu Xu, Zhisheng Xiao, and Tingbo Hou. Mobilediffusion: Subsecond text-to-image
+generation on mobile devices. arXiv preprint arXiv:2311.16567, 2023.
+Lianghui Zhu, Zilong Huang, Bencheng Liao, Jun Hao Liew, Hanshu Yan, Jiashi Feng, and Xinggang Wang. Dig: Scalable and efficient diffusion models with gated linear attention. arXiv
+preprint arXiv:2405.18428, 2024.
+Le Zhuo, Ruoyi Du, Han Xiao, Yangguang Li, Dongyang Liu, Rongjie Huang, Wenze Liu, Lirui
+Zhao, Fu-Yun Wang, Zhanyu Ma, et al. Lumina-next: Making lumina-t2x stronger and faster
+with next-dit. arXiv preprint arXiv:2406.18583, 2024.
+
+14
+
+Technical Report
+
+A
+
+F ULL R ELATED W ORK
+
+Efficient Diffusion Transformers. The introduction of Diffusion Transformers (DiT) (Peebles &
+Xie, 2023) marked a significant shift in image generation models, replacing the traditional U-Net architecture with a transformer-based approach. This innovation paved the way for more efficient and
+scalable diffusion models. Building upon DiT, PixArt-α (Chen et al., 2024b) extended the concept to
+text-to-image generation, demonstrating the versatility of transformer-based diffusion models. Stable Diffusion 3 (SD3) (Esser et al., 2024) further advanced the field by proposing the Multi-modal
+Diffusion Transformer (MM-DiT), which effectively integrates text and image modalities. More
+recently, Flux (Labs, 2024) showcased the potential of DiT architectures in high-resolution image
+generation by scaling up to 12B parameters. In addition, earlier works like CAN (Cai et al., 2024)
+and DiG (Zhu et al., 2024) explored linear attention mechanisms in class-condition image generation. Several works are also related to modifying the model configuration, e.g., diffusion without
+attention (Yan et al., 2024; Teng et al., 2024) and cascade model structures (Pernias et al., 2023; Ren
+et al., 2024; Tian et al., 2024).
+Text Encoders in Image Generation. The evolution of text encoders in image generation models
+has significantly impacted the field’s progress. Initially, Latent Diffusion Models (LDM) (Rombach
+et al., 2022) adopted OpenAI’s CLIP as the text encoder, leveraging its pre-trained visual-linguistic
+representations. A paradigm shift occurred with the introduction of Imagen (Saharia et al., 2022),
+which employed the T5-XXL language model as its text encoder, demonstrating superior text understanding and generation capabilities. Subsequently, eDiff-I (Balaji et al., 2022) proposed a hybrid
+approach, ensemble T5-XXL, and CLIP encoders to combine their respective strengths in language
+comprehension and visual-textual alignment. Recent advancements, such as Playground v3 (Li
+et al., 2024a), have explored the use of decoder-only Large Language Models (LLMs) as text encoders, potentially offering more nuanced text understanding and generation. This trend towards
+more sophisticated text encoders reflects the ongoing pursuit of improved text-to-image alignment
+and generation quality in the field.
+On Device Deployment. Several studies have explored post-training quantization (PTQ) techniques
+to optimize diffusion model inference for edge devices. Research in this area has focused on calibration objectives and data acquisition methods. BRECQ (Li et al., 2021) incorporates Fisher information into the objective function. ZeroQ (Cai et al., 2020) uses distillation to generate proxy
+input images for PTQ. SQuant (Guo et al., 2022) employs random samples with objectives based
+on Hessian spectrum sensitivity. Recent work such as Q-Diffusion (Li et al., 2023) has achieved
+high-quality generation using only 4-bit weights. In our work, we choose W8A8 to reduce peak
+memory usage.
+
+B
+
+M ORE I MPLEMENTATION D ETAILS
+
+Rectified-Flow vs. DDPM. In our theoretical analysis, we investigate the reasons behind the fast
+convergence of flow-matching methods, demonstrating that both 1st flow-matching and EDM models rely on similar formulations. Unlike DDPMs, which use noise prediction, flow-matching and
+EDM focus on data or velocity prediction, resulting in improved performance and faster convergence. This shift from noise prediction to data prediction is particularly critical at t = T , where
+noise prediction tends to be unstable and leads to cumulative errors. As noted by Balaji et al. (2022),
+attention activation near t = T grows stronger, highlighting the necessity of accurate predictions at
+this key moment in the sampling process.
+As discussed in Lu (2023), the behavior of diffusion models near t = T reveals that when t ≈ T,
+the data distribution resembles noise, and noise prediction approaches randomness. The challenge
+arises because the errors made at t = T propagate through all subsequent sampling steps, making it
+crucial for the sampler to be particularly precise near this time step. Based on Tweedie’s formula,
+the gradient of the log density at time t, ∇xt log qt (xt ), is approximated by:
+
+  \nabla _{\mathbf {x}_t} \log q_t(\mathbf {x}_t) = -\frac {\mathbf {x}_t - \alpha _t \mathbb {E}{q_{0t(\mathbf {x}_0 \mid \mathbf {x}_t)}}[\mathbf {x}_0]}{\sigma _t^2}. \label {eq:eq1} 
+
+15
+
+(2)
+
+Technical Report
+
+When t ≈ T , x0 and xt become conditionally independent, leading to q0t (x0 | xt ) ≈ q0 (x0 ).
+Consequently, the noise prediction model’s optimal solution becomes:
+  \epsilon _\theta (\mathbf {x}_t, t) \approx -\sigma _t \nabla _{\mathbf {x}_t} \log q_t(\mathbf {x}_t) \approx \frac {\mathbf {x}_t - \alpha _t \mathbb {E}_{q_0(\mathbf {x}_0)}[\mathbf {x}_0]}{\sigma _t}. \label {eq:eq2} 
+
+(3)
+
+Since Eq0 (x0 ) [x0 ] is independent of xt , the noise prediction model simplifies to a linear function of
+xt . However, as discussed in Section 5.2.1, this additional linearity can result in more accumulated
+errors during sampling, explaining why the original DPM-Solver struggles with guided sampling in
+such cases.
+To address this issue and improve stability, DPM-Solver (Lu et al., 2022a) proposes modifying the
+noise prediction model to a more stable parameterization. By subtracting all linear terms inspired by
+equation 3, the remaining term is proportional to Eq0 (x0 ) [x0 ], corresponding to the data prediction
+model. Specifically, when t ≈ T , the data prediction model approximates a constant:
+  \mathbf {x}_\theta (\mathbf {x}_t, t) \approx \frac {\mathbf {x}_t + \sigma _t^2 \nabla _{\mathbf {x}_t} \log q_t(\mathbf {x}_t)}{\alpha _t} \approx \mathbb {E}_{q_0(\mathbf {x}_0)}[\mathbf {x}_0]. \label {eq:eq3} 
+
+(4)
+
+Thus, for t ≈ T , the data prediction model becomes approximately constant, and the discretization error for integrating this constant is significantly smaller than for the linear noise prediction
+model. This insight guides our development of an improved Flow-DPM-Solver based on DPMSolver++ (Lu et al., 2022b), which adapts a velocity prediction model Sana to a data prediction one,
+enhancing performance for guided sampling.
+Flow-based DPM-Solver Algorithm. We present the rectified flow-based DPM-Solver sampling
+process in Algorithm 1. This modified algorithm incorporates several key changes: hyper-parameter
+and time-step transformations, as well as model output transformations. These adjustments are
+highlighted in blue to differentiate them from the original solver.
+In addition to improvements in FID and CLIP-Score, which are shown in Figure 8 of the main
+paper, our Flow-DPM-Solver also demonstrates superior convergence speed and stability compared
+to the Flow-Euler sampler. As illustrated in Figure 10, Flow-DPM-Solver retains the strengths of
+the original DPM-Solver, converging in only 10-20 steps to produce stable, high-quality images. By
+comparison, the Flow-Euler sampler typically requires 30-50 steps to reach a stable result.
+Algorithm 1 Flow-DPM-Solver (Modified from DPM-Solver++)
+Require: initial value xT , time steps {ti }M
+i=0 , data prediction model xθ , velocity prediction model vθ , timestep shift factor s
+1: Denote hi := λti − λti−1 for i = 1, . . . , M
+s·σti
+\triangleright  Hyper-parameter and Time-step transformation
+, αti = 1 − σ̃ti
+2: σ̃ti = 1+(s−1)·σ
+ti
+3: xθ (x̃ti , ti ) = x̃ti − σ̃ti vθ (x̃ti , ti )
+\triangleright  Model output transformation
+4: x̃t0 ← xT . Initialize an empty buffer Q.
+5: Qbuffer ← xθ (x̃t0 , t0 )
+
+σ̃t
+6: x̃t1 ← σ̃ 1 x̃t0 − αt1 e−h1 − 1 xθ (x̃t0 , t0 )
+t0
+7: Qbuffer ← xθ (x̃t1 , t1 )
+8: for i = 2 to M do
+h
+9:
+ri ← i−1
+hi
+
+10:
+Di ← 1 + 2r1i xθ (x̃ti−1 , ti−1 ) − 2r1i xθ (x̃ti−2 , ti−2 )
+
+σ̃
+11:
+x̃ti ← σ̃t ti x̃ti−1 − αti e−hi − 1 Di
+i−1
+
+12:
+if i < M then
+13:
+Qbuffer ← xθ (x̃ti , ti )
+14:
+end if
+15: end for
+16: return x̃tM
+
+Multi-Caption Auto-labeling Pipeline. In Figure 11, we present the results of our CLIP-Scorebased multi-caption auto-labeling pipeline, where each image is paired with its original prompt
+and 4 captions generated by different powerful VLMs. These captions complement each other,
+enhancing semantic alignment through their variations.
+16
+
+Technical Report
+
+Flow-Euler
+
+Flow-DPM-Solver
+
+Done
+50 steps
+
+5 steps
+
+8 steps
+
+14 steps
+
+20 steps
+
+Figure 10: Visual comparison of Flow-Euler Sampler with 50 steps and Flow-DPM-Solver with
+5/8/14/20 steps.
+
+Triton Acceleration Training/Inference Detail. This section describes how to accelerate the training inference with kernel fusion using Triton. Specifically, for the forward pass, the ReLU activations are fused to the end of QKV projection, the precision conversions and padding operations are
+fused to the start of KV and QKV multiplications, and the divisions are fused to the end of QKV
+multiplication. For the backward pass, the divisions are fused to the end of the output projection, and
+the precision conversions and ReLU activations are fused to the end of KV and QKV multiplications.
+2K/4K fine-tuning. We reintroduce Positional Encoding (PE) to improve performance during the
+fine-tuning of 2K models on top of 1K models. For fine-tuning 4K models based on 2K models,
+we apply the same PE interpolation strategy used in Chen et al. (2024a). The training process with
+the addition of positional encoding (PE) converges remarkably quickly, typically within just 10K
+iterations.
+
+C
+
+M ORE R ESULTS
+
+Comparison Between Autoencoders Figure 12 illustrates the visual differences between the original images and the reconstructions generated by two distinct models: our DC-AE-F32C32 (Chen
+et al., 2024c) and SDXL’s VAE-F8C4. Both models deliver reconstructions nearly indistinguishable
+from the original images, showcasing their powerful encoding and decoding capabilities.
+Ablation on Sana Blocks. Table 12 describes how different block designs affect performance.
+Directly switching from DiT’s self-attention to linear attention will result in FID and Clip Score
+performance loss, but adding Mix-FFN can compensate for the performance loss. Adding triton
+kernel fusion can speed up training/inference without negatively impacting performance.
+Complex Human Instruction Analysis. To observe the effectiveness of CHI, we input the user
+prompt with/without CHI into Gemma-2. We believe a strong positive correlation exists between
+LLM output and text embedding quality. As shown in Figure 13, without CHI, although Gemma-2
+can understand the meaning of the input, the output is conversational and does not focus on understanding the user prompt itself. After adding CHI, Gemma-2’s output is better focused on understanding and enhancing the details of the user prompt.
+Detailed Results on DPG-Bench, GenEval and ImageReward. As an extension of Table. 7 in the
+main paper, we show all the metric details of GenEval, DPG-Bench, and ImageReward for reference
+in Table 10 and Table 11 respectively.
+Finding: Zero-shot Language Transfer Ability. As shown in Figure 14, we were surprised to find
+that by using Gemma-2 as the text encoder and Chinese/Emoji expressions as text prompts; our Sana
+can also understand and generate corresponding images. Note that we filter out all prompts other
+than English during training, so Gemma-2 brings the zero-shot generation capability of Chinese/Emoji.
+Detailed Speed Comparison of Text Encoder. In Table 13, we compare the latency and parameters
+for various T5 models alongside the Gemma models. Notably, the Gemma-2B model exhibits a
+similar latency to T5-large while significantly increasing the model size. This enhancement in model
+size is a key factor in achieving improved capabilities with greater efficiency.
+17
+
+Technical Report
+
+Table 10: Comparison of SOTA methods on GenEval with details. The table includes different
+metrics such as overall performance, single object, two objects, counting, colors, position, and color
+attribution.
+Model
+
+Params (B)
+
+Objects
+
+Overall ↑
+
+Single
+
+Two
+
+Counting
+
+Colors
+
+Position
+
+Color
+Attribution
+
+512 ×512 resolution
+PixArt-α
+PixArt-Σ
+
+0.6
+0.6
+
+0.48
+0.52
+
+0.98
+0.98
+
+0.50
+0.59
+
+0.44
+0.50
+
+0.80
+0.80
+
+0.08
+0.10
+
+0.07
+0.15
+
+Sana-0.6B (Ours)
+Sana-1.6B (Ours)
+
+0.6
+0.6
+
+0.64
+0.66
+
+0.99
+0.99
+
+0.71
+0.79
+
+0.63
+0.63
+
+0.91
+0.88
+
+0.16
+0.18
+
+0.42
+0.47
+
+LUMINA-Next (Zhuo et al., 2024)
+SDXL (Podell et al., 2023)
+PlayGroundv2.5 (Li et al., 2024a)
+Hunyuan-DiT (Li et al., 2024c)
+DALLE3 (OpenAI, 2023)
+SD3-medium (Esser et al., 2024)
+FLUX-dev (Labs, 2024)
+FLUX-schnell (Labs, 2024)
+
+2.0
+2.6
+2.6
+1.5
+2.0
+12.0
+12.0
+
+0.46
+0.55
+0.56
+0.63
+0.67
+0.62
+0.67
+0.71
+
+0.92
+0.98
+0.98
+0.97
+0.96
+0.98
+0.99
+0.99
+
+0.46
+0.74
+0.77
+0.77
+0.87
+0.74
+0.81
+0.92
+
+0.48
+0.39
+0.52
+0.71
+0.47
+0.63
+0.79
+0.73
+
+0.70
+0.85
+0.84
+0.88
+0.83
+0.67
+0.74
+0.78
+
+0.09
+0.15
+0.11
+0.13
+0.43
+0.34
+0.20
+0.28
+
+0.13
+0.23
+0.17
+0.30
+0.45
+0.36
+0.47
+0.54
+
+Sana-0.6B (Ours)
+Sana-1.6B (Ours)
+
+0.6
+1.6
+
+0.64
+0.66
+
+0.99
+0.99
+
+0.76
+0.77
+
+0.64
+0.62
+
+0.88
+0.88
+
+0.18
+0.21
+
+0.39
+0.47
+
+1024 ×1024 resolution
+
+Table 11: Comparison of SOTA methods on DPG-Bench and ImageReward with details. The
+table includes different metrics such as overall performance, entity, attribute, relation, and other
+categories.
+Params (B)
+
+Overall ↑
+
+Global
+
+Entity
+
+Attribute
+
+Relation
+
+Other
+
+ImageReward ↑
+
+PixArt-α (Chen et al., 2024b)
+PixArt-Σ (Chen et al., 2024a)
+
+0.6
+0.6
+
+71.6
+79.5
+
+81.7
+87.5
+
+80.1
+87.1
+
+80.4
+86.5
+
+81.7
+84.0
+
+76.5
+86.1
+
+0.92
+0.97
+
+Sana-0.6B (Ours)
+Sana-1.6B (Ours)
+1024 ×1024 resolution
+
+0.6
+0.6
+
+84.3
+85.5
+
+82.6
+90.3
+
+90.0
+91.2
+
+88.6
+89.0
+
+90.1
+88.9
+
+91.9
+92.0
+
+0.93
+1.04
+
+LUMINA-Next (Zhuo et al., 2024)
+SDXL (Podell et al., 2023)
+PlayGroundv2.5 (Li et al., 2024a)
+Hunyuan-DiT (Li et al., 2024c)
+PixArt-Σ (Chen et al., 2024a)
+DALLE3 (OpenAI, 2023)
+SD3-medium (Esser et al., 2024)
+FLUX-dev (Labs, 2024)
+FLUX-schnell (Labs, 2024)
+
+2.0
+2.6
+2.6
+1.5
+0.6
+2.0
+12.0
+12.0
+
+74.6
+74.7
+75.5
+78.9
+80.5
+83.5
+84.1
+84.0
+84.8
+
+82.8
+83.3
+83.1
+84.6
+86.9
+91.0
+87.9
+82.1
+91.2
+
+88.7
+82.4
+82.6
+80.6
+82.9
+89.6
+91.0
+89.5
+91.3
+
+86.4
+80.9
+81.2
+88.0
+88.9
+88.4
+88.8
+88.7
+89.7
+
+80.5
+86.8
+84.1
+74.4
+86.6
+90.6
+80.7
+91.1
+86.5
+
+81.8
+80.4
+83.5
+86.4
+87.7
+89.8
+88.7
+89.4
+87.0
+
+0.69
+1.09
+0.92
+0.87
+0.86
+0.91
+
+Sana-0.6B (Ours)
+Sana-1.6B (Ours)
+
+0.6
+1.6
+
+83.6
+84.8
+
+83.0
+86.0
+
+89.5
+91.5
+
+89.3
+88.9
+
+90.1
+91.9
+
+90.2
+90.7
+
+0.97
+0.99
+
+Model
+512 ×512 resolution
+
+18
+
+Technical Report
+
+Caption_original (ClipScore: 25.67)
+top view the written " HAPPY VALENTINE " on a tart chocolate cake, black wood background
+
+Caption_VILA-13B (ClipScore: 26.33)
+The image captures a delightful scene of a Valentine's Day celebration. At the center of the image is a round chocolate cake, rich
+and inviting. The cake is adorned with a red heart on top, symbolizing love and affection. The words "Happy Valentine's" are
+elegantly written in red icing on the cake, adding to the festive atmosphere. The cake is placed on a wooden table, which provides a
+rustic charm to the setting. Scattered around the cake are red heart-shaped confetti, further enhancing the Valentine's theme. In the
+background, there's a hint of a bouquet of red roses, a classic symbol of love and romance. The roses are slightly blurred, drawing
+focus to the cake in the foreground. Overall, the image beautifully encapsulates the spirit of Valentine's Day, with its focus on love,
+affection, and celebration.
+
+Caption_VILA-3B (ClipScore: 25.46)
+The image captures a delightful scene of a Valentine's Day celebration. At the center of the frame is a round chocolate cake, its
+surface adorned with a glossy chocolate ganache. The cake is further embellished with a scattering of chocolate shavings and a
+heart-shaped topper, adding to its festive appeal. The cake is placed on a wooden surface, which provides a rustic contrast to the
+rich, dark color of the chocolate. The background is dark, allowing the cake to stand out prominently. Adding to the Valentine's Day
+theme, red heart-shaped sprinkles are scattered around the cake, their vibrant color popping against the dark backdrop. The cake is
+positioned slightly off-center, drawing the viewer's attention to it. The overall composition of the image suggests a carefully arranged
+celebration, with the cake as the star of the show. The image does not contain any discernible text. The relative positions of the
+objects and their detailed descriptions provide a comprehensive understanding of the image content.
+
+Caption_InternVL2-26B (ClipScore: 25.57)
+The image features a beautifully decorated chocolate cake placed on a dark wooden surface. The cake is richly covered in a layer
+of dark chocolate ganache, giving it a smooth and glossy appearance. The top of the cake is adorned with piped chocolate swirls
+and heart- shaped decorations, adding a touch of elegance and romance. At the center of the cake, the words "HAPPY
+VALENTINE" are written in bold, red icing, creating a striking contrast against the dark chocolate background. Surrounding the
+cake, there are additional heart- shaped decorations in red, some of which are placed on the wooden surface, while others are
+scattered around the cake. The overall setting is warm and inviting, with a rustic wooden background that complements the rich,
+indulgent nature of the chocolate cake. The use of red hearts and the "HAPPY VALENTINE" message clearly indicate that this
+cake is intended for a Valentine's Day celebration
+
+Caption_InternVL2-8B (ClipScore: 26.37)
+The image features a beautifully decorated chocolate cake with a heartfelt Valentine's Day message. The cake is round and sits on
+a dark, rustic wooden surface. The cake is covered in a rich, dark chocolate ganache, and it is adorned with a generous amount of
+chocolate shavings and crushed nuts, giving it a luxurious and indulgent appearance. At the top of the cake, the words "HAPPY
+VALENTINE" are written in bold, red icing, creating a striking contrast against the dark chocolate. The icing is piped in a slightly
+uneven, handwritten style, adding a personal touch to the message. Surrounding the cake are several red heart-shaped
+decorations, some of which are whole and others that are broken into smaller pieces, scattered around the cake. These hearts add
+to the romantic and festive theme of the cake. The cake is placed on a dark, round cake board, which complements the rustic
+wooden background. The overall presentation is elegant and festive, making it perfect for a Valentine's Day celebration
+
+Figure 11: Illustration of re-caption of an image with multiple VLMs.
+
+Detailed Speed Comparison of Diffusion Model. In Table 14, we compare the throughput and
+latency of the mainstream DiT-based text-to-image method and our model in detail and test them
+at resolutions of 512, 1024, 2048, and 4096, respectively. Our Sana is far ahead of other methods
+at different resolutions. As the resolution increases, the efficiency advantage of our Sana becomes
+more significant.
+19
+
+Technical Report
+
+Done
+
+Original images
+
+DC-AE-F32C32
+
+SDXL-VAE-F8C4
+
+Figure 12: Comparison between the original images, our DC-AE-F32C32 (Chen et al., 2024c) and
+SDXL’s VAE-F8C4.
+Table 12: Performance of Sana block design space. We train all the models with the same training
+setting with 52K iterations.
+AE
+
+Res.
+
+FID ↓
+
+CLIP ↑
+
+FullAttn & FFN
++ Linear
++ MixFFN
++ Kernel Fusion
+
+F8C4P2
+F8C4P2
+F8C4P2
+F8C4P2
+
+256
+256
+256
+256
+
+18.7
+21.5
+18.9
+18.8
+
+24.9
+23.3
+24.8
+24.8
+
+Linear+GLUMBConv2.5
++ Kernel Fusion
+
+F32C32P1
+F32C32P1
+
+512
+512
+
+6.4
+6.4
+
+27.4
+27.4
+
+Blocks
+
+More Visualization Images. As shown in Figure 15, we can see that 4K images can directly
+generate more details than 1k images. In Figure 16, we show more images generated by our model
+with various prompts. We also provide a video mp4 demo in the supplementary material (zip file) to
+show that Sana is deployed on a laptop.
+
+Table 13: Comparison of various T5 models and Gemma models based on speed and parameters.
+The sequence length (Seq Len) is the number of text tokens.
+Text Encoder
+T5-XXL
+T5-XL
+T5-large
+T5-base
+T5-small
+Gemma-2b
+Gemma-2-2b
+
+Batch Size
+
+32
+
+Seq Len
+
+300
+
+20
+
+Latency (s)
+
+Params (M)
+
+1.6
+0.5
+0.2
+0.1
+0.0
+0.2
+0.3
+
+4762
+1224
+341
+110
+35
+2506
+2614
+
+Technical Report
+
+w/o complex human Instruction
+
+w/ complex human Instruction
+
+Gemma Input
+
+Gemma Input
+
+A man is walking
+
+<Complex Human Instruction> + A man is
+walking
+
+Gemma Output
+
+Gemma Output
+
+That's a great start! To make this more interesting, tell me
+more about the man and his walk.
+For example:
+* **Where is he walking?** A bustling city street? A quiet
+forest path?
+* **What is he carrying?** A briefcase? A picnic basket? A
+dog?
+* **What is his mood?** Happy and carefree? Stressed
+and hurried? Lost in thought?
+* **What is the weather like?** Sunny and warm? Rainy
+and cold? Snowy and crisp?
+The more details you give me, the more vivid and
+engaging the story can be!
+
+A man in a worn leather jacket walks briskly down a
+cobblestone street, his head downcast, his silhouette
+framed by the setting sun. He wears a faded blue scarf
+around his neck and carries a worn leather briefcase. The
+cobblestones are worn smooth by time and weather, and
+the street is lined with quaint, brightly painted buildings.
+
+Complex Human Instruction
+Given a user prompt, generate an "Enhanced prompt" that provides detailed visual descriptions suitable for image
+generation. Evaluate the level of detail in the user prompt:
+- If the prompt is simple, focus on adding specifics about colors, shapes, sizes, textures, and spatial relationships to
+create vivid and concrete scenes.
+- If the prompt is already detailed, refine and enhance the existing details slightly without overcomplicating.
+Here are examples of how to transform or refine prompts:
+- User Prompt: A cat sleeping -> Enhanced: A small, fluffy white cat curled up in a round shape, sleeping peacefully on a
+warm sunny windowsill, surrounded by pots of blooming red flowers.
+- User Prompt: A busy city street -> Enhanced: A bustling city street scene at dusk, featuring glowing street lamps, a
+diverse crowd of people in colorful clothing, and a double-decker bus passing by towering glass skyscrapers.
+Please generate only the enhanced description for the prompt below and avoid including any additional commentary or
+evaluations:
+User Prompt:
+
+Figure 13: Illustration of Gemma-2’s output with/without complex human instruction, and the full
+prompt of our complex human instruction.
+
+Done
+🐱 Wearing 🕶 flying on the 🌈
+
+塞北的天空
+
+🐔 in the ❄
+
+就飘降
+
+雪
+
+在灿烂的阳光照耀下， 湖 微
+波粼粼，波光艳丽，看起来很美
+
+Figure 14: Visualization of zero-shot language transfer ability. Our Sana only has English prompts
+during training but can understand Chinese/Emoji during inference. This benefits from the generalization brought by the powerful pre-training of Gemma-2.
+
+21
+
+Technical Report
+
+Table 14: Comparison of throughput and latency under different resolutions. All models tested on
+an A100 GPU with FP16 precision.
+Methods
+
+Speedup
+
+Throughput(/s)
+
+Latency(ms)
+
+Methods
+
+512×512 Resolution
+SD3
+FLUX-schnell
+FLUX-dev
+PixArt-Σ
+HunyuanDiT
+Sana-0.6B
+Sana-1.6B
+
+7.6x
+10.5x
+1.0x
+10.3x
+1.3x
+44.5x
+25.6x
+
+SD3
+FLUX-schnell
+FLUX-dev
+PixArt-Σ
+HunyuanDiT
+Sana-0.6B
+Sana-1.6B
+
+5.0x
+11.2x
+1.0x
+7.5x
+1.2x
+53.8x
+31.2x
+
+1.14
+1.58
+0.15
+1.54
+0.20
+6.67
+3.84
+
+Throughput(/s)
+
+Latency(ms)
+
+1024×1024 Resolution
+1.4
+0.7
+7.9
+1.2
+5.1
+0.8
+0.6
+
+SD3
+FLUX-schnell
+FLUX-dev
+PixArt-Σ
+HunyuanDiT
+Sana-0.6B
+Sana-1.6B
+
+7.0x
+12.5x
+1.0x
+10.0x
+1.2x
+43.0x
+25.2x
+
+22
+10.5
+117
+18.1
+96
+2.5
+4.1
+
+SD3
+FLUX-schnell
+FLUX-dev
+PixArt-Σ
+HunyuanDiT
+Sana-0.6B
+Sana-1.6B
+
+4.0x
+13.0x
+1.0x
+5.0x
+1.0x
+104.0x
+66.0x
+
+2048×2048 Resolution
+0.04
+0.09
+0.008
+0.06
+0.01
+0.43
+0.25
+
+Speedup
+
+0.28
+0.50
+0.04
+0.40
+0.05
+1.72
+1.01
+
+4.4
+2.1
+23
+2.7
+18
+0.9
+1.2
+
+4096×4096 Resolution
+
+4096x4096
+
+0.004
+0.013
+0.001
+0.005
+0.001
+0.104
+0.066
+
+230
+76
+1023
+186
+861
+9.6
+5.9
+
+1024x1024
+
+Figure 15: Comparison of 4K and 1K resolution images. We can see that the 4K image contains
+more details.
+
+22
+
+Technical Report
+
+Res:3168x4256
+
+a cyberpunk
+cat with a
+neon sign
+that says
+"Fast"
+
+a black and white picture of a woman looking through the window, in the
+style of Du y Sheridan, Anna Razumovskaya, smooth and shiny, wavy,
+Patrick Demarchelier, album covers, lush and detailed
+
+a stunning and luxurious bedroom carved into a rocky mountainside seamlessly blending
+nature with modern design with a plush earth-toned bed textured stone walls circular
+replace massive uniquely shaped window framing snow-capped mountains dense forests
+
+Astronaut in a jungle, cold color palette, muted colors, detailed, 8k
+
+a blue Porsche 356 parked in front of a
+yellow brick wall.
+
+A curvy timber house near a sea, designed by Zaha
+Hadid, represents the image of a cold, modern
+architecture, at night, white lighting, highly detailed
+
+an avocado wearing a royal crown and robe, seated on a
+throne in a grand, opulent setting. The scene is
+surrounded by other avocados, also adorned with crowns.
+
+A hot air balloon in the shape of a heart.
+Grand Canyon
+
+an old rusted robot wearing pants and a jacket riding
+skis in a supermarket.
+
+cartoon dog sits at a table, co ee mug on hand, as a room
+goes up in ames. "Help" the dog is yelling
+
+A portrait of a human growing colorful owers from her hair. Hyperrealistic oil
+painting. Intricate details.
+
+Figure 16: More samples generated from Sana.
+
+ff
+
+working
+
+fl
+23
+
+

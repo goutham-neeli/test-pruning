@@ -1,0 +1,1836 @@
+Keep The Essentials: Efficient Reference Conditioned
+Generation via Token Dropping
+
+nd results in second and third row
+‘Place this dog in
+busy NY street’
+
+Rishubh Parihar1
+
+Ayush Raina1
+
+R. Venkatesh Babu1
+
+The outputs 1are
+from out 2best
+models,
+this
+IIScnot
+Bangalore
+Tel Aviv
+University
+is just to convey the layout of the teaser
+
+Or Patashnik2
+
+arXiv:2606.23682v1 [cs.CV] 22 Jun 2026
+
+Project Page: https://sparsecontext.github.io/
+
+‘ Place the feline centrally on the
+plush carpet with chandelier above’’
+
+FLUX.2 Klien
+
+‘adjust_the_round_ottoman_in_a_cafe’
+
+Figure 1: Sparse Context enhances the efficiency of reference-conditioned generation by replacing
+dense spatial grids with a smaller set of sampled tokens. Constructing sparse representations of
+reference images, it significantly reduces memory usage and inference time while preserving the
+high-quality performance of state-of-the-art generative models.
+
+Abstract
+Reference-based diffusion models enable highly controllable image generation by
+leveraging elements from input images to guide prompt-driven synthesis. However,
+these models are computationally expensive in runtime, and their cost scales
+severely with the number of input references. While the efficiency of diffusion
+models has been extensively studied in the context of prompt-driven generation,
+it remains largely under-explored in the realm of reference-based models. This
+setting presents unique challenges not addressed by methods focusing solely on
+‘Place him in NY street’
+generation. In particular, the wasteful representation of references as dense token
+grids offers significant opportunities
+Ours (0.6x) for improvement. In this work, we present
+Sparse Context, a method for constructing sparse reference representations by
+retaining only a reduced subset of reference tokens. We observe that even without
+modifying the model, dropping a significant portion of reference tokens at inference
+FLUX.2capabilities.
+Klien (1x)
+time largely preserves its generation
+To fully realize this
+potential, we
+‘adjust_the_round_ottoman_in_a_cafe’
+fine-tune the model with random token dropping at varying ratios, encouraging
+robustness to partial reference representations. Crucially, this training strategy
+decouples the model from any specific token selection rule, allowing flexible
+control at inference time. At inference time, instead of random dropping, we
+apply task-aware token selection strategies that prioritize the most informative
+regions of the reference images, adapting the token budget to the input and task
+requirements. Extensive experiments show our method achieves a 4× increase
+in inference speed for multi-reference generation and an 2× for single reference
+generation. Importantly, this efficiency is achieved without compromising visual
+quality across both spatially-aligned editing and subject-driven generation.
+Preprint.
+
+1
+
+Introduction
+
+Diffusion-based generative models have enabled remarkable progress in text-to-image synthesis,
+producing high-quality and diverse outputs from natural language descriptions Rombach et al. [2022],
+Saharia et al. [2022], Dhariwal and Nichol [2021]. Beyond text-only generation, many practical
+applications require incorporating visual references, such as editing existing images Meng et al.
+[2022], Hertz et al. [2022] or generating new scenes that preserve the identity or style of a given
+subject Ruiz et al. [2023], Gal et al. [2022]. Reference-based diffusion models address this need by
+conditioning the generation process on one or more input images, enabling direct visual control over
+the generated content Wu et al. [2025a], Batifol et al. [2025].
+A common approach in recent transformer-based diffusion models (DiTs) Peebles and Xie [2023] is
+to represent reference images as tokens by encoding them with the model’s VAE and concatenating
+the resulting latent tokens with those of the noisy input Tan et al. [2024], Batifol et al. [2025].
+This representation is inherently dense, as each reference image is mapped to a full spatial grid of
+tokens. Since attention operations scale quadratically with the number of tokens, this substantially
+increases the cost of generation. As reference-based generation becomes increasingly prevalent in
+real-world applications, where multiple high-resolution references are often used to guide synthesis,
+this cost can quickly become a practical bottleneck. While efficiency has been extensively studied for
+prompt-driven diffusion models Lu et al. [2025], Hu et al. [2025], Liu et al. [2025], reference-based
+models introduce additional computational challenges due to this dense representation, which also
+presents opportunities for improving efficiency.
+We observe that this full-resolution representation of reference images is often unnecessary.
+Reference images contain regions with varying
+levels of detail, where many tokens carry redundant information. Surprisingly, as illustrated in
+Fig. 2, even without modifying the model, dropping a large fraction of reference tokens at inference time largely preserves generation quality
+with minor loss in scene details. This suggests
+that reference-conditioned models are inherently
+robust to highly sparse representations.
+
+Transform the tomatos color to vibrant poppyseed pink with a
+subtle shimmer eﬀect
+
+Transform the circular building into a roundabout by preserving
+
+Motivated by this observation, we introduce
+its shape and any recognizable details
+Sparse Context, a framework for efficient Figure 2: Redundancy in reference tokens. We
+reference-based diffusion that constructs sparse drop a large number of reference tokens for a
+reference representations. We fine-tune the pretrained reference-conditioned image generator.
+model to operate on partial reference inputs by Even when dropping 80%, the output resembles
+randomly dropping tokens at varying ratios dur- the coarse layout of the input scene. This finding
+ing training, encouraging robustness to different confirms that reference tokens have high redunsubsets of reference information. Importantly, dancy, which can be removed for efficiency.
+this training strategy makes the model agnostic
+to the specific choice of tokens, enabling flexible inference-time control. At inference, we replace
+random dropping with task-aware token selection strategies that prioritize the most informative
+reference tokens, adapting the representation to the structure of each input and the requirements
+of different tasks. This results in substantial reductions in computational cost while maintaining
+high-quality generation.
+We evaluate our approach on both spatially aligned image editing and subject-driven generation
+tasks. By exploiting the inherent redundancy in reference-based representations, our method achieves
+substantial improvements in efficiency, accelerating inference by upto 2× for single reference and
+4× for multiple reference images, while preserving fine-grained visual quality. Importantly, we
+show that our approach is orthogonal to existing efficiency techniques for diffusion models and can
+be readily combined with methods such as KV-caching and token merging Bolya et al. to further
+improve performance. Our results demonstrate that reference-based diffusion models can be made
+significantly more efficient without compromising their controllability or fidelity, highlighting the
+untapped efficiency potential inherent to this setting.
+2
+
+2
+
+Related Works
+
+Reference-conditioned generation extends diffusion models beyond text-only synthesis by incorporating visual inputs for improved control. However, adding reference images substantially increases
+computational cost due to the large number of conditioning tokens involved in attention. We review
+prior approaches for integrating such references into the diffusion process, along with methods for
+improving the efficiency of visual generative models.
+2.1
+
+Reference-based Image Generation
+
+Standard text-to-image diffusion models Rombach et al. [2022], Saharia et al. [2022] do not natively
+support image inputs. Consequently, dedicated methods have been developed to leverage existing
+images, either for image editing Meng et al. [2022], Hertz et al. [2022], Parmar et al. [2023] or as
+references for subject- and style-driven generation Gal et al. [2022], Ruiz et al. [2023]. For image
+editing, a prominent line of work focuses on inference-time methods that operate on the latent noise
+corresponding to a given image Cao et al. [2023], Tumanyan et al. [2022], Huang et al. [2025], Po
+et al. [2024], Parihar et al. [2025]. When applied to real images, these approaches typically require
+an inversion process to map the image into the diffusion noise space Mokady et al. [2023], Garibi
+et al. [2024], Huberman-Spiegelglas et al. [2024], Kulikov et al. [2025]. To avoid this costly and
+often imperfect inversion process, alternative approaches generate synthetic edit pairs using such
+inference-time methods and subsequently train image-to-image models on the resulting data Brooks
+et al. [2023], Sheynin et al. [2024], Parihar et al. [2026]. In the context of subject- and style-driven
+generation, early methods relied on per-subject or per-style optimization procedures Gal et al. [2022],
+Ruiz et al. [2023], Kumari et al. [2023]. More advanced approaches instead learn encoders and
+modify the diffusion architecture to condition the denoising process on reference representations
+extracted from input images Guo et al. [2024], xla [2024], Ye et al. [2023], Wei et al. [2023], Parihar
+et al. [2024]. A central challenge in training such models is the limited availability of large-scale
+datasets containing paired images of the same subject or style across diverse contexts.
+Extended self-attention mechanisms have been shown to be effective for generating such paired data,
+benefiting both image editing and subject- or style-driven generation Cao et al. [2023], Alaluf et al.
+[2023], Avrahami et al. [2025], Zeng et al. [2024], Gal et al. [2024], Shin et al. [2025]. By enabling
+attention across multiple images, these methods promote consistency across generated outputs, for
+example when synthesizing the same object in different scenes. With the rise of transformer-based
+diffusion models (DiTs) Peebles and Xie [2023], a common strategy for incorporating image inputs
+is through conditioning tokens concatenated with the noisy latent tokens Tan et al. [2024], Batifol
+et al. [2025], Kumari et al. [2025], Cai et al. [2025], Agrawal et al. [2026]. This design allows the
+attention layers to enforce content preservation, whether maintaining subject identity or preserving
+input structure during editing. These conditioning tokens are often derived from a VAE encoder,
+facilitating alignment with the latent distribution used during denoising.
+More recently, large-scale DiT-based foundation models have begun to natively support reference
+images as part of their input, integrating them through similar token concatenation mechanisms Labs
+[2025], Bai et al. [2025], Google DeepMind [2025]. This unifies text-to-image and image-to-image
+generation within a single model. Our work builds on such models to perform both image editing
+and subject-driven generation. We show that the attention operations, which constitute the dominant
+computational cost, can be made more efficient, as the relevant information can be compactly
+represented using a small number of conditioning tokens.
+2.2
+
+Efficient Visual Generation
+
+Recent advances in generative models have seen a transition from U-Net-based architectures to
+transformer-based diffusion models (DiTs), which offer improved scalability and performance. However, this shift comes with increased computational cost, as attention operations scale quadratically
+with the number of tokens. In particular, in reference-conditioned settings where input images are
+incorporated via token concatenation, the number of tokens can grow substantially. Conditioning
+on a single reference image effectively doubles the token count, with additional references further
+amplifying this cost.
+A first line of work focuses on improving the efficiency of the attention operation itself, through
+sparse, linearized, or hardware-aware formulations [Beltagy et al., 2020, Choromanski et al., 2020,
+Katharopoulos et al., 2020, Shen et al., 2021, Han et al., 2023, Dao et al., 2022, Wang et al., 2020,
+3
+
+Xia et al., 2025]. A second direction reduces redundant computation by caching intermediate features
+across layers or timesteps, with key-value (KV) caching being a prominent example, enabling reuse
+of previously computed representations during the denoising process [Ma et al., 2024b, Wimbauer
+et al., 2024, Ma et al., 2024a, Liu et al., 2025, Kahatapitiya et al., 2025, Hu et al., 2025]. A third
+line of work aims to reduce the number of tokens processed by the model, either by dropping or
+grouping tokens. Initially explored in Vision Transformers for image understanding [Bolya et al.,
+Kim et al., 2024], these approaches have more recently been adapted to generative settings with DiT
+architectures [Bolya and Hoffman, 2023, Lu et al., 2025, Wu et al., 2025b, Hu et al., 2024].
+While these methods are designed for general generative settings, reference-conditioned generation
+offers additional opportunities for efficiency. In this setting, the source image is fully observed, and
+its information can be compactly encoded rather than processed at full token resolution. In our work,
+we leverage this property to compress the reference into a small set of spatially-aware conditioning
+tokens, significantly reducing the cost of attention while preserving the relevant information.
+
+3
+
+Method
+
+3.1
+
+Preliminaries
+
+Diffusion Models. Diffusion or flow based models Song et al. [2022], Lipman et al. [2023] learn
+to map from Gaussian noise distribution to the image distribution. In the forward diffusion process,
+the input image x ∈ X is corrupted with a Gaussian noise ϵ ∼ N (0, I) to obtained noisy version of
+the sample xt = x + αt ϵ, where and αt follows a predefined noise schedule. To learn the reverse
+mapping, a time-conditioned model ϵθ (xt , t) is trained to predict the added noise. For conditional
+generation the denoising network is conditioned with additional input signal y i.e. ϵθ (xt , t, y), such
+as text prompt for text-to-image generation or images for reference conditioned generation.
+Reference conditioned DiTs. State-of-the-art diffusion models Labs [2024] are implemented with
+Diffusion Image Transformer (DiT) Peebles and Xie [2023], where the images x ∈ X are encoded in
+VAE latent space and tokenized to obtain patch-level representations z ∈ Z. These visual tokens are
+noised and processed by a sequence of DiT blocks, where self-attention enables interactions across
+all tokens. This token-based formulation naturally supports conditioning on image references, where
+the reference image is first tokenized y and its tokens are concatenated to the noisy image tokens
+zt . The self-attention mechanism enables strong conditioning between the reference images and the
+noisy latents enbaling high-quality reference conditional generation.
+3.2
+
+Redundancy in Reference Image Tokens
+
+A reference conditioned generator takes as input a text prompt and a one or multiple n reference
+images {yi }ni=1 , where yi ∈ X to produces an edited image. The reference tokens are appended to
+the image latents xt and processed by the DiT model. While powerful, this conditioning mechanism
+significantly increases computational cost, as self-attention scales quadratically with the number of
+input tokens. This issue becomes particularly severe when multiple references are used as the number
+of reference tokens increase linearly with number of reference images.
+This raises a natural question: do we actually need all reference image tokens? To investigate this,
+we perform a simple experiment using the state-of-the-art generator FLUX.2-Klien Labs [2025] in
+which we randomly drop tokens from a reference image yi with a keep fraction of f ∈ {0.10, 0.20},
+resulting in a sparse reference representation yif at inference time. As shown in Fig. 2, even after
+removing 0.8 fraction of the reference tokens, the generated image still preserves the overall layout
+of the reference, although fine object and scene details are largely lost. This is a training-free setting,
+which we refer to as Naïve Context Pruning. This observation suggests that a significant portion of
+the reference tokens is redundant and can be removed. Bridging the remaining gap in fine details
+could therefore enable substantial acceleration at inference.
+3.3
+
+Sparse Context
+
+We hypothesize that the performance gap between full-reference and partial-reference generation
+primarily arises from a train–test distribution mismatch induced by sparse reference conditioning at
+inference time. While the model is trained to condition on the full set of tokens yi extracted from
+4
+
+Draw Sam
+inputs
+
+Training
+Sparse
+Tokens
+
+Reference
+
+Inference: Task-based Token Dropping
+Instruction-driven Image Editing
+Create a vintage advertisement featuring these shoes by using a retro illustration style with bold typography
+
+y0f
+
+LoRA
+
+LoRA
+VAE
+
+DiT
+f
+
+y1
+
+Reference
+
+VAE
+
+Canny Edge
+
+y2
+
+Sampled tokens
+
+Generated
+
+Personalized generation
+
+f
+
+DiT
+
+Reposition the gondola to capture its movement above the city square from ground level at twilight
+
+LoRA
+
+VAE
+
+Optional Multiple References
+
+DiT
+
+zt-1
+
+zt
+Denoising
+
+Reference
+
+Saliency
+
+Sampled tokens
+
+Generated
+
+Figure 3: Sparse Context Overview. Training: During training, we randomly drop the tokens from
+reference images with a keep fraction of f ∈ (0.05, 0.25) to obtain their sparse token representation
+yif for conditioning to denoise the image tokens zt . Inference: During inference, user can randomly
+drop the reference tokens based on their budget and condition the DiT on the sparse tokens for
+reference based generation. Further, different task-specific token dropping strategies can be used Anchor points
+for highest quality given a fixed compute budget. For instance sampling more tokens from the
+edge regions to preserve image structure during image editing or sampling from salient regions for
+personalization.
+Segment Anything
+
+the reference image, it is used at inference time with only a subset of them yif . To mitigate this
+mismatch, we fine-tune the generator to operate under sparse reference conditioning. During training,
+we randomly drop tokens with a keep fraction of f ∈ (0.05, 0.25) of the reference tokens before
+concatenating them with the complete noisy target tokens zt as shown in Fig. 3-left. The self-attentionRegion Aware
+Token dropping
+mechanism enables the model to effectively condition on the remaining reference tokens despite the
+reduced input.
+Reference Tokens
+
+In practice, we fine-tune a state-of-the-art reference-conditioned generator [Labs, 2025] using a
+lightweight LoRA on a curated dataset for reference-based image generation (Sec. 3.5). This
+adaptation substantially improves scene structure and identity preservation compared to the Naïve
+Context Pruning baseline (Fig. 6), supporting our hypothesis. Using a randomly sampled drop
+ratio during training encourages the model to operate robustly across different levels of sparsity
+in the reference tokens and enables flexible control over the inference-time compute budget while
+preserving essential reference information. At inference time, reference tokens can be randomly
+dropped according to the desired compute budget, allowing a direct trade-off between efficiency and
+generation quality.
+3.4
+
+Task-aware Token Dropping
+
+Reference-conditioned models are used in a variety of settings, such as image editing, which requires
+spatially aligned generation, and personalization, where subjects from reference images are either
+placed in new environments or combined into novel compositions. Our training strategy of randomly
+dropping tokens is agnostic to task-specific inductive biases, enabling flexible and general use. In
+particular, it facilitates the design of task-aware token dropping strategies at inference time across a
+wide range of reference-conditioned generation tasks. We explore two representative tasks below and
+propose task-specific token dropping strategies for each.
+Instruction-driven Image Editing. Given a reference image and edit instructions in the form of
+a text prompt, the task is to generate an edited image that follows the specified instructions. A key
+requirement for consistent image editing is preserving the structure of the reference image while
+precisely modifying the desired aspects of the scene. In this regard, edge maps provide informative
+cues about scene structure, as they highlight object boundaries. To better preserve the input structure,
+we propose an edge-aware token sampling strategy, where more tokens are sampled from edge regions
+compared to uniform regions. Specifically, we first extract a Canny edge map from the reference
+5
+
+Sampled Tokens
+
+Reference
+Canny
+Sampled
+Canny
+Random
+image and use it as a probability distriTokens
+Based
+bution to sample reference tokens. As
+shown in Fig. 4, this approach better preserves scene structure than random dropping while maintaining accurate edits. UnChange the background … to resemble the ocean and add glistening waves …
+der the same token budget, edge-based sampling significantly improves structural con- Figure 4: Token selection for image editing. Dursistency.
+ing inference, we use Canny edge map to concentrate
+token selection on structural boundaries rather than ranPersonalization. Given one or a few ref- dom sampling. This edge-prioritized strategy more eference images, the task of personalization fectively preserves the underlying image structure and
+is to generate subjects from the reference scene identity during the editing process.
+
+images in new compositions. A key requirement for accurate personalization is preserving the identity of the subjects from the source
+images. In typical real-world images, the subject occupies only
+a small
+portion
+ofstrokes
+the and
+pixels.
+… impressionist
+oil painting
+with soft brush
+muted colorsTo
+…
+this end, we use image saliency as an approximation of the subject mask in the reference image and
+employ it to perform weighted sampling of source tokens. As shown in Fig. 5, selecting tokens based
+on saliency significantly improves subject identity in the generated scene. Alternatively, segmentation
+maps of the input image can be used for more accurate subject localization.
+3.5
+
+Dataset
+Reference
+
+Saliency
+
+Sampled
+
+Saliency
+
+Random
+
+To train our model with token dropTokens
+Based
+ping, we construct a diverse dataset covering the main reference-conditioned tasks:
+instruction-driven editing and personalization. For instruction-driven editing, we
+use a 30K subset of HQ-Edit [Hui et al.], Figure 5: Token Selection for Personalization. We
+which contains high-quality source images utilize a saliency map to localize the dominant scene
+and edit instructions. We regenerate the object, allowing the selection process to concentrate on
+edited images using Flux-Klien2 [Labs, informative regions. By prioritizing these salient tokens,
+2025], as the original edited images in HQ- our method more effectively extracts fine-grained object
+Edit are not sufficiently high fidelity. For details, leading to significantly higher identity preservapersonalization, we use a 20K subset of tion critical for high-fidelity image personalization.
+the Subjects-200K dataset Tan et al. [2024],
+which contains pairs of reference images of subjects on plain backgrounds and their corresponding
+compositions. In addition, for multi-reference generation, we generate 13K images, each containing
+compositions of 2-6 objects, using the CustomDiffusion-105 dataset Kumari et al. [2023]. Additional
+details about the dataset are provided in the appendix.
+
+4
+
+Experiments
+
+Implementation Details. We perform all our experiments using the FLUX-2-Klein-9B Labs [2025]
+base model. All images used for training and evaluation are at a resolution of 512 × 512. Training is
+performed via efficient LoRA fine-tuning with rank 16, for a total of 15K iterations. We employ a
+curriculum training strategy, where the first 10K iterations use samples with a single reference image,
+and the remaining 5K iterations use a mixture of single-reference and multi-reference samples from
+our custom dataset, as described above. We train with an effective batch size of 8 on two NVIDIA
+A100 GPUs.
+Evaluation Dataset. For image editing, we use the standard and diverse PIE-Bench Ju et al. [2023]
+benchmark, which consists of 700 source images, edit instructions, and edited images covering a wide
+range of editing operations, including stylization, object insertion/removal, and object replacement.
+For personalization, we evaluate on a subset of 200 examples from Subject-200K for single-reference
+personalization and on 500 compositional scenes from CustomDiffusion-105 using multiple reference
+images (2–6 references per scene).
+6
+
+Reference
+
+Naive f=0.1
+1.83 x
+
+Naive f=0.2
+1.49 x
+
+Ours f=0.1
+1.83 x
+
+Ours f=0.2
+1.49 x
+
+Baseline (f=1.0)
+1x
+
+Transform the wooden surface of the desk into a distressed metal ﬁnish with hints of brass
+
+Remove the rose from the box
+
+Add a hat and a scarf to the cat
+
+Render the beach scenery like a painting by claude monet emphasizing soft pastel colors and
+diﬀused light eﬀects
+
+Make the ﬁsh ﬁns shimmer like scales of a real ﬁsh
+
+den plate to a plastic plate
+
+Figure 6: Image Editing Results. We perform instruction based image editing with diverse editing
+prompts. Sparse Context preserves the structure of the reference image during editing while accurately
+performing the described edit.
+
+is viewed from
+
+Evaluation Metrics. We report LPIPS Zhang et al. [2018], CLIP-Image (CLIP-I) Radford et al.
+[2021], and DINO Oquab et al. [2023] similarity scores between the reference and generated images
+to measure structure and identity preservation. For personalization, we do not report LPIPS, as
+the generated outputs are not expected to be pixel-aligned with the reference images. To evaluate
+text-image alignment, we report the CLIP text-image similarity score (CLIP T-I). For PIE-Bench, we
+use the target image captions to compute the CLIP alignment score, while for personalization, we use
+
+Table 1: Evaluation of generation quality with different reference token fractions f .
+Instruction Driven Image Editing
+Tok. f
+
+LPIPS ↓
+
+CLIP-I ↑
+
+DINO ↑
+
+Baseline
+
+1.00
+
+0.421
+
+0.826
+
+0.761
+
+Naïve
+Ours
+
+0.05
+0.05
+
+0.740
+0.665
+
+0.675
+0.772
+
+Naïve
+Ours
+
+0.10
+0.10
+
+0.719
+0.628
+
+Naïve
+Ours
+
+0.20
+0.20
+
+0.687
+0.576
+
+KID ↓
+
+Reference Based Personalization
+KID ↓
+
+CLIP T-I ↑
+
+Speedup ↑
+
+Tok. f
+
+CLIP-I ↑
+
+DINO ↑
+
+CLIP T-I ↑
+
+(×10−3 )
+
+1.36
+
+0.319
+
+1.00x
+
+1.00
+
+0.708
+
+0.412
+
+0.287
+
+28.4
+
+1.00x
+
+0.446
+0.660
+
+4.4
+5.1
+
+0.297
+0.304
+
+2.06x
+2.06x
+
+0.05
+0.05
+
+0.654
+0.735
+
+0.318
+0.435
+
+0.286
+0.275
+
+28.6
+23.6
+
+2.06x
+2.06x
+
+0.723
+0.796
+
+0.553
+0.703
+
+3.4
+3.3
+
+0.309
+0.311
+
+1.83x
+1.83x
+
+0.10
+0.10
+
+0.681
+0.748
+
+0.360
+0.452
+
+0.287
+0.274
+
+27.8
+22.7
+
+1.83x
+1.83x
+
+0.762
+0.817
+
+0.631
+0.738
+
+2.9
+2.3
+
+0.316
+0.314
+
+1.49x
+1.49x
+
+0.20
+0.20
+
+0.692
+0.754
+
+0.390
+0.455
+
+0.288
+0.274
+
+27.0
+23.0
+
+1.49x
+1.49x
+
+−3
+
+(×10
+
+)
+
+7
+
+Speedup ↑
+
+Reference
+
+Naive f=0.1
+1.83 x
+
+Naive f=0.2
+1.49 x
+
+Ours f=0.1
+1.83 x
+
+Ours f=0.2
+1.49 x
+
+Baseline (f=1.0)
+1x
+
+Coil the jump rope neatly on a wooden bench in a sunlit park with vibrant ﬂowers in the background.
+
+Angle the camera from a lower perspective to capture the neon lights reﬂecting oﬀ the trucks surface, emphasizing its
+vibrant presence in the urban environment.
+
+Position the wool carpet at the center of the minimalist patio, ensuring its vivid color contrasts
+sharply with the neutral surroundings.
+
+A photograph of this purse and this bouquet of ﬂowers in the foreground, with a canal with water reﬂections as the
+background seamlessly blend both reference objects into the scene with consistent, natural lighting.
+
+A kitchen counter scene: this sofa and this houseplant propped against the backsplash tiles, this instrument lying ﬂat
+in front, this cat angled to the side morning window light from the left, each object rendered as in its reference image.
+
+Figure 7: Image Personalization Results. Our method preserves the object identity well even
+with only keeping 10% of reference tokens (f = 0.1). Naïve token dropping fails in preserving
+fine-grained object details such as colors of the rope or carpet pattern.
+the generation prompts. Finally, we report relative inference speedups averaged over 100 runs on a
+single NVIDIA A100 GPU, compared to the base model without token dropping.
+4.1
+
+Instruction-driven Image Editing
+
+We present qualitative results in Fig. 6, where we compare our method with the Naïve Context
+Pruning baseline (Naïve) and the full-reference generation using all reference tokens (Baseline).
+Our method preserves the scene structure even when using only 10% of the reference tokens, while
+effectively performing the intended edits. In contrast, the Naïve Context Pruning baseline corrupts
+the scene identity, as seen in the wardrobe in the first row and the teddy bear appearance in the
+second row. On the efficiency front, we achieve a 1.49× speedup using only 20% of the reference
+tokens, while maintaining quality comparable to that of generation with the full set of reference
+tokens. We also observe marginal improvements in scene structure when increasing the token budget
+from 10% to 20%. This provides users with inference-time control over the compute budget while
+8
+
+still achieving consistent image edits. We present quantitative comparisons in Tab. 1, where our
+method demonstrates significantly better identity preservation, reflected by lower LPIPS and higher
+DINO and CLIP-I scores compared to Naïve Context Pruning, while maintaining similar text-image
+alignment (CLIP T-I). Furthermore, our method achieves more than a 2× speedup at a 0.05 keep
+fraction compared to the full-reference baseline using all reference tokens.
+4.2
+
+Personalization
+
+Single reference. We present qualitative personalization results in Fig. 7. Our method achieves
+highly consistent personalization results, where the reference object is naturally integrated into the
+generated scene according to the text prompt, while preserving fine-grained subject details, such
+as the painting in the first row and the hood of the car in the second row, despite using only a
+small fraction of the reference tokens. Our saliency-based token sampling successfully concentrates
+the representation on the object regions. In contrast, applying the same sampling strategy to the
+Naïve Context Pruning baseline significantly distorts the subject identity, for example by incorrectly
+introducing human figures into paintings or altering vehicle structures. Quantitative results in Tab. 1
+show that our method maintains strong identity preservation, reflected by high CLIP-I and DINO
+scores, while preserving text-image alignment. In practice, a CLIP T-I score above 0.26 generally
+indicates good prompt adherence, which is also evident in the qualitative results in Fig. 7.
+Multiple references. As shown in Fig. 7,
+Inference Speedup & Number of References
+given multiple reference images, our
+method generates natural scene compositions while accurately preserving object
+identities, such as the yellow flowers and
+background in the fourth row and the sofa
+in the last row. Since quantitatively measuring identity preservation in multi-reference
+generation is challenging, we evaluate the
+generated images using text-image alignment metrics (reported in the appendix) and
+present inference speedups across varying Figure 8: Speedup for multi-reference personalization
+numbers of reference images in Fig. 8. Our across different drop fraction.
+inference-time speedups scale with the number of reference images, as reference tokens occupy
+the majority of the self-attention computation. For example, with n = 6 reference images, 86% of
+the tokens correspond to reference images, while only 14% correspond to the target image. Sparse
+Context effectively removes redundant reference tokens, leading to substantial speedups. In particular,
+for more than five reference images, we achieve over 4× speedups with keep fractions of f = 0.10
+and f = 0.05.
+4.3
+
+Integration with other efficiency methods
+
+Our proposed method for efficient generation is simple and can easily be plugged into existing
+efficiency approaches. Here we show the integration of our method with two commonly used
+inference-time efficiency approaches: Token Merging and KV Caching.
+Token Merging: We also integrate our method with a modification of the Token Merging Bolya
+and Hoffman [2023] method. Given a set of reference tokens, Token Merging aims to merge similar
+tokens and hence reduce the total number of tokens. In our context of reference-based generation,
+we perform token merging only once after encoding the reference images through the VAE encoder
+in the spirit of our one-shot token reduction method. We present the results of performing token
+merging (ToMe) on the pretrained model and token merging with our fine-tuned model in Tab. 2.
+When combined with our pretrained model, the image preservation and text-to-image alignment is
+improved for both the image editing and personalization tasks. The key observation is that even
+though our fine-tuning is done with random token dropping, it effectively improves the inference time
+token reduction through merging, indicating strong compatibility with existing inference time token
+reduction methods.
+KV-cache: KV-cache Radford et al. is one of the widely used techniques to improve the efficiency of
+attention-based models. The idea is to store the key and values from the first computation and later
+9
+
+Table 2: Integration of SparseContext with inference time Token merging Bolya and Hoffman [2023].
+Instruction Driven Image Editing
+Tok. f
+
+LPIPS ↓
+
+CLIP-I ↑
+
+DINO ↑
+
+KID ↓
+(×10−3 )
+
+Reference Based Personalization
+
+CLIP T-I ↑
+
+Speedup ↑
+
+Tok. f
+
+CLIP-I ↑
+
+DINO ↑
+
+CLIP T-I ↑
+
+KID ↓
+(×10−3 )
+
+Speedup ↑
+
+Baseline
+
+1.00
+
+0.421
+
+0.826
+
+0.761
+
+1.36
+
+0.319
+
+1.00x
+
+1.00
+
+0.708
+
+0.412
+
+0.287
+
+28.4
+
+1.00x
+
+ToMe
+Ours + ToMe
+
+0.05
+0.05
+
+0.730
+0.614
+
+0.651
+0.769
+
+0.412
+0.675
+
+4.86
+2.51
+
+0.290
+0.306
+
+2.10x
+2.10x
+
+0.05
+0.05
+
+0.641
+0.721
+
+0.301
+0.411
+
+0.285
+0.273
+
+30.2
+26.7
+
+2.10x
+2.10x
+
+ToMe
+Ours + ToMe
+
+0.10
+0.10
+
+0.690
+0.570
+
+0.707
+0.798
+
+0.538
+0.733
+
+2.64
+1.42
+
+0.304
+0.314
+
+1.76x
+1.76x
+
+0.10
+0.10
+
+0.664
+0.739
+
+0.341
+0.436
+
+0.287
+0.273
+
+27.4
+25.4
+
+1.76x
+1.76x
+
+ToMe
+Ours + ToMe
+
+0.20
+0.20
+
+0.637
+0.529
+
+0.767
+0.818
+
+0.653
+0.767
+
+1.48
+1.36
+
+0.315
+0.316
+
+1.40x
+1.40x
+
+0.20
+0.20
+
+0.687
+0.747
+
+0.377
+0.448
+
+0.288
+0.274
+
+27.5
+25.1
+
+1.40x
+1.40x
+
+Speedups on Integration with KV Caching
+
+retrieve the stored key and values for the
+attention computation. In the context of
+reference-based image generation with diffusion models, the KV of the reference tokens is stored during the first denoising step
+and then retrieved and used for subsequent
+steps. This provides substantial inference
+time speedups, and similar to our approach,
+the gains improve with the number of reference images. Our method and KV-cache Figure 9: Our method is complementary to KV-caching
+explore complementary directions for ef- and can be easily integrated to achieve further speedup
+ficiency, and KV-cache can be integrated gains for reference-conditioned generation.
+with our method to achieve compounded
+efficiency gains. To this end, we implement
+the KV-cache on our selected reference tokens for the multi-reference generation task with f = 0.10,
+and the results are presented in Fig. 9. Notably, our method, when integrated with KV-cache, achieves
+substantial speedup up to 6.72× when prompted with 6 reference images.
+
+5
+
+Conclusion and Discussion
+
+We propose Sparse Context, a simple token-dropping strategy for efficient reference-conditioned
+image generation. We show that most tokens originating from reference images are redundant and
+can be discarded, significantly reducing the quadratic cost of the self-attention mechanism. However,
+naïvely dropping tokens at inference time distorts scene identity due to the mismatch between the
+training and inference distributions. To address this, we perform lightweight post-training on a
+curated dataset consisting of two reference-conditioned generation tasks. The resulting model is
+substantially more efficient at inference time, achieving up to 5× speedups for multi-reference
+generation. Furthermore, our generalized retraining strategy enables flexible inference-time token
+dropping schemes tailored to specific tasks, such as saliency-guided token selection for referencebased generation. Our method is complementary to existing efficiency techniques, such as KVcaching, and can be combined with them for additional gains. More broadly, our findings highlight a
+significant source of redundancy in contemporary DiT-based image and video generation models,
+which are otherwise extremely expensive at high resolutions and with multiple references.
+
+References
+Xlabs-ai flux ip-adapter. https://huggingface.co/XLabs-AI/flux-ip-adapter, 2024.
+Vaibhav Agrawal, Rishubh Parihar, Pradhaan S Bhat, Ravi Kiran Sarvadevabhatla, and
+Venkatesh Babu Radhakrishnan. Seethrough3d: Occlusion aware 3d control in text-to-image
+generation. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 25403–25414, 2026.
+Yuval Alaluf, Daniel Garibi, Or Patashnik, Hadar Averbuch-Elor, and Daniel Cohen-Or. Cross-image
+attention for zero-shot appearance transfer, 2023. URL https://arxiv.org/abs/2311.03335.
+Omri Avrahami, Or Patashnik, Ohad Fried, Egor Nemchinov, Kfir Aberman, Dani Lischinski, and
+Daniel Cohen-Or. Stable flow: Vital layers for training-free image editing. In Proceedings of the
+Computer Vision and Pattern Recognition Conference, pages 7877–7888, 2025.
+10
+
+Shuai Bai, Keqin Chen, Xuejing Liu, Jialin Wang, Wenbin Ge, Sibo Song, Kai Dang, Peng Wang,
+Shijie Wang, Jun Tang, Humen Zhong, Yuanzhi Zhu, Mingkun Yang, Zhaohai Li, Jianqiang Wan,
+Pengfei Wang, Wei Ding, Zheren Fu, Yiheng Xu, Jiabo Ye, Xi Zhang, Tianbao Xie, Zesen Cheng,
+Hang Zhang, Zhibo Yang, Haiyang Xu, and Junyang Lin. Qwen2.5-vl technical report. arXiv
+preprint arXiv:2502.13923, 2025.
+Stephen Batifol, Andreas Blattmann, Frederic Boesel, Saksham Consul, Cyril Diagne, Tim Dockhorn,
+Jack English, Zion English, Patrick Esser, Sumith Kulal, et al. Flux. 1 kontext: Flow matching for
+in-context image generation and editing in latent space. arXiv e-prints, pages arXiv–2506, 2025.
+Iz Beltagy, Matthew E Peters, and Arman Cohan. Longformer: The long-document transformer.
+arXiv preprint arXiv:2004.05150, 2020.
+Daniel Bolya and Judy Hoffman. Token merging for fast stable diffusion. In Proceedings of the
+IEEE/CVF conference on computer vision and pattern recognition, pages 4599–4603, 2023.
+Daniel Bolya, Cheng-Yang Fu, Xiaoliang Dai, Peizhao Zhang, Christoph Feichtenhofer, and Judy
+Hoffman. Token merging: Your vit but faster. In The Eleventh International Conference on
+Learning Representations.
+Tim Brooks, Aleksander Holynski, and Alexei A Efros. Instructpix2pix: Learning to follow image
+editing instructions. In Proceedings of the IEEE/CVF conference on computer vision and pattern
+recognition, pages 18392–18402, 2023.
+Shengqu Cai, Eric Ryan Chan, Yunzhi Zhang, Leonidas Guibas, Jiajun Wu, and Gordon Wetzstein.
+Diffusion self-distillation for zero-shot customized image generation. In Proceedings of the
+Computer Vision and Pattern Recognition Conference, pages 18434–18443, 2025.
+Mingdeng Cao, Xintao Wang, Zhongang Qi, Ying Shan, Xiaohu Qie, and Yinqiang Zheng. Masactrl:
+Tuning-free mutual self-attention control for consistent image synthesis and editing, 2023. URL
+https://arxiv.org/abs/2304.08465.
+Krzysztof Choromanski, Valerii Likhosherstov, David Dohan, Xingyou Song, Andreea Gane, Tamas
+Sarlos, Peter Hawkins, Jared Davis, Afroz Mohiuddin, Lukasz Kaiser, et al. Rethinking attention
+with performers. arXiv preprint arXiv:2009.14794, 2020.
+Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. Flashattention: Fast and memoryefficient exact attention with io-awareness. Advances in neural information processing systems, 35:
+16344–16359, 2022.
+Prafulla Dhariwal and Alex Nichol. Diffusion models beat gans on image synthesis, 2021. URL
+https://arxiv.org/abs/2105.05233.
+Rinon Gal, Yuval Alaluf, Yuval Atzmon, Or Patashnik, Amit H. Bermano, Gal Chechik, and Daniel
+Cohen-Or. An image is worth one word: Personalizing text-to-image generation using textual
+inversion, 2022. URL https://arxiv.org/abs/2208.01618.
+Rinon Gal, Or Lichter, Elad Richardson, Or Patashnik, Amit H. Bermano, Gal Chechik, and Daniel
+Cohen-Or. Lcm-lookahead for encoder-based text-to-image personalization, 2024.
+Daniel Garibi, Or Patashnik, Andrey Voynov, Hadar Averbuch-Elor, and Daniel Cohen-Or. Renoise:
+Real image inversion through iterative noising. arXiv preprint arXiv:2403.14602, 2024.
+Google DeepMind. Gemini image - nano banana, 2025. URL https://deepmind.google/
+models/gemini-image/.
+Zinan Guo, Yanze Wu, Zhuowei Chen, Lang Chen, Peng Zhang, and Qian He. Pulid: Pure and
+lightning id customization via contrastive alignment. In Advances in Neural Information Processing
+Systems, 2024.
+Dongchen Han, Xuran Pan, Yizeng Han, Shiji Song, and Gao Huang. Flatten transformer: Vision transformer using focused linear attention. In Proceedings of the IEEE/CVF international
+conference on computer vision, pages 5961–5971, 2023.
+11
+
+Amir Hertz, Ron Mokady, Jay Tenenbaum, Kfir Aberman, Yael Pritch, and Daniel Cohen-Or. Promptto-prompt image editing with cross attention control. 2022.
+Taihang Hu, Linxuan Li, Joost Van de Weijer, Hongcheng Gao, Fahad S Khan, Jian Yang, MingMing Cheng, Kai Wang, and Yaxing Wang. Token merging for training-free semantic binding in
+text-to-image synthesis. Advances in Neural Information Processing Systems, 37:137646–137672,
+2024.
+Zhanqiu Hu, Jian Meng, Yash Akhauri, Mohamed S Abdelfattah, Jae-sun Seo, Zhiru Zhang, and Udit
+Gupta. Flashdlm: Accelerating diffusion language model inference via efficient kv caching and
+guided diffusion. arXiv preprint arXiv:2505.21467, 2025.
+Yi Huang, Jiancheng Huang, Yifan Liu, Mingfu Yan, Jiaxi Lv, Jianzhuang Liu, Wei Xiong, He Zhang,
+Liangliang Cao, and Shifeng Chen. Diffusion model-based image editing: A survey. IEEE Trans.
+Pattern Anal. Mach. Intell., 47(6):4409–4437, June 2025. ISSN 0162-8828. doi: 10.1109/TPAMI.
+2025.3541625. URL https://doi.org/10.1109/TPAMI.2025.3541625.
+Inbar Huberman-Spiegelglas, Vladimir Kulikov, and Tomer Michaeli. An edit friendly ddpm noise
+space: Inversion and manipulations, 2024. URL https://arxiv.org/abs/2304.06140.
+Mude Hui, Siwei Yang, Bingchen Zhao, Yichun Shi, Heng Wang, Peng Wang, Cihang Xie, and Yuyin
+Zhou. Hq-edit: A high-quality dataset for instruction-based image editing. In The Thirteenth
+International Conference on Learning Representations.
+Xuan Ju, Ailing Zeng, Yuxuan Bian, Shaoteng Liu, and Qiang Xu. Pnp inversion: Boosting
+diffusion-based editing with 3 lines of code. In The Twelfth International Conference on Learning
+Representations, 2023.
+Kumara Kahatapitiya, Haozhe Liu, Sen He, Ding Liu, Menglin Jia, Chenyang Zhang, Michael S
+Ryoo, and Tian Xie. Adaptive caching for faster video generation with diffusion transformers. In
+Proceedings of the IEEE/CVF International Conference on Computer Vision, pages 15240–15252,
+2025.
+Angelos Katharopoulos, Apoorv Vyas, Nikolaos Pappas, and François Fleuret. Transformers are rnns:
+Fast autoregressive transformers with linear attention. In International conference on machine
+learning, pages 5156–5165. PMLR, 2020.
+Minchul Kim, Shangqian Gao, Yen-Chang Hsu, Yilin Shen, and Hongxia Jin. Token fusion: Bridging
+the gap between token pruning and token merging. In Proceedings of the IEEE/CVF Winter
+Conference on Applications of Computer Vision, pages 1383–1392, 2024.
+Vladimir Kulikov, Matan Kleiner, Inbar Huberman-Spiegelglas, and Tomer Michaeli. Flowedit:
+Inversion-free text-based editing using pre-trained flow models. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision, pages 19721–19730, 2025.
+Nupur Kumari, Bingliang Zhang, Richard Zhang, Eli Shechtman, and Jun-Yan Zhu. Multi-concept
+customization of text-to-image diffusion. In Proceedings of the IEEE/CVF conference on computer
+vision and pattern recognition, pages 1931–1941, 2023.
+Nupur Kumari, Xi Yin, Jun-Yan Zhu, Ishan Misra, and Samaneh Azadi. Generating multi-image
+synthetic data for text-to-image customization. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, pages 16524–16534, 2025.
+Matthias Kümmerer, Harneet Singh Khanuja, and Matthias Bethge. Modeling saliency dataset bias. In
+Proceedings of the IEEE/CVF International Conference on Computer Vision, pages 22077–22088,
+2025.
+Black Forest Labs. Flux. https://github.com/black-forest-labs/flux, 2024.
+Black Forest Labs. FLUX.2: Frontier Visual Intelligence. https://bfl.ai/blog/flux-2, 2025.
+Yaron Lipman, Ricky TQ Chen, Heli Ben-Hamu, Maximilian Nickel, and Matthew Le. Flow matching
+for generative modeling. In The Eleventh International Conference on Learning Representations,
+2023.
+12
+
+Feng Liu, Shiwei Zhang, Xiaofeng Wang, Yujie Wei, Haonan Qiu, Yuzhong Zhao, Yingya Zhang,
+Qixiang Ye, and Fang Wan. Timestep embedding tells: It’s time to cache for video diffusion model.
+In Proceedings of the Computer Vision and Pattern Recognition Conference, pages 7353–7363,
+2025.
+Wenbo Lu, Shaoyi Zheng, Yuxuan Xia, and Shengjie Wang. Toma: Token merge with attention for
+diffusion models. In International Conference on Machine Learning, pages 40930–40951. PMLR,
+2025.
+Xinyin Ma, Gongfan Fang, Michael Bi Mi, and Xinchao Wang. Learning-to-cache: Accelerating
+diffusion transformer via layer caching. Advances in Neural Information Processing Systems, 37:
+133282–133304, 2024a.
+Xinyin Ma, Gongfan Fang, and Xinchao Wang. Deepcache: Accelerating diffusion models for free.
+In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pages
+15762–15772, 2024b.
+Chenlin Meng, Yutong He, Yang Song, Jiaming Song, Jiajun Wu, Jun-Yan Zhu, and Stefano Ermon.
+Sdedit: Guided image synthesis and editing with stochastic differential equations, 2022. URL
+https://arxiv.org/abs/2108.01073.
+Ron Mokady, Amir Hertz, Kfir Aberman, Yael Pritch, and Daniel Cohen-Or. Null-text inversion for
+editing real images using guided diffusion models. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages 6038–6047, June 2023.
+Maxime Oquab, Timothée Darcet, Theo Moutakanni, Huy V. Vo, Marc Szafraniec, Vasil Khalidov,
+Pierre Fernandez, Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, Russell Howes, Po-Yao
+Huang, Hu Xu, Vasu Sharma, Shang-Wen Li, Wojciech Galuba, Mike Rabbat, Mido Assran,
+Nicolas Ballas, Gabriel Synnaeve, Ishan Misra, Herve Jegou, Julien Mairal, Patrick Labatut,
+Armand Joulin, and Piotr Bojanowski. Dinov2: Learning robust visual features without supervision,
+2023.
+Rishubh Parihar, VS Sachidanand, Sabariswaran Mani, Tejan Karmali, and R Venkatesh Babu.
+Precisecontrol: Enhancing text-to-image diffusion models with fine-grained attribute control. In
+European Conference on Computer Vision, pages 469–487. Springer, 2024.
+Rishubh Parihar, Sachidanand VS, and R Venkatesh Babu. Zero-shot depth aware image editing with
+diffusion models. In Proceedings of the IEEE/CVF International Conference on Computer Vision,
+pages 15748–15759, 2025.
+Rishubh Parihar, Or Patashnik, Daniil Ostashev, Venkatesh Babu Radhakrishnan, Daniel Cohen-Or,
+and Kuan-Chieh Jackson Wang. Kontinuous kontext: Continuous strength control for instructionbased image editing. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 37929–37939, 2026.
+Gaurav Parmar, Krishna Kumar Singh, Richard Zhang, Yijun Li, Jingwan Lu, and Jun-Yan Zhu. Zeroshot image-to-image translation. In Special Interest Group on Computer Graphics and Interactive
+Techniques Conference Conference Proceedings, SIGGRAPH ’23, page 1–11. ACM, July 2023.
+doi: 10.1145/3588432.3591513. URL http://dx.doi.org/10.1145/3588432.3591513.
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of
+the IEEE/CVF international conference on computer vision, pages 4195–4205, 2023.
+R. Po, W. Yifan, V. Golyanik, K. Aberman, J. T. Barron, A. Bermano, E. Chan, T. Dekel, A. Holynski,
+A. Kanazawa, C.K. Liu, L. Liu, B. Mildenhall, M. Nießner, B. Ommer, C. Theobalt, P. Wonka, and
+G. Wetzstein. State of the art on diffusion models for visual computing. Computer Graphics Forum,
+43(2):e15063, 2024. doi: https://doi.org/10.1111/cgf.15063. URL https://onlinelibrary.
+wiley.com/doi/abs/10.1111/cgf.15063.
+Alec Radford, Jeffrey Wu, Rewon Child, David Luan, Dario Amodei, and Ilya Sutskever. Language
+models are unsupervised multitask learners.
+13
+
+Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal,
+Girish Sastry, Amanda Askell, Pamela Mishkin, Jack Clark, Gretchen Krueger, and Ilya Sutskever.
+Learning transferable visual models from natural language supervision, 2021.
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. Highresolution image synthesis with latent diffusion models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages 10684–10695, June 2022.
+Nataniel Ruiz, Yuanzhen Li, Varun Jampani, Yael Pritch, Michael Rubinstein, and Kfir Aberman.
+Dreambooth: Fine tuning text-to-image diffusion models for subject-driven generation. In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pages 22500–22510,
+2023.
+Chitwan Saharia, William Chan, Saurabh Saxena, Lala Li, Jay Whang, Emily Denton, Seyed
+Kamyar Seyed Ghasemipour, Burcu Karagol Ayan, S. Sara Mahdavi, Rapha Gontijo Lopes, Tim
+Salimans, Jonathan Ho, David J Fleet, and Mohammad Norouzi. Photorealistic text-to-image
+diffusion models with deep language understanding, 2022. URL https://arxiv.org/abs/
+2205.11487.
+Zhuoran Shen, Mingyuan Zhang, Haiyu Zhao, Shuai Yi, and Hongsheng Li. Efficient attention: Attention with linear complexities. In Proceedings of the IEEE/CVF winter conference on applications
+of computer vision, pages 3531–3539, 2021.
+Shelly Sheynin, Adam Polyak, Uriel Singer, Yuval Kirstain, Amit Zohar, Oron Ashual, Devi Parikh,
+and Yaniv Taigman. Emu edit: Precise image editing via recognition and generation tasks. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+8871–8879, 2024.
+Chaehun Shin, Jooyoung Choi, Heeseung Kim, and Sungroh Yoon. Large-scale text-to-image model
+with inpainting is a zero-shot subject-driven image generator. In Proceedings of the Computer
+Vision and Pattern Recognition Conference, pages 7986–7996, 2025.
+Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models, 2022. URL
+https://arxiv.org/abs/2010.02502.
+Zhenxiong Tan, Songhua Liu, Xingyi Yang, Qiaochu Xue, and Xinchao Wang. Ominicontrol:
+Minimal and universal control for diffusion transformer. arXiv preprint arXiv:2411.15098, 2024.
+Narek Tumanyan, Michal Geyer, Shai Bagon, and Tali Dekel. Plug-and-play diffusion features for
+text-driven image-to-image translation, 2022. URL https://arxiv.org/abs/2211.12572.
+Sinong Wang, Belinda Z Li, Madian Khabsa, Han Fang, and Hao Ma. Linformer: Self-attention with
+linear complexity. arXiv preprint arXiv:2006.04768, 2020.
+Yuxiang Wei, Yabo Zhang, Zhilong Ji, Jinfeng Bai, Lei Zhang, and Wangmeng Zuo. Elite: Encoding
+visual concepts into textual embeddings for customized text-to-image generation. In Proceedings
+of the IEEE/CVF international conference on computer vision, pages 15943–15953, 2023.
+Felix Wimbauer, Bichen Wu, Edgar Schoenfeld, Xiaoliang Dai, Ji Hou, Zijian He, Artsiom Sanakoyeu,
+Peizhao Zhang, Sam Tsai, Jonas Kohler, et al. Cache me if you can: Accelerating diffusion models
+through block caching. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 6211–6220, 2024.
+Chenfei Wu, Jiahao Li, Jingren Zhou, Junyang Lin, Kaiyuan Gao, Kun Yan, Sheng-ming Yin, Shuai
+Bai, Xiao Xu, Yilei Chen, et al. Qwen-image technical report. arXiv preprint arXiv:2508.02324,
+2025a.
+Haoyu Wu, Jingyi Xu, Hieu Le, and Dimitris Samaras. Importance-based token merging for efficient
+image and video generation. In Proceedings of the IEEE/CVF International Conference on
+Computer Vision, pages 4983–4995, 2025b.
+Yifei Xia, Suhan Ling, Fangcheng Fu, Yujie Wang, Huixia Li, Xuefeng Xiao, and Bin Cui. Trainingfree and adaptive sparse attention for efficient long video generation. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision, pages 15982–15993, 2025.
+14
+
+Hu Ye, Jun Zhang, Sibo Liu, Xiao Han, and Wei Yang. Ip-adapter: Text compatible image prompt
+adapter for text-to-image diffusion models, 2023. URL https://arxiv.org/abs/2308.06721.
+Yu Zeng, Vishal M Patel, Haochen Wang, Xun Huang, Ting-Chun Wang, Ming-Yu Liu, and Yogesh
+Balaji. Jedi: Joint-image diffusion models for finetuning-free personalized text-to-image generation.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2024.
+Richard Zhang, Phillip Isola, Alexei A Efros, Eli Shechtman, and Oliver Wang. The unreasonable
+effectiveness of deep features as a perceptual metric. In Proceedings of the IEEE conference on
+computer vision and pattern recognition, pages 586–595, 2018.
+
+15
+
+A
+
+Supplementary material
+
+A.1
+
+SparseContext for Additional Models
+
+We additionally present results of our method on two different Flux models - i) Flux2-Klien-9B-base
+- a reference conditioned image generation model trained for reference image conditioned generation
+and ii) Step distilled Flux2-Klien-9B model inferred with 8 inference steps. The results are shown
+in Tab. 3, 4. Our fine-tuning strategy significantly outperforms the Naïve token dropping strategy
+in terms of image fidelity and text alignment while being equally fast. For the base model, our
+method achieves more than 2× speedup when 5% of the tokens are preserved. This showcases the
+generalization of our approach in accelerating different model architectures, including faster few-step
+inference methods.
+Table 3: Flux2-Klien-9B-base Evaluation of generation quality with SparseContext.
+Instruction Driven Image Editing
+Tok. f
+
+LPIPS ↓
+
+CLIP-I ↑
+
+DINO ↑
+
+Baseline
+
+1.00
+
+0.414
+
+0.827
+
+0.758
+
+Naïve
+Ours
+
+0.05
+0.05
+
+0.759
+0.688
+
+0.657
+0.747
+
+Naïve
+Ours
+
+0.10
+0.10
+
+0.740
+0.646
+
+Naïve
+Ours
+
+0.20
+0.20
+
+0.707
+0.596
+
+KID ↓
+
+Reference Based Personalization
+KID ↓
+
+CLIP T-I ↑
+
+Speedup ↑
+
+Tok. f
+
+CLIP-I ↑
+
+DINO ↑
+
+CLIP T-I ↑
+
+(×10−3 )
+
+1.3
+
+0.321
+
+1.00x
+
+1.00
+
+0.727
+
+0.416
+
+0.284
+
+27.1
+
+1.00x
+
+0.388
+0.592
+
+9.3
+3.1
+
+0.293
+0.314
+
+2.21x
+2.21x
+
+0.05
+0.05
+
+0.674
+0.718
+
+0.328
+0.396
+
+0.2830
+0.2833
+
+24.7
+27.2
+
+2.21x
+2.21x
+
+0.707
+0.773
+
+0.497
+0.645
+
+4.5
+2.6
+
+0.306
+0.319
+
+1.88x
+1.88x
+
+0.10
+0.10
+
+0.700
+0.728
+
+0.372
+0.416
+
+0.2838
+0.2839
+
+24.7
+27.5
+
+1.88x
+1.88x
+
+0.753
+0.793
+
+0.595
+0.686
+
+2.9
+2.3
+
+0.315
+0.321
+
+1.66x
+1.66x
+
+0.20
+0.20
+
+0.717
+0.735
+
+0.400
+0.424
+
+0.285
+0.284
+
+25.5
+29.2
+
+1.66x
+1.66x
+
+−3
+
+(×10
+
+)
+
+Speedup ↑
+
+Table 4: Step distilled (8-step) inference on Flux2-Klien-9B evaluation of generation quality
+Instruction Driven Image Editing
+Tok. f
+
+LPIPS ↓
+
+CLIP-I ↑
+
+DINO ↑
+
+Baseline
+
+1.00
+
+0.409
+
+0.831
+
+0.765
+
+Naïve
+Ours
+
+0.05
+0.05
+
+0.742
+0.662
+
+0.681
+0.770
+
+Naïve
+Ours
+
+0.10
+0.10
+
+0.717
+0.628
+
+Naïve
+Ours
+
+0.20
+0.20
+
+0.680
+0.576
+
+A.2
+
+KID ↓
+
+Reference Based Personalization
+KID ↓
+
+CLIP T-I ↑
+
+Speedup ↑
+
+Tok. f
+
+CLIP-I ↑
+
+DINO ↑
+
+CLIP T-I ↑
+
+(×10−3 )
+
+1.23
+
+0.320
+
+1.00x
+
+1.00
+
+0.718
+
+0.420
+
+0.286
+
+28.05
+
+1.00x
+
+0.454
+0.666
+
+4.3
+5.1
+
+0.298
+0.306
+
+1.55x
+1.55x
+
+0.05
+0.05
+
+0.662
+0.726
+
+0.326
+0.442
+
+0.287
+0.272
+
+28.10
+25.23
+
+1.55x
+1.55x
+
+0.733
+0.791
+
+0.565
+0.706
+
+3.1
+4.1
+
+0.309
+0.313
+
+1.56x
+1.56x
+
+0.10
+0.10
+
+0.690
+0.736
+
+0.370
+0.461
+
+0.287
+0.272
+
+27.13
+24.28
+
+1.56x
+1.56x
+
+0.772
+0.809
+
+0.645
+0.740
+
+2.5
+3.0
+
+0.316
+0.316
+
+1.43x
+1.43x
+
+0.20
+0.20
+
+0.704
+0.743
+
+0.399
+0.464
+
+0.287
+0.272
+
+27.00
+24.79
+
+1.43x
+1.43x
+
+−3
+
+(×10
+
+)
+
+Speedup ↑
+
+Additional Results
+
+We present additional qualitative results for Sparse Context against the Naïve baseline for instructiondriven image editing in Fig. 10, for single-reference personalization in Fig. 11, and for multi-reference
+personalization in Fig. 12.
+A.3
+
+Implementation Details.
+
+We use FLUX.2 Klien-9B Labs [2025] model for all our experiments. We used 28 step schedule for
+training and inference of the model. The training took 20 hrs on two A100 GPUS. The learning rate
+was 1e − 4 with a constant learning warmup and the training use 4 steps of gradient accumulation.
+The LoRA rank is 16 and is learned only over the attention layer parameters. For inference tasks, we
+use first apply a Gaussian filter of 3 × 3 on the input image and then extract Canny edge map for
+image editing application and use off-the-shelf saliency prediction network Kümmerer et al. [2025]
+to obtain a single channel saliency map for the reference images. We additionally present the true
+runtime on A100 machine in the Fig. 13
+A.4
+
+Dataset Generation
+
+Instruction-driven editing dataset. Training. For training we use a subset of HQ-edit edit dataset.
+We used the source image and edit instructions from HQ-edit and then generate their corresponding
+edited images using Flux-Klien-9B model to obtain the ground truth edits, as the targets provided in
+the original dataset are not accurate.
+16
+
+Reference
+
+Naive f=0.1
+
+Naive f=0.2
+
+Ours f=0.1
+
+Ours f=0.2
+
+Baseline (f=1.0)
+
+Turn the glass bottle transparent like a jellyﬁshs skin with iridescent colors that
+shift depending on the angle it is viewed from
+
+Add pens and ﬂowers to the squirrel
+
+Add a realistic rust eﬀect
+
+Change the round cake to a square cake replace orange frosting with strawberry frosting and change the
+wooden plate to a plastic plate
+
+Replace the rose with a white tulip
+
+Figure 10: Results for efficient instruction-based image editing.
+Evaluation. We evaluate instruction-driven image editing on the PIE-Bench dataset. Since
+PIE-Bench provides source and target prompt pairs for each edit, we use Qwen3-8B to automatically generate natural language editing instructions from each pair, yielding a set of
+(source image, edit instruction) pairs used throughout evaluation.
+Single reference personalization. For both training and testing of single reference personalization,
+we use a subset of Subject-200K dataset consisting of simple objects in different compositions. We
+selected a 30K dataset for training and another 500 samples for evaluation.
+
+Multi-reference personalization dataset. For multi-subject personalization, we construct a synthetic compositional dataset using objects from the Custom Diffusion Objects dataset, grouping
+object instances into semantic categories solely for structured sampling. We generate approximately
+100 prompt templates covering varying object counts and spatial relations, e.g., “Place {a} on top
+of {b} while {c} is placed beside {d}”, where placeholders are populated using randomly sampled
+object instances from the categorized groups. For each example, the number of objects is drawn from
+a categorical distribution over {2, 3, 4, 5, 6} with probabilities [0.3, 0.3, 0.2, 0.1, 0.1], respectively.
+A prompt template corresponding to the sampled object count is then selected and instantiated
+17
+
+Reference
+
+Naive f=0.1
+
+Naive f=0.2
+
+Ours f=0.1
+
+Ours f=0.2
+
+Baseline (f=1.0)
+
+Introduce a slight color shift in the sunlight interacting with the dresser to mimic the warm,
+golden tones of a coastal setting.
+
+the background.
+
+move_the_golden_headpiece_to_a_more_central_spot_within_the_glass_case_to_ensure_it_shines_brightly_despite_t
+he_midday_suns_glare
+
+Set the elegant belt-driven music player device on a low shelf in a dimly lit living room, where its graceful arms
+hover above a vinyl record beside a leather couch and towering bookshelf.
+
+Update the composition to display the portrait head-on in a calm park under an overcast sky, diﬀused light
+subtly highlighting its features against the lush green trees.
+
+Figure 11: Results for single-reference personalization with Sparse Context.
+
+accordingly. This procedure yields a diverse set of multi-object compositions with varied spatial
+arrangements and interaction patterns.
+A.5
+
+Personalization with Multi-Reference Images
+
+Table 5: CLIP text-to-image similarity for multi-reference personalization using saliency-based
+conditioning across different token drop fractions.
+Method
+
+Token %
+
+CLIP T-I
+
+Baseline
+
+100%
+
+0.347
+
+Naïve
+Ours
+
+5%
+5%
+
+0.361
+0.341
+
+Naïve
+Ours
+
+10%
+10%
+
+0.359
+0.337
+
+Naïve
+Ours
+
+20%
+20%
+
+0.353
+0.332
+
+18
+
+Figure 12: Results for multi-reference personalization with Sparse Context. We compare the Naïve
+baseline and Sparse Context at token drop fractions f = 0.1 and f = 0.2.
+
+Figure 13: Clock time for inference on A100 GPU
+A.6
+
+Memory overhead
+
+We benchmark the additional dynamic memory overhead during the inference process in Fig. 14. As
+we scale the number of reference images, our method significantly reduced memory consumptions as
+compared to the baseline without token dropping. This experiment was performed on RTX-6000 Pro
+with 96G to fit the larger image resolution.
+A.7
+
+Limitation
+
+Though Sparse Context enables inference time control over selecting a best suited approach selecting
+tokens, the selection process may depend on the input image. Consider the scenario given in Fig. 15
+about image editing, where we show two different editing scenarios. We use canny edge based token
+sampling for editing. In example A, the edit is stylization and using Canny edge preserves the girls
+identity well as compared to random selection. However in example B, the edit instruction is to
+19
+
+Figure 14: Peak memory during inference with number of reference image and differen token
+dropping fractions
+Example B
+
+Example A
+Sampled Tokens
+
+Output
+
+Reference
+
+Sampled Tokens
+
+Output
+
+Canny
+
+Random
+
+Reference
+
+Turn the women into a cartoon with Van Gogh Style
+
+Replace the birds with toy cats
+
+Figure 15: Limitation. The choice of the inference time token selection heuristic can depend on
+the type of edit. In example A stylization edit Canny based sampling is effective but for example
+B, it will focus only the object region that needs to be replaced, resulting in inferior quality of the
+background region.
+replace the object, and using canny based sampling can hurt the preservation of background region as
+the structure boundary of the bird is dominant.
+
+20
+
+

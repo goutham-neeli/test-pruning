@@ -1,0 +1,1306 @@
+Post-Training Quantization for Diffusion Transformer
+via Hierarchical Timestep Grouping
+Ning Ding1∗ , Jing Han2 *, Yuchuan Tian1 , Chao Xu1 , Kai Han3 , Yehui Tang3†
+1
+
+arXiv:2503.06930v2 [cs.CV] 29 Mar 2025
+
+2
+
+State Key Lab of General AI, School of Intelligence Science and Technology, Peking University
+
+School of Artificial Intelligence, Beijing University of Posts and Telecommunications
+dingning@stu.pku.edu.cn
+
+Abstract
+
+3
+
+Huawei Noah’s Ark Lab.
+
+yehui.tang@huawei.com
+
+tional layers to capture local features and contextual information in images. However, such convolution-base network
+is faced with scalability issue and its capability will quickly
+saturate even with increased training data. As visual generation tasks getting more diversified, U-Net architecture
+shows limitations in handling more complex situations such
+as video generation. Consequently, recent researches have
+focused on diffusion models based on self-attention mechanism and transformer style network. This type of diffusion
+model, known as Diffusion Transformer [24] (DiT), can
+better capture global information in images and can handle
+larger image resolutions. Compared to traditional convolutional architecture, DiTs also enjoy great scalability just
+like large language models, which can fit larger datasets and
+model sizes. Famous commercial frameworks like Stable
+Diffusion 3[6] and Sora[19] have scaled DiT architectures
+up to billions of parameters and demonstrated significant
+image- and video-generation ability.
+Despite the impressive performance improvement
+achieved by DiTs, Transformer-based models have some
+inherent disadvantages when it comes to deployment and
+inference. Firstly, DiT models typically contain a large
+number of parameters, resulting in higher storage requirements. Secondly, the computational complexity of selfattention mechanism grows quadratically with the increase
+of image resolutions. Therefore, the peak memory usage
+and the time-consumption of the inference process are both
+more demanding than convolutional models. Thirdly. diffusion models need to iteratively run forward-pass for multiple times during inference. These issues make it difficult for
+Diffusion Transformers to meet the real-time and efficiency
+requirements in practical applications, especially posing
+challenges for the deployment on resource-constrained devices such as cellphones.
+Post-training quantization (PTQ) is an effective technique to combat the above difficulties. Without needing any
+training data, PTQ method compresses the model size by
+converting the 32-bit floating point weights into 8-bit or 4bit integers, which directly minimizes the storage require-
+
+Diffusion Transformer (DiT) has now become the
+preferred choice for building image generation models
+due to its great generation capability. Unlike previous
+convolution-based UNet models, DiT is purely composed
+of a stack of transformer blocks, which renders DiT excellent in scalability like large language models. However,
+the growing model size and multi-step sampling paradigm
+bring about considerable pressure on deployment and inference. In this work, we propose a post-training quantization framework tailored for Diffusion Transforms to tackle
+these challenges. We firstly locate that the quantization difficulty of DiT mainly originates from the time-dependent
+channel-specific outliers. We propose a timestep-aware
+shift-and-scale strategy to smooth the activation distribution to reduce the quantization error. Secondly, based
+on the observation that activations of adjacent timesteps
+have similar distributions, we utilize a hierarchical clustering scheme to divide the denoising timesteps into multiple
+groups. We further design a re-parameterization scheme
+which absorbs the quantization parameters into nearby
+module to avoid redundant computations. Comprehensive
+experiments demonstrate that out PTQ method successfully quantize the Diffusion Transformer into 8-bit weight
+and 8-bit activation (W8A8) with state-of-the-art FiD score.
+And our method can further quantize DiT model into 4-bit
+weight and 8-bit activation (W4A8) without sacrificing generation quality.
+
+1. Introduction
+Diffusion models have achieved state-of-the-art performance in various generation tasks, including text-to-image
+generation, image-conditioned style transformation, etc.
+Traditional diffusion models are build upon U-Net architectures [10, 31], relying mainly on hierarchical convolu* Equal Contribution. †Corresponding Author.
+
+1
+
+2. Related Works
+
+ment. More importantly, PTQ method can also convert the
+activations (e.g. the input of a linear layer) from 32-bit float
+numbers to 8-bit integers. As a result, the matrix multiplications of both attention module and linear layer take place in
+the low-precision integer field, thus accelerating the inference process and reducing the memory footprint. Nevertheless, quantizing the Diffusion Transformer (DiT) presents
+significant challenges. Through a detailed analysis of the
+activation distribution in the DiT model, we identify two
+key issues lies ahead: (1) Extreme values with large magnitude exist in activations and the presence of outliers is associated with specific activation channels. Given the imbalanced and asymmetric distribution, these outliers cause
+huge quantization error to the majority of activations with
+small values. (2) Even if we only observe the outliers within
+the same channel, their distribution varies across different
+denoising timesteps. This phenomenon will render the calibrated activation quantizer invalid in static post-training
+quantization scenario.
+
+Diffusion models [10, 30, 32] gradually add noise to the
+data and then reverse this process to generate data from the
+noise. The forward noise-injection process is modeled as a
+Markov chain:
+q(x1:T |x0 ) =
+
+T
+Y
+
+q(xt |xt−1 ).
+
+t=1
+
+In this formulation, x0 represents the original data, and
+√
+q(xt |xt−1 ) = N (xt | αt xt−1 , βt I) defines the transition
+probability, where αt and βt are the elements of the noise
+schedule, constrained by αt + βt = 1. To reverse this process, a Gaussian model p(xt−1 |xt ) = N (xt−1 |µt (xt ), σt2 I)
+is employed to approximate the real reverse transition
+q(xt−1 |xt ), where an optimal estimation [1] for this reverse
+process is given by
+
+
+βt
+1
+E[ϵ|xt ] .
+xt − √
+µ∗t (xt ) = √
+αt
+1 − αt
+
+In this paper, we propose the Hierarchical Timestep
+Grouping (HTG) framework, a novel post-training quantization method designed for Diffusion Transformers, to
+tackle the above challenges. One the one hand, we propose
+the temporally-grouped channel-wise shifting to dynamically adjust and re-distribute the asymmetric distribution of
+outliers in different channels, which reduces the quantization error for non-outlier activations. We then aggregate
+neighboring timesteps into multiple temporal groups using
+hierarchical clustering, based on the similarity of the skewness of outlier channels across timesteps. On the other hand,
+we propose the temporally-aggregated channel-wise scaling
+to transfer the quantization difficulty from multi-step’s activations to the weight matrix of the linear layer, which further suppresses the magnitude of outliers throughout the denoising process. We derive a scaling vector that can generalize to every timestep based on history outlier information
+to facilitate the uniform quantization of the static activation
+quantizer. Finally, we design a re-parameterization scheme
+to merge the shifting and scaling vectors into the preceding AdaLN module, avoiding the introduction of additional
+unnecessary computations.
+
+Qt
+Here, αt = i=1 αi , and ϵ represents the noise that has
+been added to xt . The learning task is thus equivalent to
+predicting this noise. Specifically, a noise prediction network ϵθ (xt , t) is trained to estimate E[ϵ|xt ] by minimizing
+the following objective function:
+min Et,x0 ,ϵ ∥ϵ − ϵθ (xt , t)∥22 .
+θ
+
+where t is sampled uniformly between 1 and T . To extend this to conditional diffusion models, such as classconditional [4] or text-to-image [25] generation, additional
+condition information is incorporated into the noise prediction network, modifying the objective as
+min Et,x0 ,c,ϵ ∥ϵ − ϵθ (xt , t, c)∥22 ,
+θ
+
+where c, usually modeled by continuous embeddings, represents the prior condition. The Diffusion Transformer [24]
+is used as ϵθ in this literature.
+Post-Training Quantization is a wildly used technique
+that compresses the model size by converting the fullprecision weights into low precision integers. More importantly, PTQ can reduce the GPU-memory footprint and accelerate the inference speed from the hardware level. Given
+a floating-point tensor X, the quantization function Q(·)
+converts X to b-bit integers by
+
+The main contributions of this paper are as follows:
+• We propose a static post-training quantization (PTQ)
+framework termed Hierarchical Timestep Grouping
+(HTG), to alleviating the quantization difficulties for DiT
+models by smoothing the temporally-varied activations.
+Our method runs out-of-the-box without the need for retraining or fine-tuning.
+• We achieve the state-of-the-art performance for quantized
+DiT models in both 8-bit weight 8-bit activation (W8A8)
+and 4-bit weight 8-bit activation (W4A8) settings.
+
+Q(x) = clamp(⌊
+
+X
+⌋) + λ, 0, 2b − 1),
+∆
+
+(1)
+
+where ⌊·⌋ is the floor function, ∆ is a floating-point scalar
+to control the width of quantization level, λ is an integer to control the symmetry of quantized values, and
+2
+
+3.2. Timestep-dependent outlier distributions
+
+clamp(·) function truncates the input to guarantee the range
+of Q(x) falling into [0, 2b − 1]. The post-training quantization methods have been extensively explored for various types of deep models, such as CNN [13, 18, 21, 35],
+ViT [15, 16, 40, 41], etc. With the rapid development of
+large language models, the research [17, 29, 36, 37, 39]
+on PTQ methods for the transformer architecture draws
+much attention, since they address practical deployment
+challenges by reducing the memory consumption and inference latency. Recently, some works [2, 38] proposed
+different solutions to quantize the Diffusion Transformers.
+PTQ4DiT [38] focuses on removing the activation outlier
+by scaling their magnitude while neglecting the asymmetric
+distribution of outlier channels across different timesteps.
+Q-DiT [2] utilizes the dynamic activation quantizer technique for DiT models, which might slows down the inference speed. In this work, we focus on static post-training
+quantization where the activation quantizer uses per-tensor
+uniform quantization.
+
+Apart from the outlier problem mentioned above, another
+difficulty in quantizing DiT comes from the multi-timestep
+generating paradigm of the diffusion model, which is intractable for static PTQ method using one set of precomputed quantization parameter for each layer’s activation. Figure 1b demonstrates the activation distribution of
+910th channel for the 27th block’s mlp.fc1 layer of the
+DiT-XL/2 model. The activation median is around 10 at the
+early denoising stage, and decreases to ∼3 as timestep getting smaller. The extreme value of this channel suddenly
+becomes -6 at the final denoising step while the extreme
+values of other timestep all remain positive (mostly >10).
+This example indicates that the distribution of outlier at one
+specific channel varies drastically across different timesteps
+of the denoising process. In this case, the δ and σ in Equation (1) obtained from early-stage calibration data will be
+invalid for the activations of later-stage inference.
+
+3. Reviewing Quantization Difficulty in DiT
+4. Hierarchical Timestep Grouping
+
+As for traditional diffusion models, there are a large number
+of convolutional and down-sampling operations in the UNet architecture, which can smooth the activations (feature
+maps), thus helping to mitigate the quantization difficulties. The Diffusion Transformer (DiT) is constructed upon
+a pile of stacked transformer blocks which are comprised of
+self-attention operations and MLP modules. The activation
+distributions of DiT are nothing like convolutional models. Combined with multi-timestep iterative inference, these
+characteristics make DiT models more difficult to quantize.
+In this section, we analyse the main challenges posed by the
+post-training quantization of DiTs.
+
+In this section, we elaborate the proposed Hierarchical Timestep Grouping (HTG) framework, a post-training
+quantization method specially tailor for Diffusion Transformers. We use bold lowercase letters (e.g. x) to denote
+vectors, bold uppercase letters to denote matrices (e.g. W).
+We use the notation [·]i to represent the ith column of a matrix, and also use [·]i to represent the i-th entry of a vector.
+The diag(·) function turns a vector in to a diagonal matrix
+where all elements except the diagonals are zeros.
+
+4.1. Temporally-grouped Channel-wise Shifting
+3.1. Channel-dependent activation outliers
+For a linear layer parameterized by W ∈ RCin ×Cout , it
+takes X ∈ Rn×Cin as input and performs Y = XW + b,
+where n is the length of the token sequence, Cin is the number of input channels, Cout is the number of output channels, and b ∈ RCout is the bias term, respectively. As we
+discussed in Sec. 3.1, the outlier issue is closely related to
+specific channels of X. Figure 2 showcases a 4-bit quantization scenario where all activations are uniformly partitioned
+into 16 bins (quantization levels). However, the extreme
+values occupy absolutely the most of the range of positive
+side. The serious asymmetry in the outlier distribution leads
+to the vast majority of common activations being squeezed
+into only one or two bins, which corresponds to huge quantization error ||Xt − Q(Xt )||2 .
+
+The biggest quantization challenge for transformer architecture is the outlier phenomenon that appears in some specific
+channels of the input activation of linear layers. The outlier refers to extreme features whose value range is significantly deviated from the average level. As shown in Figure 1a, we visualize the input activations at multiple denoising timesteps for the 27th block’s mlp.fc1 layer of
+the DiT-XL/2 model with a 100-step DDPM [10] scheduler.
+The usual practice of uniform quantization is to truncate
+these extreme outliers in order to provide sufficient quantization resolution for the majority of activations distributed
+near 0, since directly quantizing these extreme values would
+waste most of the quantization levels thus causing huge
+quantization error. This is unacceptable for DiT models
+where the error accumulates exponentially throughout the
+iterative diffusion process. However, outliers often carry
+important information and truncating them directly would
+lead to distorted generation result.
+
+To handle this issue, we first use a channel-wise shifting
+vector to adjust the per-channel distributions and make the
+asymmetric outliers zero-centered to ease the quantization
+difficulty. For any given denoising timestep t, activation
+3
+
+(a)
+
+(b)
+
+Figure 1. (a) Per-channel input activation of blocks[27].mlp.fc1 at step 99, step 63 and step 0. Channels with indexes between 900-970 are
+displayed. (b) Activations of channel No.910 across different timesteps of 100-step DDPM scheduler.
+
+Algorithm 1 Constrained hierarchical clustering
+Require: T shifting vectors{zt }T
+t=1 , target number of groups G.
+1: Treating every zt as a cluster to construct T initial groups;
+2: Compute the paired distance Disti,j (Groupi , Groupj ) between all
+adjacent groups where |i − j| = 1;
+3: Merge the ith and jth group with minimum Disti,j into one group;
+4: Repeat (2) and (3) until the current number of groups is reduced to G.
+5: return Partition boundaries {τ1 , τ2 , · · · , τG−1 }.
+
+Figure 2. Original activation (left) and shifted activation (right).
+Activations are taken from blocks[27].mlp.fc1 at step 90.
+
+based on the similarities in shifting vectors. This can be
+formulated as a constrained hierarchical clustering [7, 11]
+on zt with t ∈ {T, T − 1, · · · , 2, 1}, where the constraint is
+that the timesteps belonging to the same group are continuous. This problem is also equivalent to finding the G − 1
+partition boundaries that divides zt into G groups. Supposing G(·) is a function to map a timestep to its group index
+g = G(t) ∈ {1, 2, · · · , G}, and τi is the partition boundaries where i ∈ {1, 2, · · · , g − 1}, we need to solve the
+optimization problem:
+
+shifting is expressed by:
+e t = Xt − zt , t ∈ {T, T − 1, · · · , 2, 1},
+X
+where zt ∈ RCin , [zt ]i =
+
+max([Xt ]i ) + min([Xt ]i ) (2)
+.
+2
+
+As visualized on the right side of Figure 2, activations of
+non-outlier channels can enjoy more quantization bins after
+the shifting operation, and therefore the quantization error
+e t − Q(X
+e t )||2 is reduced.
+||X
+However, too much storage space would be consumed
+if we were to store one shifting vector for each denoising
+timestep. Taking a 100-step diffusion process as an example, a single linear layer will need to store an extra matrix
+of the size RCin ×100 to deal with the temporally varying
+activations. Therefore, we need to find a way to compress
+these shifting vectors for minimum storage overhead. Recent works [23, 33, 42] have shown that the distributions
+of activations in the same layer are similar for neighboring timesteps during the diffusion process. The visualization shown in Figure 1b is in agreement with this discovery, where the ranges of values for the activations in the
+same channel changes smoothly during continuously adjacent timesteps. Leveraging this property, we divide all
+timesteps into several groups according to the distributions
+of outliers.
+Given that the shifting vector zt reflects the skewness of
+each channel’s activation at timestep t, we can divide the
+denoising steps into G groups(G is much smaller than T )
+
+arg min
+τ1 ,τ2 ,··· ,τG−1
+
+G X
+T
+X
+
+1G(t)=g ||zt − µg ||2 ,
+
+g=1 t=1
+
+
+
+ τ0 = 0, τG = T ,
+s.t. 0 < τ1 < τ2 < · · · < τG−1 < T ,
+
+
+τg−1 < t ≤ τg for ∀G(t) = g .
+
+(3)
+
+where µg is the cluster centriod of the gth group, and
+1condition is the indicator function which equals to 1 when
+the condition is met or otherwise 0. Equation (3) can
+be solved by performing Algorithm 1. The computation
+of the paired distance could be implemented by averagelinkage method [27], centroid-linkage method [11], Ward
+method [20] and etc. After clustering, we further compress
+the shifting vectors by taking the average of zt within the
+same temporal group:
+zg =
+
+4
+
+T
+X
+
+1G(t)=g zt
+,
+PT
+t=1
+t=1 1G(t)=g
+
+(4)
+
+to keep mathematical equivalency. Although Equation (6)
+manages to smooth the outliers by reversely amplifying the
+magnitude of the corresponding channel of the weight matrix, yet this naive method introduces an individual weight
+matrix Ŵt = diag(st )W for each timestep t, which is a
+prohibitively huge cost to save multiple checkpoints in PTQ
+scenario.
+In order to maintain the global consistency of the weight
+matrix, we propose to aggregate the magnitude information
+for each channel across all timesteps into one single scaling
+vector s to represent the overall statistics of outliers during
+the whole denoising process. Specifically, we resort to the
+exponential moving average. During the inference process,
+we set up a buffer m to keep a history record of the activation outlier of each channel. The m at step t is given by:
+
+Figure 3. Scaling the shifted activation leads to further less
+quantization error for non-outliers. Activations are taken from
+blocks[27].mlp.fc1 at step 90.
+
+and therefore, the activation Xt will use zG(t) for distribution re-adjustment. So far, we have successfully compressed the T shifting vectors into G vectors. Not only
+does this greatly reduce the storage overhead, but we also
+discover via ablation study that this operation hardly affects
+the quantization performance compared to preserving all zt .
+e t = Xt − zG(t) . The subseEquation (2) now becomesX
+quent linear layer which takes Xt as input now computes
+
+e t ]i ), t ∈ {T −1, · · · , 2, 1},
+[mt ]i = αmt+1 +(1−α) max([X
+(7)
+e T ]i ), α is empirically set to 0.99.
+where [mT ]i = max([X
+As t decreases from T to 1, the scaling vector s is derived
+using the m of the final step:
+s
+[m1 ]i
+[s]i =
+.
+max([W⊤ ]i )
+
+Y = Xt W + b
+= (Xt − zG(t) )W + (b + zG(t) W)
+b G(t)
+e tW + b
+=X
+
+(5)
+
+This approach statistically finds a suitable value that represents the magnitude of channel outlier across all timesteps.
+Combined with the temporally-grouped per-channel shifting operation in Equation (5), the complete Hierarchical
+Timestep Grouping is formulated as
+
+to keep an equivalent transformation. Equation (5) suggests that the linear layer stores G biases to compensate for
+the corresponding channel-wise outlier shifting operations,
+where the new bias term that corresponds to the gth temporal
+b g = b + zg W.
+group is given by b
+
+Y = Xt W + b
+
+4.2. Temporally-aggregated Channel-wise Scaling
+
+= (Xt − zG(t) )diag(s)−1 diag(s)W + (b + zG(t) W)
+
+Given a channel-wise shifted activation, the range of
+floating-point value may still be dominated by the magnitude of outlier channel.
+Existing PTQ algorithms
+(e.g. SmoothQuant [39]) proposed to mitigates this imbalance by simultaneously scaling the activation and weight
+matrix in the opposite direction, thus transferring the quantization difficulty from activations to weights. Considering the shifted activation derived in the previous subsection,
+e t are symmetric about zero after
+each channel’s values of X
+shifting. Therefore we can define the per-channel smoothing vector st ∈ RCin , at timestep t, as
+s
+e t ]i )
+max([X
+[st ]i =
+,
+max([W⊤ ]i )
+
+b G(t) ,
+b tW
+c +b
+=X
+(8)
+c = diag(s)W is the re-scaled weight matrix to be
+where W
+quantized and
+b t = (Xt − zG(t) )diag(s)−1
+X
+
+is the smoothed activation.
+Figure 3 demonstrates a 4-bit quantization scenario,
+where the activations of non-outlier channel are allocated
+with more quantization levels after scaling with .
+
+4.3. Re-parameterization for Faster Inference
+Before quantizing the DiT model, we firstly calculate the
+s and {zg }G
+g=1 for each linear layer by using some calibration data generated for each timestep. To avoid introducing any additional computations into the inference process, we cannot perform online shifting and scaling operation mentioned above to the input activations. We design a
+re-parameterization method [5, 34, 38] for DiT architecture
+
+and the linear layer is reformulated to
+e tW + b
+Y=X
+e t diag(st )−1 )(diag(st )W) + b
+= (X
+
+(9)
+
+(6)
+
+= X̂t Ŵt + b
+5
+
+Gating
+
+fc2
+
+Non-linearity
+
+fc1
+
+AdaLN
+
+Gating
+
+o_proj
+
+self-attention
+
+QKV
+
+Require: attn.qkv, mlp.fc1 and attn.o proj layers in pretrained DiT model; Activation sequence {Xt }T
+t=1 generated by calibration dataset.
+1: Compute the channel-wise shifting vector {zt }T
+▷ Equation (2)
+t=1 ;
+2: Partition all timesteps into G temporal groups;
+▷ Algorithm 1
+3: Compute grouped channel-wise shifting {zg }G
+g=1 and corresponding
+b g }G ;
+bias terms {b
+▷ Equation (4) & Equation (5)
+g=1
+4: Compute the channel-wise scaling vector s;
+▷ Equation (7)
+c = diag(s)W;
+5: Rescaled the weight matrix W
+6: Absorbing {zg }G
+▷
+g=1 and s into preceding AdaLN module;
+Equation (11)
+c and X
+b with uniform quantizer.
+7: Quantize W
+8: Quantize W and X in the remaining linear layers (mlp.fc2,
+AdaLN.modulation, etc.) with uniform quantizer.
+9: return Quantized weights, low-bit activation quantizers.
+
+xN
+
+MLP &
+modulation
+
+Condition
+
+x
+
+AdaLN
+
+Algorithm 2 Hierarchical Timestep Grouping
+
+HTG-Quant
+
+Absorbing
+
+Low Precision Operation
+
+Figure 4. Schematic diagram of the HTG framework for DiT.
+
+which allows the shifting and scaling vectors to be absorbed
+by the AdaLN [24] module preceding the linear layer.
+Denoted by Z the hidden state of the token sequence,
+AdaLN performs
+X = AdaLN(Z) = LayerNorm(Z)(1 + γ) + β,
+
+Transformers (DiTs) [24] that is pre-trained on ImageNet dataset [3]. We evaluate the proposed Hierarchical Timestep Grouping (HTG) framework using the DiTXL/2 model for all experiments in this section. We test
+our PTQ method at the image resolution of both 256×256
+and 512×512. We employ the DDPM solver [10] with 100
+and 50 sampling timesteps for image generation to demonstrate the generalizability of our method at diverse diffusion schedules. For all models being evaluated, we sample
+10,000 images with classifier free guidance [9] scale=1.5,
+and compute the FID-10K score using the standard ADM’s
+TensorFlow evaluation suite [4]. We also report sFID [22],
+Inception Score (IS) [26] and Precision [12] as additional
+metrics.
+
+(10)
+
+in which γ, β ∈ RCin are learned parameters. By decomposing Equation (9) and merging s and {zg }G
+g=1 into Equa\ given by:
+tion (10), we have the re-parameterized AdaLN
+b
+b t = AdaLN(Z
+\ t ) = LayerNorm(Zt )( 1 + γ
+b) + β
+X
+G(t) ,
+s
+β − zG(t)
+γ
+b
+b= , β
+.
+(11)
+where γ
+G(t) =
+s
+s
+c and
+After the re-parameterization, we convert W into W,
+then apply the uniform quantization to weight matrices of
+the linear layers in the DiT model. It should be noticed
+that the proposed Hierarchical Timestep Grouping (HTG)
+method is not only performed at attn.qkv and mlp.fc1
+where AdaLN precede them. The HTG is also performed
+at attn.o proj since the shifting and scaling vectors
+can be merge into the de-quant operation of the preceding self-attention module. Figure 4 showcases our HTG
+\ and
+quantization scheme for the DiT model. The AdaLN
+succeeding linear layer merely need to occasionally switch
+b and b
+b g , respectively, at
+to the corresponding bias term β
+g
+some certain timesteps when a new temporal group begins.
+Therefore, our framework does not introduce additional bitoperation. Algorithm 2 elucidates the complete procedure
+for quantizing the DiT model using the proposed Hierarchical Timestep Grouping method.
+
+Calibration Dataset The calibration dataset is generated
+by feeding random Gaussian noise into the DiT model.
+We randomly generate 32 class-conditioned samples and
+save both the intermediate and output feature maps at each
+timestep for all linear layers and attention modules. No
+ground-truth images from the training dataset are included.
+Quantization Configurations. We divide a diffusion proT
+cess of T steps into G = ⌊10⌋
+temporal groups before calculating the corresponding shifting vector {zg }G
+g=1 and scaling vector s using the calibration data. We utilize the static
+per-tensor quantizer for activations, and static per-channel
+quantizer for weights. The quantization parameters ∆ and
+λ in Equation (1) are estimated following the wildly-used
+implementation from Q-Diffusion [14]. We quantize the
+the two matrix-multiplication operations (QK⊤ and AV)
+in self-attention module to the same precision as activation’s bit-width. Softmax function remains full-precision.
+All quantizers use uniform quantization scheme.
+
+5. Experiment
+5.1. Experimental Setting
+
+Baseline Methods. We compare the proposed HTG
+method with existing post-training quantization methods.
+RepQViT2 [16] is design for ViT models on image classifi-
+
+Models and Diffusion Setup. Our experiments are based
+on the official PyTorch implementation1 of Diffusion
+1 https://github.com/facebookresearch/DiT
+
+2 https://github.com/zkkli/RepQ-ViT
+
+6
+
+Timesteps
+
+Bit-width (W/A)
+
+Method
+
+Size (MB)
+
+FID ↓
+
+sFID ↓
+
+IS ↑
+
+Precision ↑
+
+32/32
+
+Full Precision
+
+2575.42
+
+5.02
+
+19.07
+
+273.65
+
+0.8152
+
+PTQ4DM
+PTQD
+Q-Diffusion
+RepQViT*
+PTQ4DiT*
+Ours
+
+645.72
+645.72
+645.72
+645.72
+645.72
+652.36
+
+15.36
+8.12
+7.93
+7.41
+5.42
+5.14
+
+79.31
+19.64
+19.46
+19.17
+20.74
+20.26
+
+172.37
+199.00
+202.84
+210.58
+243.32
+260.86
+
+0.6926
+0.7295
+0.7299
+0.7656
+0.7844
+0.8068
+
+PTQ4DM
+Q-Diffusion
+PTQD
+RepQViT
+PTQ4DiT
+Ours
+
+323.79
+323.79
+323.79
+323.79
+323.79
+330.43
+
+89.78
+54.95
+55.96
+26.64
+7.75
+6.73
+
+57.20
+36.13
+37.24
+29.42
+22.01
+19.61
+
+26.02
+42.80
+42.87
+91.39
+190.38
+219.03
+
+0.2146
+0.3846
+0.3948
+0.4347
+0.7292
+0.7729
+
+Full Precision
+
+2575.42
+
+6.02
+
+21.77
+
+246.24
+
+0.7812
+
+PTQ4DM
+Q-Diffusion
+PTQD
+RepQViT*
+PTQ4DiT*
+Ours
+
+645.72
+645.72
+645.72
+645.72
+645.72
+648.68
+
+17.52
+14.61
+15.21
+9.26
+6.97
+6.78
+
+84.28
+27.57
+27.52
+26.13
+22.13
+21.33
+
+154.08
+153.01
+151.60
+188.95
+214.43
+229.09
+
+0.6574
+0.6601
+0.6578
+0.6980
+0.7762
+0.7718
+
+PTQ4DM
+Q-Diffusion
+PTQD
+RepQViT
+PTQ4DiT
+Ours
+
+323.79
+323.79
+323.79
+323.79
+323.79
+326.75
+
+102.52
+22.89
+25.62
+31.39
+9.17
+8.77
+
+58.66
+29.49
+29.77
+30.77
+24.29
+22.31
+
+19.29
+109.22
+104.28
+80.64
+179.95
+189.53
+
+0.1710
+0.5752
+0.5667
+0.4091
+0.7052
+0.7371
+
+8/8
+
+100
+4/8
+
+32/32
+
+8/8
+
+50
+4/8
+
+Table 1. Performance of quantized DiT-XL/2 on ImageNet with 256×256 resolution. Cfg scale=1.5 for all models. W/A indicates weights
+and activations are quantized to W bits and A bits, respectively. Results with * are implemented using their released code.
+
+second best method. Our method also achieves state-of-theart quantization performance at both W8A8 and W4A8 precision settings in the 50-step generation task.
+We further test the quantization performance of the proposed method on 512×512 resolution DiT-XL/2 model, and
+report the results of W4A8 setting in Sec. 5.2. In the 100step generation task, our method achieves state-of-the-art
+performance on FID score, sFID score and Precision evaluation metrics, while the IS is slightly lower than PTQ4DiT.
+In the 50-step generation task, our method achieves stateof-the-art performance on all the evaluation metrics.
+Sufficient experiments demonstrate that the proposed Hierarchical Timestep Grouping (HTG) method can quantize large-scale Diffusion Transformers for various scenarios with different resolutions and different denoising steps
+without noticeable performance degradation.
+
+cation task. PTQ4DM [28], Q-Diffusion [14] and PTQD [8]
+are three PTQ method designed for U-Net-based diffusion
+models. PTQ4DiT3 [38] and Q-DiT [2] are specially tailor
+for Diffusion Transformer architecture. For the record, all
+the aforementioned baseline methods except Q-DiT adopt
+static and per-tensor activation quantizer. Therefore, we exclude Q-DiT, which utilizes dynamic activation quantization, for fair comparisons.
+
+5.2. Quantization Result
+We report the post-training quantization results for DiTXL/2 models with 256×256 resolution in Tab. 1. In the
+100-step generation task, our method achieves state-of-theart quantization performance at both W8A8 (8-bit weight 8bit activation) and W4A8 precision settings in all the evaluation metrics, FID score, sFID score, IS and Precision. The
+FID score of our method is 0.28 lower than that of the second best method PTQ4DiT [38] while only needs 6.64MB
+more storage space in 8-bit weight setting. This storage
+overhead is only 1 percent of the size of the model checkpoint. For experiments on lower bit-width precision weight,
+the FID score of our method is 1.02 lower than that of the
+
+5.3. Hyper-parameter Analysis
+Number of Temporal Groups. Based on the distribution
+similarity of activations at neighboring timesteps, we perform a hierarchical clustering algorithm to divide the diffusion process into G groups in Sec. 4.1. We explore the
+influence of taking different value of G on the performance
+
+3 PTQ4DiT:https://github.com/adreamwu/PTQ4DiT
+
+7
+
+T
+
+Method
+
+100
+
+50
+
+FID ↓
+
+sFID ↓
+
+IS ↑
+
+Precision ↑
+
+α
+
+FID ↓
+
+sFID ↓
+
+0.9
+0.99
+0.999
+
+7.21
+6.73
+6.75
+
+20.59
+19.61
+19.63
+
+Full Precision
+
+9.06
+
+37.58
+
+239.03
+
+0.8300
+
+PTQ4DM
+Q-Diffusion
+PTQD
+RepQViT
+PTQ4DiT
+Ours
+
+70.63
+62.05
+81.17
+62.70
+19.00
+17.60
+
+57.73
+57.02
+66.58
+73.29
+50.71
+35.09
+
+33.82
+29.52
+35.67
+31.44
+121.35
+120.04
+
+0.4574
+0.4786
+0.5166
+0.3606
+0.7514
+0.7679
+
+Full Precision
+
+11.28
+
+41.70
+
+213.86
+
+0.8100
+
+PTQ4DM
+Q-Diffusion
+PTQD
+RepQViT
+PTQ4DiT
+Ours
+
+71.69
+53.49
+73.45
+65.92
+19.71
+18.95
+
+59.10
+50.27
+59.14
+74.19
+52.27
+51.14
+
+33.77
+38.99
+39.63
+30.92
+118.32
+118.97
+
+0.4604
+0.5430
+0.5508
+0.3542
+0.7336
+0.7509
+
+Table 4. Performance with different EMA coefficients.
+
+G
+
+Storage Overhead
+
+FID ↓
+
+sFID ↓
+
+T = 100
+
+100
+10
+4
+
+73.09 MB
+6.64 MB
+2.21 MB
+
+6.70
+6.73
+6.83
+
+19.52
+19.61
+19.85
+
+T = 50
+
+50
+5
+2
+
+36.17 MB
+2.96 MB
+1.48 MB
+
+8.81
+8.77
+9.23
+
+22.14
+22.31
+26.16
+
+FID ↓
+
+sFID ↓
+
+Full Precision
+Baseline
+Baseline + op1
+Baseline + op2
+Baseline + op1 + op2
+
+5.02
+29.65
+18.90
+7.52
+6.73
+
+19.07
+44.92
+27.13
+21.93
+19.61
+
+Table 5. Ablation study on the effect of each operation.
+
+conduct an in-depth ablation study in which we quantize the
+DiT-XL/2 into W4A8 precision by different means of quantization schemes. We employ the 100-step DDPM solver
+and 256×256 image resolution. The fundamental uniform
+quantization are used as our baseline method. We then gradually incorporate Temporally-grouped Channel-wise Shifting (denoted by op1) and Temporally-aggregated Channelwise Scaling (denoted by op2). The performance of the
+quantized models are shown in Tab. 5. As the table suggests,
+both operations ”Temporally-grouped Channel-wise Shifting” and ”Temporally-aggregated Channel-wise Scaling”
+improve the performance compared to the baseline, with
+their combination (the proposed HTG framework) yielding
+the best result. In spite of the fact that the scaling operation plays a more important role, using the channel-wise
+scaling (op2) alone could not reach an ideal quantization
+result, since the temporally varying outliers cannot be fully
+smoothed without the per-channel shifting operation (op1)
+to help re-adjusting and zero-centering the asymmetric outlier distribution.
+
+Table 2. Performance of quantized DiT-XL/2 on ImageNet with
+512×512 resolution. All models use W4/A8 quantization and
+Cfg scale=1.5.
+Timesteps
+
+Method
+
+Table 3. The impact of different numbers of groups on W4/A8
+quantization performance.
+
+of the quantized DiT-XL/2 model. Specifically, we choose
+T
+T
+G from {T, ⌊ 10
+⌋, ⌊ 25
+⌋} and conduct experiments for both
+100-step and 50-step diffusion processes. We also report
+the storage overhead required to save the corresponding
+b }G and { b
+b g }G . As shown in Tab. 3,
+bias terms {β
+g g=1
+g=1
+T
+G = ⌊ 10
+⌋ not only achieves almost the same performance
+compared with dividing each timestep into a separate group,
+T
+but also G = ⌊ 10
+⌋ significantly reduces the storage overhead after quantization, considering that the 4-bit DiT-XL/2
+model is ∼324MB and the 8-bit model is ∼653MB.
+
+6. Conclusion
+In this work, we first identify the unique challenges of posttraining quantization for Diffusion. To overcome these challenges, we introduce the Hierarchical Timestep Grouping
+(HTG) framework, a novel quantization approach designed
+for DiT models. HTG incorporates temporally-grouped
+channel-wise shifting and temporally-aggregated channelwise scaling operations to dynamically adjust the activation distributions across different timesteps. This ensures
+that the activations are quantized efficiently, with minimal
+error accumulation during the iterative denoising process.
+We further utilize a clustering-based approach to reduce the
+storage overhead, and a re-parameterization technique to
+avoid introducing additional computations. We conduct extensive experiments to validate the effectiveness of the HTG
+framework, which demonstrate significant improvements in
+quantization performance for large-scale DiT models over
+existing post-training quantization baselines.
+
+EMA Coefficient. Equation (7) provides a way to aggregate the historical per-channel outlier information by
+take the exponential moving average (EMA) of the activation’s maximum value. We find that the final performance
+of the quantized DiT model is influenced by the value of
+EMA coefficient α. We test with different value of α from
+{0.9, 0.99, 0.999} by quantizing a DiT-XL/2 model into
+W4A8 precision with a 100-step diffusion process, and report the results in Tab. 4. α = 0.99 leads to the best result.
+
+5.4. Ablation Study on Each Operation
+To validate the effectiveness of the proposed Temporallygrouped Channel-wise Shifting (Sec. 4.1) and Temporallyaggregated Channel-wise Scaling (Sec. 4.2) operations, we
+8
+
+References
+
+[15] Zhikai Li and Qingyi Gu. I-vit: Integer-only quantization
+for efficient vision transformer inference. In Proceedings
+of the IEEE/CVF International Conference on Computer Vision, pages 17065–17075, 2023. 3
+[16] Zhikai Li, Junrui Xiao, Lianwei Yang, and Qingyi Gu. Repqvit: Scale reparameterization for post-training quantization
+of vision transformers. In Proceedings of the IEEE/CVF International Conference on Computer Vision, pages 17227–
+17236, 2023. 3, 6
+[17] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming
+Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang,
+Chuang Gan, and Song Han. Awq: Activation-aware weight
+quantization for on-device llm compression and acceleration.
+Proceedings of Machine Learning and Systems, 6:87–100,
+2024. 3
+[18] Jiawei Liu, Lin Niu, Zhihang Yuan, Dawei Yang, Xinggang
+Wang, and Wenyu Liu. Pd-quant: Post-training quantization based on prediction difference metric. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 24427–24437, 2023. 3
+[19] Yixin Liu, Kai Zhang, Yuan Li, Zhiling Yan, Chujie Gao,
+Ruoxi Chen, Zhengqing Yuan, Yue Huang, Hanchi Sun, Jianfeng Gao, et al. Sora: A review on background, technology,
+limitations, and opportunities of large vision models. arXiv
+preprint arXiv:2402.17177, 2024. 1
+[20] Fionn Murtagh and Pierre Legendre. Ward’s hierarchical
+agglomerative clustering method: which algorithms implement ward’s criterion? Journal of classification, 31:274–
+295, 2014. 4
+[21] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen Blankevoort. Up or down? adaptive rounding for post-training quantization. In International
+Conference on Machine Learning, pages 7197–7206. PMLR,
+2020. 3
+[22] Charlie Nash, Jacob Menick, Sander Dieleman, and Peter W
+Battaglia. Generating images with sparse representations.
+arXiv preprint arXiv:2103.03841, 2021. 6
+[23] Byeongjun Park, Sangmin Woo, Hyojun Go, Jin-Young Kim,
+and Changick Kim. Denoising task routing for diffusion
+models. arXiv preprint arXiv:2310.07138, 2023. 4
+[24] William Peebles and Saining Xie. Scalable diffusion models
+with transformers. In Proceedings of the IEEE/CVF International Conference on Computer Vision, pages 4195–4205,
+2023. 1, 2, 6
+[25] Aditya Ramesh, Prafulla Dhariwal, Alex Nichol, Casey Chu,
+and Mark Chen. Hierarchical text-conditional image generation with clip latents. arXiv preprint arXiv:2204.06125, 1
+(2):3, 2022. 2
+[26] Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki
+Cheung, Alec Radford, and Xi Chen. Improved techniques
+for training gans. Advances in neural information processing
+systems, 29, 2016. 6
+[27] Hamid K Seifoddini. Single linkage versus average linkage
+clustering in machine cells formation applications. Computers & Industrial Engineering, 16(3):419–426, 1989. 4
+[28] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and
+Yan Yan. Post-training quantization on diffusion models. In
+CVPR, 2023. 7
+
+[1] Fan Bao, Chongxuan Li, Jun Zhu, and Bo Zhang. Analyticdpm: an analytic estimate of the optimal reverse variance in
+diffusion probabilistic models. ArXiv preprint, 2022. 2
+[2] Lei Chen, Yuan Meng, Chen Tang, Xinzhu Ma, Jingyan
+Jiang, Xin Wang, Zhi Wang, and Wenwu Zhu. Q-dit: Accurate post-training quantization for diffusion transformers.
+arXiv preprint arXiv:2406.17343, 2024. 3, 7
+[3] Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li,
+and Li Fei-Fei. Imagenet: A large-scale hierarchical image
+database. In 2009 IEEE conference on computer vision and
+pattern recognition, pages 248–255. Ieee, 2009. 6
+[4] Prafulla Dhariwal and Alexander Nichol. Diffusion models
+beat gans on image synthesis. Advances in neural information processing systems, 34:8780–8794, 2021. 2, 6
+[5] Xiaohan Ding, Xiangyu Zhang, Ningning Ma, Jungong Han,
+Guiguang Ding, and Jian Sun. Repvgg: Making vgg-style
+convnets great again. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 13733–13742, 2021. 5
+[6] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim
+Entezari, Jonas Müller, Harry Saini, Yam Levi, Dominik
+Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling rectified flow transformers for high-resolution image synthesis.
+In Forty-first International Conference on Machine Learning, 2024. 1
+[7] John C Gower and Gavin JS Ross. Minimum spanning trees
+and single linkage cluster analysis. Journal of the Royal Statistical Society: Series C (Applied Statistics), 18(1):54–64,
+1969. 4
+[8] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and
+Bohan Zhuang. Ptqd: Accurate post-training quantization
+for diffusion models. Advances in Neural Information Processing Systems, 36, 2024. 7
+[9] Jonathan Ho and Tim Salimans. Classifier-free diffusion
+guidance. arXiv preprint arXiv:2207.12598, 2022. 6
+[10] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. Advances in neural information
+processing systems, 33:6840–6851, 2020. 1, 2, 3, 6
+[11] Angur Mahmud Jarman. Hierarchical cluster analysis: Comparison of single linkage, complete linkage, average linkage
+and centroid linkage method. Georgia Southern University,
+29, 2020. 4
+[12] Tuomas Kynkäänniemi, Tero Karras, Samuli Laine, Jaakko
+Lehtinen, and Timo Aila. Improved precision and recall metric for assessing generative models. Advances in neural information processing systems, 32, 2019. 6
+[13] Jung Hyun Lee, Jeonghoon Kim, Se Jung Kwon, and
+Dongsoo Lee. Flexround: Learnable rounding based on
+element-wise division for post-training quantization. In International Conference on Machine Learning, pages 18913–
+18939. PMLR, 2023. 3
+[14] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen
+Dong, Daniel Kang, Shanghang Zhang, and Kurt Keutzer.
+Q-diffusion: Quantizing diffusion models. In Proceedings
+of the IEEE/CVF International Conference on Computer Vision, pages 17535–17545, 2023. 6, 7
+
+9
+
+transformers with twin uniform quantization. In European
+conference on computer vision, pages 191–207. Springer,
+2022. 3
+[42] Zhihang Yuan, Pu Lu, Hanling Zhang, Xuefei Ning, Linfeng Zhang, Tianchen Zhao, Shengen Yan, Guohao Dai, and
+Yu Wang. Ditfastattn: Attention compression for diffusion
+transformer models, 2024. 4
+
+[29] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu,
+Lirui Zhao, Zhiqian Li, Kaipeng Zhang, Peng Gao, Yu Qiao,
+and Ping Luo. Omniquant: Omnidirectionally calibrated
+quantization for large language models. arXiv preprint
+arXiv:2308.13137, 2023. 3
+[30] Jascha Sohl-Dickstein, Eric A. Weiss, Niru Maheswaranathan, and Surya Ganguli. Deep unsupervised
+learning using nonequilibrium thermodynamics. In Proceedings of the 32nd International Conference on Machine
+Learning, 2015. 2
+[31] Jiaming Song, Chenlin Meng, and Stefano Ermon.
+Denoising diffusion implicit models.
+arXiv preprint
+arXiv:2010.02502, 2020. 1
+[32] Yang Song, Jascha Sohl-Dickstein, Diederik P. Kingma, Abhishek Kumar, Stefano Ermon, and Ben Poole. Score-based
+generative modeling through stochastic differential equations. In 9th International Conference on Learning Representations, 2021. 2
+[33] Yao Teng, Han Shi, Xian Liu, Xuefei Ning, Guohao Dai,
+Yu Wang, Zhenguo Li, and Xihui Liu. Accelerating autoregressive text-to-image generation with training-free speculative jacobi decoding. arXiv preprint arXiv:2410.01699,
+2024. 4
+[34] Ao Wang, Hui Chen, Zijia Lin, Jungong Han, and Guiguang
+Ding. Repvit: Revisiting mobile cnn from vit perspective.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pages 15909–15920, 2024.
+5
+[35] Xiuying Wei, Ruihao Gong, Yuhang Li, Xianglong Liu, and
+Fengwei Yu. Qdrop: Randomly dropping quantization for
+extremely low-bit post-training quantization. arXiv preprint
+arXiv:2203.05740, 2022. 3
+[36] Xiuying Wei, Yunchen Zhang, Xiangguo Zhang, Ruihao
+Gong, Shanghang Zhang, Qi Zhang, Fengwei Yu, and Xianglong Liu. Outlier suppression: Pushing the limit of low-bit
+transformer language models. Advances in Neural Information Processing Systems, 35:17402–17414, 2022. 3
+[37] Xiuying Wei, Yunchen Zhang, Yuhang Li, Xiangguo Zhang,
+Ruihao Gong, Jinyang Guo, and Xianglong Liu. Outlier
+suppression+: Accurate quantization of large language models by equivalent and optimal shifting and scaling. arXiv
+preprint arXiv:2304.09145, 2023. 3
+[38] Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah,
+and Yan Yan. Ptq4dit: Post-training quantization for diffusion transformers. In Advances in neural information processing systems, 2024. 3, 5, 7
+[39] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien
+Demouth, and Song Han. Smoothquant: Accurate and efficient post-training quantization for large language models.
+In Proceedings of the 40th International Conference on Machine Learning, pages 38087–38099. PMLR, 2023. 3, 5
+[40] Lianwei Yang, Zhikai Li, Junrui Xiao, Haisong Gong, and
+Qingyi Gu. Mgrq: Post-training quantization for vision
+transformer with mixed granularity reconstruction. arXiv
+preprint arXiv:2406.09229, 2024. 3
+[41] Zhihang Yuan, Chenhao Xue, Yiqi Chen, Qiang Wu, and
+Guangyu Sun. Ptq4vit: Post-training quantization for vision
+
+10
+
+

@@ -1,0 +1,1925 @@
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+Jae-Won Chung 1 Ruofan Wu 1 Jeff J. Ma 1 Mosharaf Chowdhury 1
+
+arXiv:2601.22076v2 [cs.LG] 30 Jan 2026
+
+Abstract
+
+ML.ENERGY Benchmark (Chung et al., 2025) helped fill
+this gap with tools that provide energy measurements in
+environments that are representative of real-world deployments. However, while measuring energy is necessary, it is
+not sufficient; without understanding the underlying mechanisms that govern the measured end metrics, we cannot
+reason about why one configuration consumes more time
+or energy than another, nor can we guide ourselves through
+the optimization space.
+
+Energy is now a critical ML computing resource.
+While measuring energy consumption and observing trends is a valuable first step, accurately understanding and diagnosing why those differences
+occur is crucial for optimization. To that end, we
+begin by presenting a large-scale measurement
+study of inference time and energy across the generative AI landscape with 46 models, 7 tasks, and
+1,858 different configurations on NVIDIA H100
+and B200 GPUs. Our empirical findings span
+order-of-magnitude variations: LLM task type
+can lead to 25× energy differences, video generation sometimes consumes more than 100× the
+energy of images, and GPU utilization differences
+can result in 3–5× energy differences. Based on
+our observations, we present a framework for reasoning about the underlying mechanisms that govern time and energy consumption. The essence is
+that time and energy are determined by latent metrics like memory and utilization, which are in turn
+affected by various factors across the algorithm,
+software, and hardware layers. Our framework
+also extends directly to throughput per watt, a
+critical metric for power-constrained datacenters.
+
+The goal of this paper is to provide a framework for understanding and reasoning about inference energy consumption
+in generative AI workloads. To do so, we begin with a largescale empirical study of inference time and energy consumption across up-to-date models, tasks, software systems, and
+hardware—spanning 46 models across 7 tasks, producing
+1,858 configurations on NVIDIA H100 and B200 GPUs (§3).
+We observe order-of-magnitude variations driven within and
+across models and tasks: LLM task type can lead to 25×
+energy differences, video generation sometimes consumes
+more than 100× the energy of images, and GPU utilization
+differences can result in 3–5× energy gaps.
+Given this, we dive deeper into the specific factors that
+affect energy consumption with controlled comparisons (§4),
+including knobs at the model-level and system-level. We
+uncover several puzzling observations: lower precision is
+not always faster or more energy efficient, and increasing the
+number of GPUs can consume less total energy by unlocking
+larger memory capacity. These counterintuitive findings
+provide clues into the underlying mechanisms that govern
+time and energy.
+
+1. Introduction
+As AI infrastructure scales to meet rapid growth in AI compute demand, energy consumption is becoming a critical
+bottleneck (CBRE, 2023; 2024; 2025; McKinsey & Company, 2023; 2024; 2025; Moss, 2024; International Energy
+Agency, 2025; Kou, 2025). This is primarily due to a mismatch between energy demand and supply—building new
+power sources to supply energy takes years of planning, approval, and construction (US EIA, 2024; Chen et al., 2025),
+whereas AI compute demand skyrockets relentlessly.
+
+Finally, based on our analysis, we develop a framework for
+reasoning about energy consumption (§5). Energy consumption is governed by various latent factors that are not directly
+observable from end metrics alone, like memory availability
+and usage, hardware utilization, and application constraints.
+Our framework not only is useful for wall-clock time and
+energy consumption measurements, but also extends to reasoning about the service capacity of AI datacenters that are
+constrained by power budgets.
+
+Yet, energy has not been a mainstream metric for the ML
+community, which has led to a lack of tools to measure and
+understand energy consumption. Recently, works like the
+1
+University of Michigan & The ML.ENERGY Initiative. Correspondence to: Jae-Won Chung <jwnchung@umich.edu>.
+
+Preprint. February 2, 2026.
+
+1
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+10000
+10000
+10000
+
+Energy per
+per Token (J)
+(J)
+Energy
+Energy per Token
+Token (J)
+
+Output Tokens
+Tokens
+Output
+Output Tokens
+
+8000
+8000
+8000
+
+Our goal is to measure time and energy consumption in
+a production-representative manner. We focus on GPU
+energy, as AI accelerators account for 50–70% of datacenter
+power/energy (Patel et al., 2024; Elsworth et al., 2025a).
+
+20000
+20000
+20000
+
+1.5
+1.5
+1.5
+
+6000
+6000
+6000
+
+15000
+15000
+15000
+
+1.0
+1.0
+1.0
+
+4000
+4000
+4000
+
+Our methodology follows that of the ML.ENERGY Benchmark (Chung et al., 2025), using Zeus (You et al., 2023; Zeus
+Team, 2023) for energy measurement, but we have upgraded
+to incorporate up-to-date LLMs including Qwen 3 (Yang
+et al., 2025), DeepSeek R1 (DeepSeek-AI, 2025), GPT
+OSS (OpenAI, 2025), and the latest diffusion models. We
+use a production-grade serving stack: vLLM 0.11.1 (Kwon
+et al., 2023) for LLMs and MLLMs and xDiT (Fang et al.,
+2024) 0.4.5 for diffusion models, on NVIDIA H100 and
+B200 GPU nodes with NVSwitch support.
+
+25000
+25000
+25000
+
+2.0
+2.0
+2.0
+
+Energy per Response (J)
+Energy per Response (J)
+
+2. Methodology
+
+2000
+2000
+2000
+
+0.5
+0.5
+0.5
+
+000
+
+0.0
+0.0
+0.0
+
+Problem
+Text
+Problem
+Text
+Problem
+Text
+Solving
+Solving
+Conversation
+Solving Conversation
+Conversation
+
+(a) Output length
+
+10000
+10000
+10000
+5000
+5000
+5000
+
+Problem
+Text
+Problem
+Text
+Problem
+Text
+Solving
+Solving
+Conversation
+Solving Conversation
+Conversation
+
+00 0
+
+Problem
+Problem
+Text
+Problem Text
+Text
+Solving
+Solving
+Conversation
+Solving Conversation
+Conversation
+
+(b) Energy/token (c) Energy/response
+
+Figure 1. Distribution of (a) number of output tokens, (b) energy
+per token, and (c) energy per response across all models on B200
+GPUs using their respective minimum-energy configurations.
+Table 1. Qwen 3 32B comparison across tasks on 1× B200.
+
+For LLMs, we identify the steady state when batch size1
+saturates and compute energy per token by dividing steadystate total energy consumption by the number of tokens
+generated during steady state. For diffusion models, which
+are batched as a whole, per-request energy is the total energy
+consumption of the batch divided by batch size. Batch sizes
+and GPU counts are swept for each model with BF16 as
+the default precision. When a native FP8 weight LLM or
+MLLM is available, we include it as a separate model. See
+Appendix A for the full task, dataset, and model list.
+
+Metric
+
+Text
+Conv.
+
+Problem
+Solving
+
+Ratio
+
+Max batch size (BS)
+Mean output tokens
+Energy/tok @ BS 128
+Energy/tok @ max BS
+Energy/response
+
+512
+627
+0.209 J
+0.151 J
+95 J
+
+128
+7,035
+0.312 J
+0.312 J
+2,192 J
+
+0.25×
+11×
+1.5×
+2.1×
+23×
+
+per response is energy per token multiplied by the number of
+output tokens, these two factors multiply, resulting in Problem Solving consuming on average 25× more energy per
+response than Text Conversation (mean 4,625 J vs. 184 J).
+Case study. Qwen 3 32B supports both reasoning and nonreasoning, enabling direct comparison on the same model.
+
+3. Energy by Architecture
+
+As shown in Table 1, longer output sequences in Problem
+Solving increase the amount of KV cache memory usage
+per response, preventing larger batch sizes. Therefore, when
+we compare energy per token at each task’s maximum batch
+size, Problem Solving is 2.1× higher. Even at the same
+batch size (128), longer sequences consume more energy per
+token due to higher memory footprint. Finally, combining
+longer outputs and higher energy per token results in 23×
+energy per response for Problem Solving for this model.
+
+In this section, we broadly compare the energy consumption
+of different model architectures: LLMs (§3.1), multimodal
+LLMs (§3.2), and diffusion models (§3.3).
+3.1. Large Language Models
+Task type heavily influences output length. LLM time
+and energy consumption is dominated by the decoding (token generation) phase (Chung et al., 2025). Different tasks
+naturally produce different distributions of output lengths.
+This is particularly pronounced between two LLM tasks in
+our benchmark: Problem Solving (reasoning on) and Text
+Conversation (reasoning off).
+
+Observation 1. Task type heavily influences energy
+consumption. Notably, Problem Solving (reasoning)
+uses on average 25× more energy per response than
+Text Conversation. This comes from 10× more output
+tokens combined with higher energy per token due to
+memory pressure limiting batch size.
+
+Figure 1 compares B200 minimum-energy configurations,2
+focusing on model and task differences without hardware
+utilization confounds. Problem Solving generates on average 10× more output tokens than Text Conversation (mean
+6,988 vs. 717). Additionally, longer output sequences stress
+memory capacity and prevent larger batch sizes, increasing
+energy per token due to lower GPU utilization. Since energy
+
+3.2. Multimodal LLMs
+Multimodal LLMs (MLLMs) take images and/or videos
+alongside text as input and generate text responses.
+
+1
+
+For vLLM, the max batch size (max num seqs) configuration for the server. For xDiT, standard inference batch size.
+2
+The configuration (e.g., batch size, number of GPUs) that
+achieves the lowest energy consumption for the model.
+
+2
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+0.1
+
+0.1
+
+0.0
+
+0.0
+8B
+
+(a) Energy/token by modality
+
+60 60
+40 40
+20 20
+ImageImage
+
+0 0
+Video Video
+
+6 6
+4 4
+2 2
+
+0 0
+.6B 6.6BB) B.)8B 8.B5B) B.1)B) B.5)B) B.0)B) B)
+.5 1 1(0. (0.5.64 4(.2 (2.(58 (8.(1 (1(1.52 2.0
+1
+A NxAAr1t.-5ArNt-A 1NeAdi1u.m5diLuamrgeairTge1.2T 1D.e2v Dev (1
+N
+SA SAPi PixSA .5SAM M3e.5 3a.5n-LD nU-DX.i1 X.1
+3 .5D u aL U
+SD SD 3S HuSnDyHunyuF FL
+
+(b) Qwen 3 VL 8B, 1× B200
+
+Figure 2. (a) shows three models from the Qwen 3 family across
+three modalities (minimum-energy configurations), and (b) shows
+how modality affects batch size and KV cache utilization for the
+8B model, showing why energy per token increases. Text modality
+uses the text-only model (e.g., Qwen 3 8B), whereas Image and
+Video use the vision–language variant (e.g., Qwen 3 VL 8B).
+
+Multimodality can increase energy.
+multimodal inputs are threefold:
+
+1.5B1.5B
+model
+> 8.1B
+model
+model
+> 8.1B
+model
+(50 (50
+vs
+28
+vs steps)
+28 steps)
+
+(a) Text to Image
+
+12001200
+10001000
+800800
+5B model
+> 14B
+model
+5B model
+14B
+model
+600600 (768x1360
+vs >480x832)
+(768x1360
+vs 480x832)
+400400
+200200
+26 26 61 61
+0 0
+B 2B .3B 3B 14B 4B 5B 5B .0B) B)
+2
+eoX oX .1 1 1. .1 1 1 1.5 .5 (13 3.0
+Vid ide n 2 2.1an 2 n 2. eoX oX 1eo o (1
+Cog CogV Wa Wan W WoagVidgVideanVidnVide
+C Co nyu yua
+Hu Hun
+
+Energy per Video (kJ)
+Energy per Video (kJ)
+
+0.2
+
+80
+
+Energy per Image (kJ)
+Energy per Image (kJ)
+
+0.2
+
+KV Cache Utilization (%)
+
+0.3
+
+Batch Size
+
+0.3
+
+Batch Size
+
+0.4
+
+100 100
+
+Batch Size
+Batch Size
+KV Cache
+Utilization
+KV Cache
+Utilization
+80
+
+KV Cache Utilization (%)
+
+1750 1750
+1500 1500
+1250 1250
+1000 1000
+750 750
+500 500
+250 250
+0
+0
+235B A22B
+Text Text
+8B 30B A3B
+30B A3B
+235B A22B
+
+0.5 Text Text
+
+Image Image
+0.4 Video Video
+
+Energy per Token (J)
+
+Energy per Token (J)
+
+0.5
+
+(b) Text to Video
+
+Figure 3. Energy per image/video for diffusion models (minimumenergy configuration on B200). SD is short for Stable Diffusion.
+
+Observation 2. Multimodal inputs cost 1.1–5.2× (image) and 1.3–15.0× (video) the energy per token of text.
+CPU-side vision preprocessing can be a bottleneck that
+reduces batch size and increases energy per token.
+
+The implications of
+
+1. Models run their modality encoder to convert inputs into
+multimodal tokens, which increases computation and
+memory operations and therefore energy consumption.
+2. In GPU memory-constrained scenarios, the modality encoder and the increase in input length increase memory
+usage, which can limit batch size.
+3. Multimodal inputs need to be preprocessed first on the
+CPU-side (e.g., converting raw image/video into tiles of
+pixels), which can take non-negligible time and become
+a bottleneck that further limits batch size.
+
+3.3. Diffusion Models
+We benchmarked diffusion models that generate images and
+videos from user text prompts. Diffusion is where model
+size is not the best predictor of energy consumption due to
+multiple runtime factors: number of inference (denoising)
+steps, output resolution, and number of frames (for video).
+Text to Image varies 20× across models. Models range
+from 0.6B to 12B parameters with 20–50 denoising steps
+(Figure 3). Notably, Hunyuan-DiT 1.2 (1.5B) consumes
+more energy than SD 3.5 Large (8.1B) despite fewer parameters, largely due to running 50 vs. 28 denoising steps.
+
+Indeed, as shown by Figure 2a, when we compare minimumenergy configurations for different modalities, text + image
+inputs use 1.1–5.2× the energy per token of text, while text
++ video inputs use 1.3–15.0×.
+
+Text to Video can be very energy intensive. Generating
+a single video consumes 26 kJ to 1.16 MJ—one to two
+orders of magnitude more than images. CogVideoX 1.5 5B
+uses more energy than Wan 2.1 14B despite being smaller,
+largely because it generates at higher resolution (768×1360
+vs. 480×832). HunyuanVideo reaches 1.16 MJ because it
+generates 129 frames at 720p, resulting in 4× higher energy
+than Wan 2.1 14B (13B vs. 14B).
+
+Case study. We compare Qwen 3 8B on Text Conversation with Qwen 3 VL 8B on Image Chat and Video Chat
+tasks. For this smaller 8B model, the overheads of vision
+encoders and CPU-side preprocessing limit batch size significantly and underutilize the GPU, as shown in Figure 2b.
+In particular, video inputs typically get converted to more
+vision tokens and are more expensive to preprocess on the
+CPU side, as shown by the much smaller batch size and
+higher energy per token. The drop in KV cache utilization
+as vision preprocessing overhead grows confirms that GPU
+memory was not the limiting factor—there was spare capacity for more tokens—but CPU-side vision preprocessing
+became a severe bottleneck that limited batch size.
+
+We used default runtime parameters (denoising steps, resolution, frames) for all models. Many of these parameters
+are controllable by users, enabling navigation of the time–
+energy–quality tradeoff space. The ML.ENERGY Benchmark (Chung et al., 2025) explored this for diffusion models.
+
+All in all, this is a case where GPU energy consumption is
+not just about the GPU; the entire system and the location of
+bottlenecks matter. If CPU-side processing speed remains
+unchanged and only the GPU is upgraded, the GPU will
+only be more underutilized. In subsequent analyses, we do
+not include MLLMs because CPU-side bottlenecks make it
+difficult to isolate factors that impact GPU energy.
+
+Observation 3. Diffusion model energy depends on
+more than model size: number of denoising steps, output resolution, and frame count matter as much or more.
+Video generation can consume one to two orders of
+magnitude more energy than image generation.
+
+3
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+Tokens/Second
+
+Median ITL
+
+80 80
+
+80 80
+
+% of Maximum
+% of Maximum
+
+100100
+
+% of Maximum
+% of Maximum
+
+100100
+60 60
+
+60 60
+
+40 40
+
+40 40
+
+20 20
+0 0
+
+Power
+
+Energy per Token (J)
+
+Energy/Token
+
+20 20
+
+25 25 50 50 75 75 100100 125125
+
+0 0
+0 0 200200 400400 600600 80080010001000
+
+(a) DeepSeek R1
+
+(b) Qwen 3 Coder 30B A3B
+
+Batch
+SizeSize
+Batch
+
+Batch
+SizeSize
+Batch
+
+0.8
+0.7
+0.6
+0.5
+0.4
+0.3
+0.2
+0.1
+0.0
+
+MoE
+Dense
+
+Qwen 3 235B A22B
+(8x B200)
+
+Qwen 3 32B
+(1x B200)
+Qwen 3 8B Qwen 3 14B
+(1x B200) (1x B200)
+Qwen 3 30B A3B (1x B200)
+
+0
+
+5
+
+10
+
+15
+
+20
+
+25
+
+30
+
+Active Parameters (Billions)
+
+35
+
+40
+
+Figure 5. Energy/token by active parameters of Problem Solving
+models with the minimum-energy configuration on B200 GPUs.
+
+Figure 4. Energy per token, throughput, median ITL, and power
+trends against batch size for (a) DeepSeek R1 (Problem Solving)
+on 8× B200 and (b) Qwen 3 Coder 30B A3B (Code Completion)
+on 1× B200. Metrics normalized to % of maximum, except power
+which is normalized to % of GPU TDP.
+
+4.2. Model Size and Architecture
+With the Mixture-of-Experts (MoE) architecture, the number of active parameters is as important as the total number
+of parameters in energy consumption.
+
+4. Deeper Dive into Energy
+In this section, we measure and observe how different factors affect energy consumption.
+
+Figure 5 compares models from the Qwen 3 (Yang et al.,
+2025) family on the Problem Solving task using B200 GPUs:
+two MoE variants (30B A3B and 235B A22B) and three
+dense variants (8B, 14B, and 32B). For dense models, energy per token increases with the total number of parameters.
+However, when we include MoE models, we see that their
+energy per token is much lower than what a dense model
+of similar total number of parameters would consume. For
+instance, the energy per token of 30B A3B is 3.56× lower
+than that of 32B, despite having a similar total number of parameters. However, this is not to say that active parameters
+are now the only factor. 235B A22B consumes more energy
+than 32B as it needs to use more GPUs to fit all parameters
+in GPU memory, though it is still far less than what a dense
+235B model would consume.
+
+4.1. Batch Size
+Figure 4 shows the impact of batch size on energy per token,
+token generation throughput, median Inter-Token Latency
+(ITL), and GPU power draw. Computing hardware typically
+achieves peak energy efficiency when fully utilized (Section 5 will go deeper into this). Therefore, as batch size
+increases, energy per token drops at first, then plateaus as
+GPU utilization approaches saturation.
+However, the energy efficiency gains of increasing batch
+size are not without tradeoffs. Latency (median ITL in this
+analysis) increases with batch size, as there is strictly more
+work to do for each batch. Throughput also increases with
+batch size, but with diminishing returns as GPU utilization
+reaches saturation. Finally, power draw increases with batch
+size, as a larger portion of the GPU’s compute and memory
+circuitry is actively utilized and drawing power.
+
+Observation 5. MoE models consume less energy compared to dense models of similar total number of parameters, making active parameters an important property
+for energy consumption. However, total parameters,
+which affect memory requirements, still play a role.
+
+From energy per token trends, we can see that DeepSeek
+R1 (Figure 4a) has not saturated GPU utilization even at the
+largest batch size that fits in memory, whereas Qwen 3 Coder
+(Figure 4b) approaches saturation around batch size 512.
+This explains the two models’ throughput trends as well:
+DeepSeek R1 has a linearly increasing token throughput
+with batch size as GPU utilization keeps improving, whereas
+Qwen 3 Coder sees diminishing returns as it approaches
+saturation. We can see that these metrics move in tandem
+rather than in isolation, because they are all heavily coupled
+with latent factors like GPU utilization.
+
+4.3. GPU Generation
+One way to compare GPU models (B200 vs. H100) is to
+pick the minimum-energy configuration on each GPU at the
+same latency constraint, as shown in Figure 6. Energy reduction can vary significantly by model and task. Sometimes it
+is significantly better (e.g., 82% energy per token reduction
+for Qwen 3 235B A22B Thinking on Problem Solving),
+other times marginal or even worse, as we will see below.
+To get a better overall picture, we compare the two GPU
+models with three different latency constraints: 50/100/250
+ms median ITL for LLMs, 10/30/60 s generation latency
+for Text to Image, 100/500/1000 s for Text to Video.
+
+Observation 4. Increasing batch size increases latency,
+power, and throughput, but can unlock 3–5× energy
+per token reduction.
+
+4
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+-43%
+-43%
+
+-34%
+-34%
+
+-14%
+-14%
+
+B
+22BB
+BAA22 g 3 1122Btionn 322BB tionn 88BB tionn
+23355BSoollvviinmngmmaa 3veerrssaatwioeenn 33ve3errssaatiwoeenn 33veerrssaatio
+2
+3
+n
+n Qw n
+S
+wenn3 lemm GeemCoonv QQw Coonv Q Coonv
+QQwPePrroobble TGTeexxttC TTeexxtt C TTeexxtt C
+
+(a) LLM
+
+5000
+5000
+2500
+2500
+
+00
+
+FP8
+400000
+400000
+6 6
+300000
+5 5
+300000
+
+-23%
+-23%
+-15%
+-15%
+-18%
+-18%
+
+-12%
+-12%
+
+B
+.2 ev
+1 DDev 1..55 11..66B -DDiiTT 11.2PiixxAArrttUXX..1
+P
+annA1
+u
+N
+a
+A
+y
+FFLLU
+A
+u
+N
+ny
+SSA
+HHuun
+
+-8%
+-8%
+
+0%
+0%
+
+4 4
+200000
+200000
+3 3
+100000
+100000
+
+BF16
+50 50
+
+Median ITL (ms)
+Median ITL (ms)
+
+00
+
+-82%
+-82%
+
+10000
+10000
+7500
+7500
+
+Energy
+Energyper
+perVideo
+Video(J)(J)
+Energy per Token (J)
+Energy per Token (J)
+
+Energy
+Energyper
+perToken
+Token(J)(J)
+
+22
+11
+
+B200
+Energy
+Energyper
+perImage
+Image(J)(J)
+
+H100
+44
+33
+
+40 40
+30 30
+
+-6%
+-6%
+
+-4%
+-4%
+
+20 20
+2 02
+0
+B
+B
+B
+B
+10 10
+2
+2
+4
+4
+B
+B
+B
+B
+1 1
+1 114
+1 114
+oX 2
+oX 2
+22..1 gVViiddeeoX gVViiddeeoX aann 22..1
+0 0 WWaann
+W
+o
+o
+g
+g
+o 100 150
+CCo 150 200W200 250250 0 0
+50 50CC100
+
+Batch
+SizeSize
+Batch
+
+(a) Energy per token
+
+(b) Text to Image
+
+50 50 100100 150150 200200 250250
+
+Batch
+Size
+Batch
+Size
+
+(b) Median ITL
+
+Figure 7. Qwen 3 235B A22B (Text Conversation) on 8× H100.
+FP8 loses at batch size 8–16, then wins at batch sizes from 32. The
+dashed vertical lines mark the crossover point.
+
+Figure 6. B200 vs H100 energy comparison at latency constraints
+of 100 ms median ITL for LLMs and 30 s generation latency for
+Text to Image. Percentage of B200 energy reduction is annotated.
+See Appendix B for Text to Video results.
+
+4.4. Precision
+LLM. Across all three median ITL constraints, B200 wins
+88% (63/72) of comparisons with a median 35% energy
+reduction (ranging from 53% more to 82% less). A few notable exceptions happen at tight latency constraints. B200’s
+large VRAM allows fitting large models on fewer GPUs,
+avoiding inter-GPU communication overhead. However, at
+tight latency constraints, using more H100 GPUs with a
+higher degree of parallelism can be more energy efficient.
+For example, at the 50 ms constraint, Qwen 3 30B A3B
+Thinking uses 53% less energy on 2× H100 (batch size
+128) than on 1× B200 (batch size 64). Similarly, Qwen 3
+235B A22B Instruct FP8 uses 33% less energy on 8× H100
+(batch size 192) than on 2× B200 (batch size 64). At relaxed constraints (> 50 ms), B200 wins as communication
+overhead is smaller and higher batch sizes become feasible.
+We will look deeper into multi-GPU scaling in Section 4.5.
+
+FP8 quantization reduces model memory footprint and allows inference to leverage FP8 Tensor Cores with higher
+compute throughput. However, it also adds overhead from
+extra operations like input/activation quantization, dequantization, and scaling. We observe this tradeoff playing out
+differently at different batch sizes.
+FP8 wins at larger batch sizes. Figure 7 shows the energy per token and median ITL of Qwen 3 235B A22B
+(Text Conversation) on 8× H100 in both BF16 and FP8
+across batch sizes. At smaller batch sizes, FP8 loses on
+both energy and latency due to (1) the overhead of extra
+operations (especially those that have not been fused into
+matrix multiplication), and (2) underutilization of the GPU,
+which prevents FP8 from leveraging its compute throughput advantage. If we compare FP8 and BF16 for all other
+models and tasks, we see a similar trend:
+
+Diffusion. For Text to Image, across all three latency constraints, B200 wins 86% (18/21) of comparisons with a
+median 15% energy reduction (ranging from 4% more to
+23% less). Text to Video is also similar, with B200 winning
+79% (11/14) of comparisons with a median 4% energy reduction (ranging from 6% more to 8% less). Cases where
+H100 wins (e.g., Stable Diffusion 3.5 Medium) are generally when the model is small enough to comfortably fit in
+one H100 GPU, meaning that it will underutilize a B200.
+
+Energy
+Batch size
+
+FP8 wins
+
+Range
+
+Median
+
+8–16
+17–64
+65–256
+
+0/7
+6/13
+11/12
+
++13 to +56%
+−12 to +32%
+−29 to 0%
+
++30%
++1%
+−11%
+
+Latency
+
+We performed matched latency constraint comparisons, but
+we note that B200 would be capable of delivering lower
+latency than H100 when energy is not a concern due to its
+higher compute and memory throughput.
+
+Batch size
+
+FP8 wins
+
+Range
+
+Median
+
+8–16
+17–64
+65–256
+
+1/7
+11/13
+11/12
+
+−5 to +26%
+−23 to +12%
+−18 to +3%
+
++7%
+−12%
+−11%
+
+At batch size 8–16, FP8 has higher energy (up to 56% more)
+and higher latency (up to 26% slower). As we grow batch
+size, we see FP8 starting to win on latency earlier, and then
+on energy as well. This is, at least in part, because GPUs are
+capable of delivering more theoretical FP8 compute throughput than BF16. Thus, at the same batch size, FP8 underutilizes the GPU more, leading to higher energy consumption
+until batch size is large enough to saturate the GPU.
+
+Observation 6. B200 achieves lower energy than H100
+in 79–88% of comparisons at matched latency constraints. For tight LLM latency constraints, H100 can
+sometimes consume less energy by using more GPUs
+with higher parallelism to reduce latency. For Diffusion,
+B200 generally wins, unless the model is small.
+
+5
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+1 GPU
+
+2 GPUs
+
+2x B200
+
+(b) GPT OSS 120B on H100
+
+16
+
+16 16
+
+0.3 0.3
+
+64
+0.2 0.264 6464
+
+0.1 0.1 512 512
+512
+
+20482048
+
+30723072 4096
+4096
+
+Median
+ITLITL
+(ms)
+Median
+(ms)
+
+7
+
+Energy per Token (J)
+Energy per Token (J)
+
+(a) GPT OSS 120B on B200
+
+Energy per Token (J)
+Energy per Token (J)
+
+20482048 30723072
+0.0 0.0 512
+0 0 50 50 100100 150150 200200
+
+0.60.616
+16 16
+16
+0.50.5
+32
+0.40.4 32 3232
+0.30.3 6464 6464
+0.20.2
+512
+512
+2048
+1024
+2048
+1024
+256
+0.10.1
+256
+0.00.0
+0 0 20 25 40 5060 7580 100 120
+125 140
+
+16
+
+0.4 0.4
+
+Median
+Median ITL
+ITL (ms)
+
+4x H100
+
+8x H100
+
+16
+
+5
+
+16
+
+4
+
+32
+32 32
+32
+64
+64
+64
+128
+128
+256
+
+3
+2
+1
+0
+
+Figure 8. Time–energy tradeoffs of GPT-OSS 120B (Problem
+Solving). In both cases, scaling from 1 GPU to 2 GPUs at fixed
+batch size trades energy for time. In (b), 1 GPU is limited to batch
+size 64, while 2 GPUs unlock batch size 2,048 with less energy.
+
+4x B200
+16
+
+6
+
+Energy per Token (J)
+
+0.5 0.5
+
+0
+
+20
+
+16
+
+40
+
+60
+
+384 512
+
+80
+
+Median ITL (ms)
+
+1024
+
+100
+
+120
+
+Figure 9. Time–energy tradeoff for Qwen 3 235B A22B Thinking
+FP8 on Problem Solving across B200 and H100 with different
+GPU counts. Each point is annotated with its batch size.
+
+Qwen 3 Coder 480B A35B. This model is an exception;
+due to a limitation in vLLM at the time of benchmarking, the
+FP8 model had to run attention with data parallelism, while
+BF16 could run attention with tensor parallelism (vLLM
+Project, 2025).3 This made FP8 consistently consume more
+time and energy across all batch sizes. Attention data parallelism incurs load imbalance between GPUs that are assigned very different sequence lengths (e.g., some running
+long prefills whereas others run decode). Since the straggler
+GPU bottlenecks the entire batch, this can lead to significant
+latency overhead. Furthermore, the non-straggler GPUs do
+nothing and waste static power (§5.2) waiting for the straggler, leading to even higher energy consumption as well.
+
+At the same batch size, more GPUs trade energy for latency. In general, increasing parallelism with more GPUs
+reduces latency but also increases energy at the same batch
+size because (1) latency does not decrease linearly due to
+communication overhead, and (2) less compute per GPU can
+lead to lower GPU utilization. Across B200 configurations,
+adding GPUs at the same batch size always increases energy
+per token and reduces latency in 81% of cases. Similarly,
+across H100 configurations, energy increases in 93% of the
+cases and latency always decreases.
+Memory capacity-bound cases unlock energy savings
+with more GPUs. On top of the above, in cases where
+adding more GPUs enables larger batch sizes due to increased aggregate memory capacity, we can see energy reductions. For GPT OSS 120B on 1× B200 with a 180 GB
+VRAM, the model already fits at high batch sizes on 1 GPU
+(batch size 3,072), so 2 GPUs only add overhead without
+enabling lower energy. On 1× H100 with an 80 GB VRAM,
+however, the server is limited to batch size 64, while 2 GPUs
+unlock batch size 2,048 and achieve 68% lower minimum
+energy. Thus, the model’s total parameter memory footprint
+relative to the GPU’s memory capacity is an important factor
+for whether multi-GPU scaling can reduce energy.
+
+Observation 7. At smaller batch sizes (8–16), FP8 can
+consume more time and/or energy than BF16. FP8
+gains start to appear at larger batch sizes.
+
+4.5. Multi-GPU Scaling
+We can execute the same model on different numbers of
+GPUs, which affects both latency and energy consumption.
+Figure 8 shows GPT OSS 120B on B200 and H100 with
+1 and 2 GPUs. The plots are time–energy tradeoff curves,
+which are useful in comparing different configurations:
+
+Case study. As an extra case study, it is interesting to
+examine Qwen 3 235B A22B Thinking FP8 on Problem
+Solving with time–energy tradeoff frontiers for four sets
+of configurations (2× and 4× B200, 2× and 8× H100).
+As shown in Figure 9, the 4× B200 curve (blue) Paretodominates, and also achieves the lowest possible energy
+(∼0.4 J/token) by unlocking large batch sizes. 2× B200
+(red) consumes less energy per token compared to 4× B200
+(blue) at the same batch size at the cost of higher latency (as
+expected), and fails to scale to large batch sizes due to limited memory capacity. The two H100 configurations (purple
+and green) are right in the middle of the B200 curves; despite
+being a whole generation older, H100 is still competitive!
+
+• The right-end of each curve represents the minimumenergy configuration for that GPU model and count.
+• A vertical line at one’s target latency finds minimumenergy configurations that meet the latency constraint.
+• Jumping between curves following points with the same
+batch size shows the effect of GPU model and count.
+3
+
+Standard parallelization methods used for LLMs: MoE models
+use expert parallelism with attention tensor parallelism; dense
+models use Tensor Parallelism for both MLP and attention.
+
+6
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+components. When CPU processing, network communication, disk I/O, or other parts of the system block GPU
+progress, the GPU does not have enough work to saturate itself or is even idle, wasting static power. Multimodal LLMs
+(§3.2) were a prime example: CPU-side vision preprocessing became a bottleneck that limited batch size, leaving the
+GPU underutilized despite having capacity for more concurrent requests. The result was higher energy per token—not
+because of the GPU, but because of the surrounding system.
+
+Observation 8. At the same batch size, more GPUs
+typically reduce latency but increase energy. When
+adding GPUs enables larger batch sizes, energy can
+be reduced, but only if serving was previously limited
+by memory capacity. H100 can still be competitive
+with B200 in terms of energy, especially when latency
+constraints are tight.
+
+5. Reasoning about Energy Consumption
+
+Another important factor is arithmetic intensity, i.e., the
+ratio of compute operations to the amount of memory movement. When arithmetic intensity is low, the GPU may be
+waiting on memory fetches more often than performing
+computations, leading to lower GPU utilization and higher
+static power wastage. We observed this for precision (§4.4),
+where FP8 computations require extra operations that are
+not as arithmetically intensive as matrix multiplications.
+Thus, on smaller batch sizes, both FP8 extra operations
+and the smaller matrix multiplications had lower arithmetic
+intensity, leading to lower GPU utilization and offsetting
+savings from lower-precision arithmetic.
+
+In the previous sections, we presented empirical observations on energy consumption, but how can we act on them?
+In this section, we outline core mechanisms that govern
+energy consumption, with the goal of providing tools to
+explain and reason about energy consumption.
+5.1. Model, Runtime, and Hardware Factors
+Many factors across the whole system (hardware, software,
+and algorithm) affect energy consumption. Some of the
+key mechanisms are powerful but still straightforward. For
+instance, more computation generally means more energy
+consumption. As we have seen, diffusion models’ energy increases with more denoising steps and higher output resolution (§3.3), MoE models activate fewer parameters per token
+than dense models (§4.2), and FP8 reduces circuit activity
+via lower-precision arithmetic (§4.4). These are examples
+of choices at the runtime- and model-level directly affecting
+the amount of computation, and thus energy consumption.
+
+This has interactions with earlier factors as well. For instance, upgrading to a newer hardware generation expecting
+better energy efficiency may not yield the expected benefits,
+or even worsen, if bottlenecks in the rest of the system were
+preventing the GPU from being fully utilized.
+5.3. Time–Energy Tradeoff Frontier
+There are many cases where there is a time–energy tradeoff
+frontier for the same amount of work (e.g., Figure 9). When
+the GPU ideally is the bottleneck, largely ruling out static
+power wastage (§5.2), we can navigate the time–energy
+tradeoff frontier through configuration choices.4 In our
+analysis, the factors that govern this frontier are:
+
+Another instance is hardware efficiency improvements over
+generations. Newer architectures typically deliver more
+operations per joule via various microarchitectural improvements and technology node shrinks. We have indeed seen
+that B200 generally consumes less energy than H100 (§4.3).
+5.2. Static Power Wastage
+
+• Batch size: This is the primary knob that shapes and
+navigates the time–energy frontier.
+
+The power consumption of computing hardware, including
+GPUs, has two components: static power (consumed regardless of activity at all times) and dynamic power (reflects
+compute and memory activity). Let us consider a case where
+we executed some computation on a GPU, and only 60%
+of the GPU’s compute units were utilized over the entire
+execution time. Here, the GPU will consume static power
+for the entire execution time, regardless of how well the
+GPU is utilized. Thus, 40% of the time the GPU is consuming static power while making little progress, effectively
+wasting energy. This is how low utilization increases static
+power wastage and thus energy consumption for the same
+amount of work.
+
+• Memory capacity: Larger batches consume more memory. When GPU memory is saturated, we hit a ceiling,
+like we have seen for reasoning models in Section 3.1.
+In other words, memory capacity bookends the frontier.
+• Application constraints: Applications may come with
+latency deadlines or energy budgets. Larger batches
+increase per-request latency and reduce energy per work.
+Application-level latency and/or energy budgets allow
+us to select a point on the frontier.
+Batch size does not have to be the only knob that shapes the
+time–energy tradeoff frontier. For instance, the number of
+
+However, one of the most critical factors in GPU utilization
+is, in fact, not the GPU, but the rest of the system. That is,
+we want the GPU to be the sole bottleneck, not other system
+
+4
+
+When the GPU is being underutilized, a proper time–energy
+tradeoff frontier may not exist, as both time and energy can be
+reduced by improving GPU utilization.
+
+7
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+GPU count & generation
+Model
+Quantization
+Runtime parameters
+
+Memory
+availability
+
+App constraints
+Batch
+size
+
+Memory
+footprint
+
+GPU
+utilization
+
+Energy
+
+Throughput/Watt
+
+Compute
+volume
+
+Non-GPU bottlenecks
+
+Figure 10. A framework for reasoning about inference energy consumption in our analysis. Gray boxes are properties and knobs, blue boxes
+are latent factors, and orange boxes are the end metrics we observe from measurements and would like to understand and explain.
+
+GPUs (§4.5) can be effective, where adding GPUs increases
+aggregate memory capacity and also enables larger batch
+sizes that were not previously possible. While not explored
+in this paper, GPU power limit (You et al., 2023) and core
+frequency (Chung et al., 2024; Stojkovic et al., 2025; Wu
+et al., 2026) are also core knobs that shape the frontier.
+
+teract and propagate to affect the end metric and provide a
+framework for explaining empirical observations. When we
+observe unexpected energy behavior, we can trace through
+these factors to identify the root cause—whether it is memory constraints limiting batch size, CPU bottlenecks causing
+GPU underutilization, or compute volume increasing due to
+model choices. This also enables reasoning about optimization opportunities and hypothesizing about how they will
+affect energy consumption.
+
+5.4. Extending to AI Datacenters
+Our analysis so far has focused on energy consumption, but
+power is also an important metric to consider. Indeed, many
+AI datacenters today are power-constrained (CBRE, 2025;
+Kou, 2025; SemiAnalysis, 2025). Power availability caps
+the datacenter’s power budget—either from the electricity
+grid (where drawing too much may not be approved or may
+cause reliability issues (Chen et al., 2025)) or from on-site
+generation like natural gas and batteries (which take years
+to build (US EIA, 2024)).
+
+6. Related Work
+We build on top of the ML.ENERGY Benchmark (Chung
+et al., 2025), which provides facilities for measuring the
+energy of inference under realistic conditions. MLPerf
+Power (Tschand et al., 2025) is an industry-backed benchmark for power, but it focuses on a small set of most important models and tasks, unable to capture the diversity of
+factors affecting energy consumption. The Hugging Face AI
+Energy Score (Hugging Face, 2025) fixes batch size to 1, and
+GPU underutilization (§5.2) would inflate energy numbers
+and render them unrepresentative. Google disclosed the median energy consumption of their AI service (Elsworth et al.,
+2025b) with the most comprehensive scope that includes
+idle machine overhead, but measurements are on internal
+systems, limiting generalizability. Most importantly, existing works do not go deep into mapping the latent factors
+and causal structures that manifest as energy differences.
+
+With power becoming the bottleneck resource, throughput
+per watt (e.g., tokens per second per watt, images per second
+per watt) is a critical metric for AI datacenter operators. For
+instance, tokens per second per watt can tell the operator
+how many average ChatGPT users the datacenter can serve
+within its power budget.
+Throughput
+Work/Time
+Work
+=
+=
+Power
+Energy/Time
+Energy
+Throughput per watt is essentially the inverse of energy consumption per fixed work (e.g., energy per token, energy per
+image). Thus, optimizing energy consumption for the given
+work improves throughput per watt, closing the reasoning
+loop. Appendix C provides a quantitative evaluation.
+
+7. Conclusion
+As energy becomes a critical bottleneck in scaling AI infrastructure, understanding inference energy consumption—not
+just measuring it—is essential for systematic optimization.
+With observations from a large-scale up-to-date empirical
+study, we mapped out the factors and their relationship with
+energy consumption: time and energy are governed by latent factors (e.g., compute, memory, utilization, and application constraints) that mediate between configuration choices
+and end metrics. This framework enables moving beyond
+black-box observations and tracing how model, system, and
+application factors propagate to energy consumption.
+
+5.5. Putting Everything Together
+Figure 10 summarizes the structure of reasoning we have
+developed. Gray boxes are properties and low-level knobs
+of the algorithm, software, and hardware. Blue boxes represent latent variables that mediate between configurations
+and outcomes. Orange boxes show the end metrics we measure from benchmarks and ultimately want to understand.
+Causal structures like this show how different factors in8
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+Impact Statement
+
+Data is Better Together.
+Open image preferences
+v1 dataset.
+https://huggingface.co/
+datasets/data-is-better-together/
+open-image-preferences-v1, 2024.
+
+This paper presents work whose goal is to advance the field
+of machine learning and systems support for machine learning. There are many potential societal consequences of our
+work, none of which we feel must be specifically highlighted
+here.
+
+DeepSeek-AI. DeepSeek-R1 incentivizes reasoning in llms
+through reinforcement learning. Nature, 645(8081), 2025.
+DeepSeek-AI.
+DeepSeek-V3.1.
+//huggingface.co/deepseek-ai/
+DeepSeek-V3.1, 2025.
+
+References
+AI@Meta. The llama 3 herd of models. arXiv preprint
+arXiv:2407.21783, 2024.
+
+https:
+
+Elsworth, C., Huang, K., Patterson, D., Schneider, I., Sedivy,
+R., Goodman, S., Townsend, B., Ranganathan, P., Dean,
+J., Vahdat, A., Gomes, B., and Manyika, J. Measuring
+the environmental impact of delivering AI at google scale.
+arXiv preprint arXiv:2508.15734, 2025a.
+
+AI@Meta. The llama 4 model herd: The beginning of a
+new era of natively multimodal ai innovation. 2025.
+Alibaba Wan Team.
+Wan: Open and advanced
+large-scale video generative models. arXiv preprint
+arXiv:2503.20314, 2025.
+
+Elsworth, C., Huang, K., Patterson, D., Schneider, I., Sedivy,
+R., Goodman, S., Townsend, B., Ranganathan, P., Dean,
+J., Vahdat, A., Gomes, B., and Manyika, J. Measuring
+the environmental impact of delivering AI at google scale.
+arXiv preprint arXiv:2508.15734, 2025b.
+
+Black Forest Labs.
+FLUX.1 Dev.
+https:
+//huggingface.co/black-forest-labs/
+FLUX.1-dev, 2024.
+
+Esser, P., Kulal, S., Blattmann, A., Entezari, R., Müller,
+J., Saini, H., Levi, Y., Lorenz, D., Sauer, A., Boesel, F.,
+Podell, D., Dockhorn, T., English, Z., and Rombach, R.
+Scaling rectified flow transformers for high-resolution
+image synthesis. In ICML, 2024.
+
+CBRE.
+Global data center trends 2023.
+https:
+//www.cbre.com/insights/reports/
+global-data-center-trends-2023, 2023.
+CBRE.
+Global data center trends 2024.
+https:
+//www.cbre.com/insights/reports/
+global-data-center-trends-2024, 2024.
+
+Fang, J., Pan, J., Sun, X., Li, A., and Wang, J. xDiT: an
+inference engine for diffusion transformers (DiTs) with
+massive parallelism. arXiv preprint arXiv:2411.01738,
+2024.
+
+CBRE.
+Global data center trends 2025.
+https:
+//www.cbre.com/insights/reports/
+global-data-center-trends-2025, 2025.
+
+Google Gemma Team. Gemma 3 technical report. arXiv
+preprint arXiv:2503.19786, 2025.
+
+Chen, J., Ge, C., Xie, E., Wu, Y., Yao, L., Ren, X., Wang,
+Z., Luo, P., Lu, H., and Li, Z. PixArt-Σ: Weak-to-strong
+training of diffusion transformer for 4K text-to-image
+generation. In ECCV, 2024.
+
+Hugging Face.
+Ai energy score.
+https:
+//huggingface.github.io/AIEnergyScore,
+2025.
+
+Chen, X., Wang, X., Colacelli, A., Lee, M., and Xie, L. Electricity demand and grid impacts of ai data centers: Challenges and prospects. arXiv preprint arXiv:2509.07218,
+2025.
+
+International Energy Agency. Electricity 2025, 2025.
+URL
+https://www.iea.org/reports/
+electricity-2025.
+Kong, W., Tian, Q., Zhang, Z., Min, R., Dai, Z., Zhou, J.,
+Xiong, J., Li, X., Wu, B., Zhang, J., Wu, K., Lin, Q.,
+Yuan, J., Long, Y., Wang, A., Wang, A., Li, C., Huang,
+D., Yang, F., Tan, H., Wang, H., Song, J., Bai, J., Wu,
+J., Xue, J., Wang, J., Wang, K., Liu, M., Li, P., Li, S.,
+Wang, W., Yu, W., Deng, X., Li, Y., Chen, Y., Cui, Y.,
+Peng, Y., Yu, Z., He, Z., Xu, Z., Zhou, Z., Xu, Z., Tao,
+Y., Lu, Q., Liu, S., Zhou, D., Wang, H., Yang, Y., Wang,
+D., Liu, Y., Jiang, J., and Zhong, C. HunyuanVideo: A
+systematic framework for large video generative models.
+arXiv preprint arXiv:2412.03603, 2024.
+
+Chung, J.-W., Gu, Y., Jang, I., Meng, L., Bansal, N., and
+Chowdhury, M. Reducing energy bloat in large model
+training. SOSP, 2024.
+Chung, J.-W., Ma, J. J., Wu, R., Liu, J., Kweon, O. J.,
+Xia, Y., Wu, Z., and Chowdhury, M. The ML.ENERGY
+benchmark: Toward automated inference energy measurement and optimization. In NeurIPS Track on Datasets
+and Benchmarks, 2025. URL https://arxiv.org/
+abs/2505.06371.
+9
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+Kou, H. Power for AI: Easier said than built. https://
+about.bnef.com/insights/commodities/
+power-for-ai-easier-said-than-built/,
+2025.
+
+Qwen Team. Qwen3-Omni technical report. arXiv preprint
+arXiv:2509.17765, 2025a.
+Qwen Team. Qwen3-VL technical report. arXiv preprint
+arXiv:2511.21631, 2025b.
+
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+C. H., Gonzalez, J., Zhang, H., and Stoica, I. Efficient
+memory management for large language model serving
+with PagedAttention. Proceedings of the 29th Symposium
+on Operating Systems Principles, 2023.
+
+Rein, D., Hou, B. L., Stickland, A. C., Petty, J., Pang, R. Y.,
+Dirani, J., Michael, J., and Bowman, S. R. GPQA: A
+graduate-level google-proof q&a benchmark. In CoLM,
+2024.
+
+Liu, Y., Cun, X., Liu, X., Wang, X., Zhang, Y., Chen,
+H., Liu, Y., Zeng, T., Chan, R., and Shan, Y. EvalCrafter: Benchmarking and evaluating large video generation models. In CVPR, 2024.
+
+SemiAnalysis.
+InferenceMAX: Open source
+inference
+benchmarking.
+https://
+newsletter.semianalysis.com/p/
+inferencemax-open-source-inference,
+2025.
+
+LMArena. Arena human preference 100k dataset. https:
+//huggingface.co/datasets/lmarena-ai/
+arena-human-preference-100k, 2025a.
+
+Sourcegraph.
+Sourcegraph
+context-aware
+fim code completions dataset.
+https://
+huggingface.co/datasets/sourcegraph/
+context-aware-fim-code-completions,
+2024.
+
+LMArena.
+VisionArena chat dataset.
+https:
+//huggingface.co/datasets/lmarena-ai/
+VisionArena-Chat, 2025b.
+McKinsey
+&
+Company.
+Investing
+in
+the
+rising
+data
+center
+economy.
+https://www.mckinsey.com/industries/technologymedia-and-telecommunications/our-insights/investingin-the-rising-data-center-economy, 2023.
+
+Stojkovic, J., Zhang, C., Goiri, I., Torrellas, J., and Choukse,
+E. DynamoLLM: Designing llm inference clusters for
+performance and energy efficiency. In HPCA, 2025.
+Tencent-Hunyuan. Hunyuan-DiT: A powerful multiresolution diffusion transformer with fine-grained chinese
+understanding. arXiv preprint arXiv:2405.08748, 2024.
+
+McKinsey & Company. How data centers and the
+energy sector can sate AI’s hunger for power.
+https://www.mckinsey.com/industries/privatecapital/our-insights/how-data-centers-and-the-energysector-can-sate-ais-hunger-for-power, 2024.
+
+Tschand, A., Rajan, A. T. R., Idgunji, S., Ghosh, A., Holleman, J., Kiraly, C., Ambalkar, P., Borkar, R., Chukka, R.,
+Cockrell, T., Curtis, O., Fursin, G., Hodak, M., Kassa,
+H., Lokhmotov, A., Miskovic, D., Pan, Y., Manmathan,
+M. P., Raymond, L., John, T. S., Suresh, A., Taubitz, R.,
+Zhan, S., Wasson, S., Kanter, D., and Reddi, V. J. MLPerf
+power: Benchmarking the energy efficiency of machine
+learning systems from uWatts to MWatts for sustainable
+ai. In HPCA, 2025.
+
+McKinsey & Company.
+Beyond compute: Infrastructure that powers and cools AI data centers.
+https://www.mckinsey.com/industries/industrials/ourinsights/beyond-compute-infrastructure-that-powersand-cools-ai-data-centers, 2025.
+Moss, S. Meta’s mark zuckerberg says energy constraints
+are holding back AI data center buildout, 2024.
+
+US EIA. Capital cost and performance characteristics
+for utility-scale electric power generating technologies.
+https://www.eia.gov/analysis/studies/
+powerplants/capitalcost/pdf/capital_
+cost_AEO2025.pdf, 2024.
+
+NVIDIA. NVIDIA Nemotron Nano 2: An accurate and
+efficient hybrid Mamba-Transformer reasoning model.
+arXiv preprint arXiv:2508.14444, 2025a.
+NVIDIA. Nvidia nemotron nano v2 VL. arXiv preprint
+arXiv:2511.03929, 2025b.
+
+vLLM Project. Qwen3-coder-480b-a35b. https://
+github.com/vllm-project/recipes/blob/
+a8654947/Qwen/Qwen3-Coder-480B-A35B.
+md#fp8-models, 2025. Accessed: 2026-01-23.
+
+OpenAI. gpt-oss-120b & gpt-oss-20b model card. arXiv
+preprint arXiv:2508.10925, 2025.
+Patel, P., Choukse, E., Zhang, C., Goiri, I. n., Warrier, B.,
+Mahalingam, N., and Bianchini, R. Characterizing power
+management opportunities for llms in the cloud. ASPLOS,
+2024.
+
+Wu, R., Chung, J.-W., and Chowdhury, M. Kareus: Joint
+reduction of dynamic and static energy in large model
+training. arXiv preprint arXiv:2601.17654, 2026.
+10
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+Xie, E., Chen, J., Chen, J., Cai, H., Tang, H., Lin, Y., Zhang,
+Z., Li, M., Zhu, L., Lu, Y., and Han, S. SANA: Efficient high-resolution image synthesis with linear diffusion transformers. arXiv preprint arXiv:2410.10629,
+2024.
+Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B.,
+Yu, B., Gao, C., Huang, C., Lv, C., Zheng, C., Liu, D.,
+Zhou, F., Huang, F., Hu, F., Ge, H., Wei, H., Lin, H., Tang,
+J., Yang, J., Tu, J., Zhang, J., Yang, J., Yang, J., Zhou,
+J., Zhou, J., Lin, J., Dang, K., Bao, K., Yang, K., Yu, L.,
+Deng, L., Li, M., Xue, M., Li, M., Zhang, P., Wang, P.,
+Zhu, Q., Men, R., Gao, R., Liu, S., Luo, S., Li, T., Tang,
+T., Yin, W., Ren, X., Wang, X., Zhang, X., Ren, X., Fan,
+Y., Su, Y., Zhang, Y., Zhang, Y., Wan, Y., Liu, Y., Wang,
+Z., Cui, Z., Zhang, Z., Zhou, Z., and Qiu, Z. Qwen3
+technical report. arXiv preprint arXiv:2505.09388, 2025.
+Yang, Z., Teng, J., Zheng, W., Ding, M., Huang, S., Xu, J.,
+Yang, Y., Hong, W., Zhang, X., Feng, G., Yin, D., Yuxuan.Zhang, Wang, W., Cheng, Y., Xu, B., Gu, X., Dong,
+Y., and Tang, J. CogVideoX: Text-to-video diffusion
+models with an expert transformer. In ICLR.
+You, J., Chung, J.-W., and Chowdhury, M. Zeus: Understanding and optimizing GPU energy consumption of
+DNN training. NSDI, 2023.
+Zeus Team. Zeus: Deep learning energy measurement and optimization. https://github.com/
+ml-energy/zeus, 2023.
+Zhang, Y., Wu, J., Li, W., Li, B., MA, Z., Liu, Z., and Li, C.
+LLaVA-Video: Video instruction tuning with synthetic
+data. TMLR, 2025.
+
+11
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+10000
+-23%
+
+5000
+
+-15%
+
+2500
+
+-12%
+
+-18%
+
+Dev
+
+.2 iT 1 ixArt
+.5
+X.1
+an-D P
+A1
+FLU
+u
+N
+y
+A
+S
+Hun
+1.6B
+
+-8%
+0%
+
+300000
+200000
+100000
+0
+
+-4%
+
+-6%
+
+B
+B
+B
+oX 2
+oX 2 .1 14
+2.
+Vide ogVide Wan 2
+g
+Wan
+o
+C
+C
+B
+1 14
+
+Figure 11. B200 vs H100 energy comparison for Text to Video at a
+latency constraint of 500 s generation latency. Percentage of B200
+energy reduction is annotated.
+Qwen 3 8B (1x B200)
+Llama 3.1 70B Instruct (2x B200)
+
+Qwen 3 235B A22B Instruct (4x B200)
+Llama 3.1 405B Instruct (8x B200)
+
+101101
+
+17.517.5
+15.015.0
+12.512.5
+0
+0
+10 10
+10.010.0
+7.5 7.5
+5.0 5.0
+1 1
+10 10
+2.5 2.5
+0.0 0.0
+0 0 1000
+0 0 1000
+1000 2000
+2000 3000
+3000 4000
+4000
+1000 20002000 30003000 40004000
+
+Energy per Token (J)
+Energy per Token (J)
+
+0
+
+400000
+
+B200
+
+Tokens/s/W
+Tokens/s/W
+
+7500
+
+Energy per Video (J)
+
+H100
+
+Batch
+SizeSize
+Batch
+
+(a) Energy per token
+
+Batch
+SizeSize
+Batch
+
+(b) Throughput per watt
+
+Figure 12. Energy and throughput/watt for four models on B200
+with varying batch size. Note the log scale Y axis in (a).
+
+A. List of Tasks and Models
+Table 2 lists the benchmark tasks and their corresponding request datasets used in the measurement studies in Sections 3
+and 4, and Table 3 lists the models.
+
+B. B200 vs H100 for Text to Video
+Figure 11 shows the B200 vs H100 energy comparison
+for Text to Video diffusion models at a latency constraint
+of 500 s generation latency. The annotations indicate the
+energy reduction percentage of B200 relative to H100.
+
+C. Throughput per Watt
+Figure 12 shows energy per token and throughput per watt
+for four LLMs on B200 across batch sizes. As batch size
+increases, energy per token decreases (better efficiency) and
+throughput per watt increases (more work done per unit
+power). Since throughput per watt is the inverse of energy
+per work, optimizing one directly optimizes the other.
+
+12
+
+Where Do the Joules Go? Diagnosing Inference Energy Consumption
+
+Table 2. Benchmark tasks and their request datasets.
+
+Task
+
+Description
+
+Large Language Models (LLM)
+Problem Solving
+Graduate-level science questions requiring deep reasoning
+Text Conversation General conversational benchmark
+Code Completion Fill-in-the-middle code completion
+Multimodal Large Language Models (MLLM)
+Image Chat
+Multimodal image understanding and chat
+Video Chat
+Multimodal video understanding and chat
+Diffusion Models
+Text to Image
+Text to Video
+
+Generate images from text
+prompts
+Generate videos from text
+prompts
+
+Request Dataset
+GPQA Diamond (Rein et al., 2024)
+Arena Human Preference (LMArena, 2025a)
+Sourcegraph Context-Aware FIM (Sourcegraph, 2024)
+
+VisionArena Chat (LMArena, 2025b)
+LLaVA-Video-178K (Zhang et al., 2025)
+
+Open Image Preferences (Data is Better Together, 2024)
+EvalCrafter (Liu et al., 2024)
+
+Table 3. Models benchmarked for each task. Models are BF16 unless noted as FP8.
+Task
+
+Models
+
+Large Language Models (LLM)
+Problem Solving
+Qwen 3 8B, 14B, 32B, 30B A3B Thinking, 235B A22B Thinking, 235B A22B Thinking FP8 (Yang et al.,
+2025); DeepSeek R1 (DeepSeek-AI, 2025), V3.1 (DeepSeek-AI, 2025); NVIDIA Nemotron Nano 9B V2, 12B
+V2 (NVIDIA, 2025a); GPT OSS 20B, 120B (OpenAI, 2025)
+Text Conversation
+
+Qwen 3 8B, 14B, 32B, 30B A3B Instruct, 235B A22B Instruct, 235B A22B Instruct FP8 (Yang et al.,
+2025); Gemma 3 12B, 27B (Google Gemma Team, 2025); Llama 3.1 8B, 70B, 405B, 405B FP8, Llama
+3.3 70B (AI@Meta, 2024); Llama 4 Scout 17B 16E, Maverick 17B 128E FP8 (AI@Meta, 2025); DeepSeek
+V3.1 (DeepSeek-AI, 2025); NVIDIA Nemotron Nano 9B V2, 12B V2 (NVIDIA, 2025a)
+
+Code Completion
+
+Qwen 3 Coder 30B A3B, 480B A35B, 480B A35B FP8 (Yang et al., 2025)
+
+Multimodal Large Language Models (MLLM)
+Image Chat
+Qwen 3 VL 8B, 32B, 30B A3B, 235B A22B, 235B A22B FP8, Qwen 3 Omni 30B A3B (Qwen Team, 2025a);
+Gemma 3 12B, 27B (Google Gemma Team, 2025); Llama 4 Scout 17B 16E, Maverick 17B 128E FP8 (AI@Meta,
+2025); NVIDIA Nemotron Nano 12B V2 VL (NVIDIA, 2025b)
+Video Chat
+Diffusion Models
+Text to Image
+Text to Video
+
+Qwen 3 VL 8B, 32B, 30B A3B, 235B A22B, 235B A22B FP8 (Qwen Team, 2025b), Qwen 3 Omni 30B
+A3B (Qwen Team, 2025a)
+Stable Diffusion 3.5 Medium, Large (Esser et al., 2024); FLUX.1 Dev (Black Forest Labs, 2024); PixArt-Σ (Chen
+et al., 2024); Hunyuan-DiT 1.2 (Tencent-Hunyuan, 2024); SANA 1.5 1.6B, 4.8B (Xie et al., 2024)
+CogVideoX 2B, 1.5 5B (Yang et al.); Wan 2.1 1.3B, 14B (Alibaba Wan Team, 2025); HunyuanVideo (Kong
+et al., 2024)
+
+13
+
+

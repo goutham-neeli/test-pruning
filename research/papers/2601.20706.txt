@@ -1,0 +1,1989 @@
+NPU Design for Diffusion Language Model Inference
+Binglei Lou∗
+
+Haoran Wu†
+
+Kevin Lau∗
+
+Jianyi Cheng§
+
+Gregor MacDonald∗
+
+Rika Antonova†
+
+Jiayi Nie†
+
+Robert Mullins†
+
+Yao Lai†
+
+Can Xiao∗
+
+Xuan Guo∗
+
+Aaron Zhao∗
+
+∗ Imperial College London, § University of Edinburgh, † University of Cambridge
+
+arXiv:2601.20706v2 [cs.AR] 23 Apr 2026
+
+Abstract
+Diffusion-based LLMs (dLLMs) fundamentally depart from traditional autoregressive (AR) LLM inference: they leverage bidirectional attention, block-wise KV cache refreshing, cross-step reuse,
+and a non-GEMM-centric sampling phase. These characteristics
+make current dLLMs incompatible with most existing NPUs, as their
+inference patterns, in particular the reduction-heavy, top-𝑘-driven
+sampling stage, demand new ISA and memory hierarchy support
+beyond that of AR accelerators. In addition, the blocked diffusion
+KV cache breaks from the append-only paradigm assumed by AR
+NPUs, and conventional AR-derived KV quantization schemes were
+designed for static activation distributions and do not account for
+the step-wise distribution shifts introduced by iterative block-wise
+refinement in dLLMs.
+In this paper, we introduce the first NPU accelerator specifically
+designed for dLLMs. It delivers: a dLLM-oriented ISA and compiler;
+a hardware-optimized execution model for both the transformer
+inference and diffusion sampling used in dLLMs; a novel BlockAdaptive Online Smoothing (BAOS) for quantizing KV cache in
+dLLMs; and a complete RTL implementation synthesized in 7nm.
+To evaluate and validate our design, we introduce a tri-path simulation framework that comprises analytical, cycle-accurate, and
+accuracy simulators, together with cross-validations against physical hardware. The full NPU stack, including ISA, simulation tools,
+and quantization software, will be open-sourced upon acceptance.
+
+Figure 1: Latency breakdown (model and sampling) of LLaDA8B-Instruct and LLaDA-MoE-7B-A1B on an NVIDIA A6000
+GPU under the reference software configuration, profiled
+across batch sizes 1–32, denoising steps 1–32, generation
+lengths 64–1024, and block sizes 8–64 (dInfer framework [15]
+with optimized vLLM backends). The sampling stage reaches
+up to 71% of end-to-end latency under MoE and dual KVcache configurations.
+
+Among these mismatches, the sampling stage represents a nontrivial and previously unaddressed hardware bottleneck. Profiling
+representative dLLM workloads on GPU under the reference software configuration (FP64 sampling precision [16]) shows that sampling accounts for up to 71% of end-to-end inference latency (Fig. 1).
+NPU deployment makes reduced-precision sampling a necessity
+rather than an option. We benchmark FP64→BF16→MXFP8 across
+LLaDA-series models [16, 24] (Section 6.1): MXFP8 preserves generation quality, and the sampling percentage drops to under 10% of
+end-to-end latency. Beyond precision, the computational structure
+of sampling has no AR analogue. Unmasking each token requires a
+diffusion denoising that demands fused max-with-index, streaming
+top-𝑘, and integer masked token updates that do not exist in standard ISAs. The three data types produced at each step (logit vectors,
+FP confidence scalars, integer token indices) further require physical isolation in on-chip memory domains to avoid address-decoder
+contention.
+KV cache quantization is another challenge. AR-derived methods such as Hadamard-based rotation [3] and per-channel smoothing [4] were designed under the assumption that KV activation
+distributions remain stable across decode steps, which does not
+hold for dLLMs: multi-step block-wise refinement progressively
+unmasks tokens and shifts channel-wise outlier statistics across
+denoising steps. At the same time, Fast-dLLM-style block decoding [23, 24] introduces a natural calibration opportunity through its
+per-block warm-step recomputation. No prior method exploits this
+
+Keywords
+Diffusion language model, NPU, Quantization, Simulator
+
+1
+
+Introduction
+
+A decade of hardware innovation for autoregressive (AR) large
+language models has produced a broad ecosystem of AI accelerators,
+optimized across both the compute-bound prefill phase and the
+memory-bandwidth-bound decode phase (e.g., the NVIDIA Vera
+Rubin platform [17]). Yet diffusion-based LLMs (dLLMs) [16, 27, 28]
+have recently demonstrated competitive generation quality with a
+fundamentally different computational structure, and no dedicated
+hardware accelerator for dLLM inference exists. AR accelerators [1,
+7, 9, 19], whether optimized for prefill, decode, or disaggregated
+across both, share architectural assumptions that dLLMs collectively
+violate: append-only KV caching, a single-pass transformer with
+no iterative denoising, and GEMM-centric compute throughout.
+In dLLMs, every diffusion step is a full-sequence prefill-like pass;
+the KV cache undergoes block-wise refresh and cross-step reuse
+rather than monotonic growth; and the sampling stage is reductionheavy with no AR analogue. Adapting existing AR accelerators is
+therefore not a straightforward extension: the memory hierarchy,
+instruction set, KV cache management, and quantization pipeline
+must all be reconsidered.
+1
+
+dLLM-specific structure, leaving dLLM KV quantization without
+an effective hardware-deployable solution.
+We present DART, the first configurable NPU hardware platform for dLLM inference (Fig. 2). DART provides a parameterizable
+design covering the full dLLM execution stack: the transformer forward pass, diffusion sampling, and block-wise KV caching, targeting
+both dense and MoE dLLM variants. A tri-path simulation framework comprising analytical, cycle-accurate, and accuracy simulators, cross-validated against AMD HBM2e physical measurements
+and Verilator RTL simulation, enables design-space exploration and
+architecture validation across hardware configurations.
+DART makes three contributions:
+(1) The first configurable hardware platform for dLLM
+inference. DART comprises a systolic Transformer Engine
+with bidirectional FlashAttention support, a Vector-Scalar
+Sampling Engine, a unified dLLM-aware ISA, and a PyTorchto-ISA compiler. The platform is validated through a tripath simulation framework (analytical, transaction-level
+cycle-accurate, and accuracy simulators), cross-validated
+against AMD HBM2e and Verilator RTL simulation, and
+synthesized at 7nm (OpenROAD ASAP7 [5]), providing
+area and power reference points.
+(2) A hardware-friendly diffusion sampling engine. Softmax are replaced with Stable-Max decomposition and top-𝑘
+selection are mapped into ISA primitives with phased reuse
+across a decoupled three-domain memory hierarchy (Vector/FP/Int SRAM), eliminating the mismatch between sampling workloads and GEMM-centric systems. A precision
+benchmark from FP64 to MXFP8 establishes that low precision preserves generation quality while reducing sampling
+to under 10% of end-to-end latency.
+(3) A novel dLLM-specific KV quantization with
+block-adaptive online smoothing (BAOS), it uses the
+warm-step recomputation of block-wise decoding as a
+zero-overhead calibration point, addressing channel-wise
+outliers whose statistics shift across denoising steps and
+enabling accurate MX-format KV quantization without
+offline calibration data.
+Using DART, we characterize the hardware behavior of the transformer forward pass and diffusion sampling stages, and sweep parameters in the design search space. DART achieves up to ×4.91
+and ×2.06 TPS speedup over NVIDIA A6000 and H100 GPU, respectively, while delivering up to ×23.3 energy efficiency (tok/J)
+over A6000 and ×15.5 over H100. We find that BAOS is necessary
+to enable stable 4-bit KV cache quantization. With BAOS, a fully
+quantized configuration using 4-bit weights (MXINT4) and 8-bit activations (MXINT8) maintains accuracy on LLaDA-8B, matching or
+slightly exceeding the BF16 baseline (up to +1.1 percentage points
+on GSM8K).
+
+Hardware
+configuration
+
+Model+Workload
+configuration
+
+Compiler
+with ISA
+
+hardware
+param.
+
+Assembly
+Code
+
+System Verilog Code
+RTL
+Simulation
+
+Hardware Flow
+
+MX-format
+Accuray
+Simulator
+
+Memory
+
+Compilation Flow
+weight
+kv cache
+activation
+sampling
+
+Synopsis
+7nm, 1GHZ
+
+Transformers
+Diffusion Sampling
+
+Transactional Simulator
+
+Area model
+Power model
+Timing model
+Analytical
+Simulator
+
+Figure 2: Overview of the Dart NPU for dLLM Inference.
+
+Stage 1: Transformer forward pass. At each diffusion step 𝑡,
+tot is processed by
+the full partially-masked sequence 𝑥 (𝑡 ) ∈ R𝐵×𝐿
+Perf(TPS,
+TTFT, Power)
+a standard transformer, producing vocabulary-wide logits Z (𝑡 ) ∈
+R𝐵×𝐿tot ×𝑉 , where 𝐵 is batch size, 𝐿tot total sequence length, and 𝑉 vocabulary size (up to 160k in recent models). This stage is composed
+of GEMM-intensive attention and FFN layers and maps naturally
+onto systolic-array hardware.
+A key structural difference from AR models is that dLLMs use
+bidirectional attention: every position attends to every other position without a causal mask, producing a dense 𝐿tot × 𝐿tot attention
+matrix with no triangular sparsity to exploit. Consequently, every
+token’s KV state may be invalidated when masked positions are
+updated between diffusion steps, creating a fundamentally different
+memory access pattern from AR decoding.
+Stage 2: Diffusion sampling. The logits are converted to perposition probability distributions:
+
+
+p𝑖(𝑡 ) = softmax z𝑖(𝑡 ) , z𝑖(𝑡 ) ∈ R𝑉 .
+(1)
+A scalar confidence score max p𝑖(𝑡 ) is computed per masked position;
+the top-𝑘 positions with the highest confidence are unmasked and
+their predicted tokens committed. This stage involves vocabularywide reductions, rank-based sorting, and masked writes, operations
+with no analogue in AR decoding.
+
+2.2
+
+2 Background
+2.1 The dLLM Inference Pipeline
+
+Blocked Diffusion and KV Caching
+
+Block Diffusion [2] first proposed partitioning the full generation
+sequence into blocks {𝑏 1, 𝑏 2, . . . , 𝑏 𝑁𝐵 }, each of length 𝐿 (𝐿tot = 𝐿 ×
+𝑁𝐵 ), where 𝑁𝐵 denotes the number of blocks. Generation proceeds
+autoregressively across blocks while diffusion denoising operates in
+parallel within each block over 𝑇 refinement steps. At each diffusion
+(𝑡 )
+step, only the active subtensor Zactive
+∈ R𝐵×𝐿×𝑉 is processed. In
+this original formulation, no KV cache is used: the full KV states for
+
+Diffusion LLMs such as LLaDA [16] and DREAM [27] generate text
+through iterative masked denoising rather than autoregressive decoding. The inference pipeline alternates between two structurally
+distinct stages across 𝑇 diffusion steps, as illustrated in Fig. 3.
+2
+
+NPU Design for Diffusion Language Model Inference
+<mask>
+
+is
+
+<mask> <mask> <mask>
+
+.
+
+Transformer Engine for GEMM-centric operations and a VectorScalar Engine for activation operations and non-GEMM sampling
+primitives, coordinated by an instruction decoder.
+
+Token Refinement
+Masked index update
+
+step 𝒕 + 𝟏
+
+0.04
+
+0.1
+
+0.003
+
+0.01
+
+0.02
+
+0.3
+
+Confidence Score
+Top-K selection
+
+Diffusion Transformer
+
+3.1
+
+Vocabulary-wide
+logit processing
+
+The DART Transformer Engine handles the GEMM-intensive forward pass of each dLLM diffusion step. It comprises three coordinated compute units (a Matrix Unit, a Vector Unit, and a Scalar
+Unit) and four on-chip SRAM banks. The Vector SRAM serves as
+a scratchpad for activations and intermediate results; the Matrix
+SRAM is dedicated to weights and KV tensors, with support for
+both transposed and non-transposed access patterns.
+
+Masked Token
+
+step 𝒕
+
+Gen Token
+
+<mask> <mask> <mask> <mask> <mask> <mask>
+
+Figure 3: The dLLM inference pipeline. At each diffusion
+step, the transformer forward pass produces logits for all
+token positions; the sampling stage selects and commits the
+top-𝑘 most confident tokens, progressively unmasking the
+sequence over 𝑇 steps.
+
+3.1.1 Asymmetric Data Path. To balance precision and efficiency,
+DART adopts an asymmetric precision policy across its memory
+and compute hierarchy. Activations are stored in the Vector SRAM
+in brain floating point (BF16). At the systolic array input boundary,
+BF16 activations are dynamically quantized to microscaling (MX)
+data format [20], producing per-block scale factors 𝑠𝑎 ; weights are
+loaded from Matrix SRAM in MX-format with precomputed perblock scales 𝑠 𝑤 . Inside each PE, each MX format product is first
+aligned to a common fixed-point domain by an arithmetic shift
+of 𝑠𝑎 + 𝑠 𝑤 (log-domain combination of the two block scales), and
+the shifted products are then accumulated into an INT32 register;
+the final INT32 value is cast to BF16 before being written back to
+the Vector SRAM. Weights and KV tensors are stored in HBM in
+the MX format (4/8-bit MXFP/MXINT) and loaded into the Matrix
+SRAM. Before writing newly computed KV vectors to the HBM
+cache, DART optionally applies Block-Adaptive Online Smoothing
+(Section 4.4) to suppress diffusion-specific channel-wise outliers
+prior to MX quantization with a calibration-free approach suited
+to block-wise diffusion decoding.
+
+all positions are recomputed from scratch at every diffusion step,
+making the transformer forward pass the dominant cost.
+Fast-dLLM [24] subsequently introduced KV caching into the
+blocked diffusion paradigm; we use Fast-dLLM as a representative
+example throughout this work. Both strategies begin with a warm
+step that processes the full sequence (prompt, decoded prefix 𝑠 <𝑛 ,
+active block 𝑏𝑛 , and masked suffix 𝑠 >𝑛 ) and caches KV for all positions. The two strategies differ in what is retained afterwards, as
+illustrated in Fig. 4.
+Prefix-cache truncates the cache to the prefix only after the
+warm step. Each refinement step reprocesses the sequence from the
+active block onward (𝑥 (𝑡 ) [𝑠𝑛 :]), temporarily recomputing activeblock and suffix KV without caching them. This retains full context
+freshness at the cost of per-step active-block and suffix recomputation.
+Dual-cache retains the full warm-step KV cache. Refinement
+steps process only the active block and replace its KV in-place each
+step, while suffix KV remains frozen from the warm step. This
+eliminates suffix recomputation but introduces a staleness gap that
+grows as active-block tokens are progressively unmasked.
+The progression from no caching (Block Diffusion [2]) to prefixcache to dual-cache represents increasing approximation with correspondingly higher throughput, each creating distinct memory
+access patterns with no analogue in AR decoding’s append-only KV
+buffer. As we show in Section 4.4, the warm step, shared by both
+caching modes, also provides a natural online calibration point for
+quantization-aware KV compression.
+
+3
+
+Transformer Engine
+
+3.1.2 Systolic Array. Unlike AR decode, where each generation
+step produces a single new token per sequence (𝑀=𝐵×1), every
+dLLM diffusion step processes the full token sequence. As shown
+in Fig. 4, this occurs in two distinct phases per generation block: a
+warm step that recomputes the KV cache over the entire context,
+and refinement steps that operate on the active block alone. For a
+representative workload of 𝐵=16 sequences with block size 𝐿=32
+and total context length 𝐿tot =256, this gives 𝑀warm =16×256=4096
+and 𝑀refine =16×32=512; the reduction dimension 𝐾 is the model
+hidden size, e.g. 𝐾=4096 for LLaDA-8B. Both 𝑀 values are far larger
+than in AR decode (𝑀=16).
+This shapes the DART Matrix Unit design. Figure 6 illustrates
+the systolic array structure and the PE internal datapath. Each
+sub-array is a square BLEN×BLEN PE grid operating under outputstationary dataflow: partial sums remain stationary while operands
+stream in. Along the 𝐾 direction, MLEN/BLEN sub-arrays are tiled
+side-by-side and fed a MLEN-wide slice of activation and weight in
+parallel; a result adder tree sums the partial sums via a single M_SUM
+instruction. The full Matrix Unit replicates this structure as a grid,
+tiling rows and columns in steps of BLEN.
+Full PE utilization therefore requires BLEN ≤ 𝐵×𝐿; the warm
+step’s larger 𝑀 is covered by additional tiles and imposes no tighter
+constraint. MLEN is sized for the 𝐾 dimension of projection GEMMs
+(𝐾 = hidden size). Since head dimension 𝐷 ≪ hidden size, HLEN
+
+DART Hardware Execution Model
+
+DART is a configurable hardware platform for dLLM inference,
+covering the full execution pipeline: the GEMM-intensive transformer forward pass and the non-GEMM diffusion sampling stage.
+Figure 5 gives an overview of the architecture. The system adopts
+a multi-domain storage hierarchy to handle heterogeneous data
+types across the two stages: large-scale tensors (weights, KV cache,
+logits) reside in HBM using the low precision format; on-chip storage is partitioned into Vector SRAM, FP SRAM, and Int SRAM,
+each serving a distinct data path. The execution core comprises a
+3
+
+K
+
+(K-c)/f
+
+Ks
+
+quantize
+de-quantize
+
+{factor, center}
+
+KV Cache
+MX-format
+4/6/8
+
+Figure 4: KV cache strategies in Fast-dLLM [24]. Both modes begin with a warm step that cachesQ KV. (a) Prefix-cache truncates
+Q·K
+Q
+Q·f
+the cache to prefix-only after the warm step and recomputes active block and suffix KV at every refinement step (access range
+𝑥 [𝑠𝑛 :]), retaining full context freshness. (b) Dual-cache retains the full warm-step cache; refinement steps input only the active
+quantizer
+block (access range 𝑥 [𝑠𝑛 :𝑒𝑛 )) and replace its KV in-place each step. The suffix KV participates in attention but remains frozen
+from the warm step, introducing staleness that grows as active block tokens are progressively unmasked.
+
+Matrix SRAM
+
+Vector SRAM
+quantizer
+
+Reduction Unit
+
+Elementwise Unit
+
+Scalar buf
+
+Fwd Hadamard +
+Vector buf
+
+FP Unit
+
+Int Unit
+
++-×÷ (fp)
+exp(x), 1/x, √x
+
+token, addr calc
+
+FP register fp{1,2..}
+
++-×÷ (int)
+
+Int register gp{1,2..}
+
+Stored
+as FP
+
+scale(a)
+
+element(a)
+
+×
+
++
+
+to next
+PE
+
+arithmetic
+Shifter
+INT32
+Accum.
+to next
+PE
+
+Figure 6: DART Systolic Array and PE Overview.
+arithmetic
+
+Shifter Pass (one diffusion step
+Algorithm 1 DART Transformer Forward
+𝑡)
+
+Require: model, 𝑥 ∈ R𝐵×𝐿 , KV _cache, 𝑁𝐿
+1: for ℓ = 1 to 𝑁𝐿 do
+QKV projections MXINT8 act. × MXINT4 weights → INT32 → BF16 (see
+2:
+§3.1)
+(ℓ )
+(ℓ )
+(ℓ )
+3:
+𝑄, 𝐾, 𝑉 ← M_GEMM (𝑥, 𝑊𝑄 , 𝑊𝐾 , 𝑊𝑉 )
+4:
+KV cache update
+BAOS qantization → HBM (block refresh)
+ˆ 𝑉ˆ ← BAOS (𝐾, 𝑉 ) ; H_STORE (KV _cache[ℓ ] )
+5:
+𝐾,
+6:
+Attention
+Bidirectional FlashAttention (no causal mask)
+7:
+𝐴 ← FlashAttn (𝑄, KV _cache[ℓ ] )
+(ℓ )
+8:
+𝑥 ← LayerNorm (𝑥 + M_GEMM (𝐴, 𝑊𝑂 ) )
+9:
+FFN
+Dense or MoE gating
+(ℓ )
+10:
+𝑥 ← LayerNorm (𝑥 + FFN (𝑥, 𝑊FF ) )
+11: end for
+12: Z (𝑡 ) ← M_GEMM (𝑥, 𝑊lm ) ∈ R𝐵×𝐿×𝑉 ; H_STORE (Z (𝑡 ) )
+13: return Z (𝑡 )
+
+quantizer
+
+To Vector
+
+Data in
+↓
+
+VLEN
+
+dequantizer
+
+Broadcast
+
+dequantizer
+
+HOST
+
+Vector Machine
+
++
+
+Data in
+↓
+
+Adder tree
+Buf(Y)
+
+BLEN
+
+Buf(X)
+
+Systolic Array
+
+Scalar
+Machine
+
+Data in
+↓
+
+Stored
+as MX
+
+MLEN
+
+VLEN
+
+T
+
+s
+
+partial sum
+feedback
+
+Buf(W)-weight
+
+HBM (off-chip memory)
+
+Matrix
+Machine
+
+Data in
+↓
+
+DART
+
+Instruction + decoder
+
+s
+
+scale(b) element(b)
+
+s
+
+FP SRAM
+Int SRAM
+Output Token
+
+Figure 5: DART NPU Architecture Overview.
+
+= MLEN/𝐷 attention heads are batched per call to fully utilize the
+MLEN-wide 𝐾 slice during attention computation. VLEN sets the lane
+width for elementwise and reduction operations in the Vector-Scalar
+Engine.
+
+elementwise and reduction operations, scalar FP primitives (e.g.,
+softmax, layer norm, SiLU/GELU), and memory prefetch instructions. The ISA supports MHA, GQA, and MoE gating, covering
+the full range of dLLM transformer variants. The final transformer
+layer produces the logits tensor Z (𝑡 ) ∈ R𝐵×𝐿×𝑉 , written to HBM
+and subsequently streamed into the Vector SRAM by the sampling
+pipeline described in Section 3.2.
+
+3.1.3 Memory System and ISA. All MX-format tensors stored in
+HBM have their scale factors and data blocks laid out contiguously per tensor to preserve memory alignment. Hardware prefetch
+engines integrated into both SRAMs enable background HBM-toSRAM transfers, overlapping data movement with matrix and vector
+computations to sustain high bandwidth utilization.
+The Transformer Engine is controlled by the DART ISA (Table 1), which covers matrix operations (e.g., M_GEMM, M_SUM), vector
+
+3.2
+
+Diffusion Sampling Engine
+
+3.2.1 Hardware-Friendly Sampling Execution. The sampling stage
+computes, per masked position, a confidence score over the full
+4
+
+NPU Design for Diffusion Language Model Inference
+
+Table 1: DART ISA overview.
+Class / Instruction Description
+Transformer instructions
+Matrix (M)
+GEMM and GEMV operations, with or without matrix transposition
+Vector (V)
+Element-wise and reduction operations, rotation for quantization
+Scalar (S)
+Scalar INT and FP arithmetic (softmax, layer
+norm, SiLU/GELU)
+HBM (H)
+Data transfers between HBM and the Matrix/Vector SRAMs
+Control (C)
+Operation settings: HBM address, nestedloop configuration, branching
+Sampling critical instructions
+V_RED_MAX_IDX
+Vector reduction: finds maximum value and
+index in a single pass
+S_ST_FP
+Store scalar FP value from FP register to FP
+SRAM
+S_ST_INT
+Store scalar integer value from GP register
+to Int SRAM
+S_MAP_V_FP
+Transfer 𝐿 FP-format scalars from FP SRAM
+to Vector SRAM
+V_TOPK_MASK
+Streaming top-𝑘 sort; produces a vectorized
+boolean transfer mask
+V_SELECT_INT
+Masked element-wise select on Int SRAM;
+equivalent to torch.where()
+
+Algorithm 2 DART Hardware-Aware Intra-Block Sampling
+Require: model, 𝑝𝑟𝑜𝑚𝑝𝑡 , 𝑇 , 𝐵, 𝐿, 𝑉 , 𝑉chunk , 𝑉 𝐿𝐸𝑁
+1: 𝑅 ← ⌈𝑉 /𝑉chunk ⌉
+number of vocabulary chunks
+2: 𝑥 ∈ R𝐵×𝐿 ← blocked[𝑝𝑟𝑜𝑚𝑝𝑡, mask_id ]
+3: 𝑘 ∈ R𝐵 ← get_num_transfer_tokens(𝑇 )
+4: for 𝑡 = 1 to 𝑇 do
+5:
+Z (𝑡 ) ∈ R𝐵×𝐿×𝑉 ← Alg. 1(𝑥 )
+Transformer forward pass
+6:
+𝑚_𝑖𝑑𝑥 ∈ R𝐵×𝐿 ← (𝑥 == mask_id )
+7:
+for 𝑏 = 1 to 𝐵 do
+8:
+for 𝑙 = 1 to 𝐿 do
+9:
+Phase ❶
+HBM → Vector → Scalar
+10:
+for 𝑟 = 1 to 𝑅 do
+11:
+Preload 𝑉chunk from HBM to Vector SRAM
+12:
+for 𝑖 = 1 to (𝑉chunk /𝑉 𝐿𝐸𝑁 ) do
+13:
+𝑥 0 _p_scalar ← Stable-Max(Z (𝑡 ) )
+14:
+𝑥 0 _scalar ← V_RED_MAX_IDX(Z (𝑡 ) )
+15:
+end for
+16:
+end for
+17:
+Phase ❷
+Scalar write-back
+18:
+SRAM FP [𝑙 ] ← 𝑥 0 _p_scalar via S_ST_FP
+19:
+SRAM Int [𝑙 ] ← 𝑥 0 _scalar via S_ST_INT
+20:
+end for
+21:
+Phase ❸
+Scalar (FP) → Vector → Scalar (Int)
+22:
+𝑥 0 _p ← S_MAP_V_FP(SRAM FP [1:𝐿] )
+23:
+transfer_idx ← V_TOPK_MASK(𝑥 0 _p, 𝑚_𝑖𝑑𝑥, 𝑘 )
+24:
+Phase ❹
+Integer masked update
+25:
+𝑥 0 ← SRAM Int [1:𝐿]
+26:
+𝑥 0 ← V_SELECT_INT(𝑚_𝑖𝑑𝑥, 𝑥 0 , 𝑥 )
+27:
+𝑥 ← V_SELECT_INT(transfer_idx, 𝑥, 𝑥 0 )
+28:
+end for
+29: end for
+30: return 𝑥
+
+#
+6
+16
+19
+3
+8
+
+—
+—
+—
+—
+—
+—
+
+vocabulary logit vector z ∈ R𝑉 and selects the top-𝑘 highestconfidence tokens. The standard approach computes the full softmax probability vector and indexes it at the argmax position:
+𝑖 ∗ = arg max 𝑧𝑖 ,
+𝑖
+
+𝑒 𝑧𝑖 ∗
+𝑥 0 _p = Í 𝑧 𝑗 .
+𝑗𝑒
+
+𝑉chunk controls tiling granularity: 𝑉chunk < 𝑉 enables edge-device operation with
+minimal SRAM; 𝑉chunk = 𝑉 maximizes data reuse on resource-rich platforms.
+
+(2)
+the 𝐿 scalar confidence values are reconstructed into a dense vector via S_MAP_V_FP; a streaming insertion-based Top-𝑘 comparator (V_TOPK_MASK, 𝑂 (𝑘) area) produces a boolean transfer mask.
+Phase 4 (Integer masked update): the Int Unit performs masked
+selection over Int SRAM token indices via V_SELECT_INT, committing the top-𝑘 tokens to the output sequence. Algorithm 2 shows
+the complete hardware-aware intra-block sampling flow.
+
+This requires materializing the full probability vector in SRAM
+before the confidence value can be extracted. DART instead applies
+the Stable-Max reformulation. Letting 𝑚 = max𝑖 𝑧𝑖 , the confidence
+simplifies to:
+𝑒 𝑧𝑖 ∗ −𝑚
+1
+𝑥 0 _p = Í 𝑧 𝑗 −𝑚 = Í 𝑧 𝑗 −𝑚 ,
+(3)
+𝑒
+𝑒
+𝑗
+𝑗
+since 𝑧𝑖 ∗ = 𝑚 by definition, making the numerator 𝑒 0 = 1. This
+decomposes into four sequential primitives that each map to a dedicated hardware unit: (1) V_RED_MAX_IDX computes 𝑚 and 𝑖 ∗ in one
+pass; (2) V_EXP_V computes 𝑒 𝑧𝑖 −𝑚 in-place, overwriting the logit
+buffer and eliminating a separate probability buffer; (3) V_RED_SUM
+Í
+accumulates 𝑗 𝑒 𝑧 𝑗 −𝑚 ; and (4) S_RECIP takes the reciprocal to yield
+𝑥 0 _p. No global synchronization is required between passes.
+The full flow executes in four hardware-visible phases coordinated by the sampling ISA extensions (Table 1). Phase 1(HBM
+→ Vector → Scalar): logit chunks are streamed from HBM into
+Vector SRAM via H_PREFETCH_V; Stable-Max and V_RED_MAX_IDX
+compute per-position confidence scalars and argmax indices in
+a single pass. Phase 2 (Scalar write-back): confidence values and
+token indices are written to FP SRAM and Int SRAM, respectively,
+via S_ST_FP/S_ST_INT, decoupling the two scalar domains and preventing alignment conflicts. Phase 3 (Scalar → Vector → Scalar):
+
+3.2.2 Decoupled Mixed-Precision Memory Hierarchy. To prevent
+address-decoder contention and control-path interference between
+the transformer and sampling stages, DART decouples on-chip
+storage into three physically isolated domains:
+Vector SRAM serves as the primary high-throughput data path.
+During transformer execution, it holds tiled activation; during sampling, it buffers logit chunks streamed from HBM and intermediate
+exp_shifted values computed in-place. Its footprint is governed by:
+(
+3 · 𝐵 · 𝐿 + 𝑉chunk,
+𝑉chunk < 𝑉
+Vector elements =
+(4)
+3 · 𝐵 · 𝐿 + 𝑉 · 𝐿 · 𝑅, otherwise
+FP SRAM stores per-position scalar confidence values (𝐿 entries
+of BF16) and intermediate FP scalars from transcendental computations. It interfaces with the FP Unit through a dedicated register
+5
+
+4
+
+2.5
+
+SRAM (bytes)
+
+0.0
+INT SRAM
+Vec SRAM
+
+10k
+
+16
+
+Batch size (B)
+
+32
+
+10
+
+4
+
+Latency (ms)
+
+0
+10k
+5k
+0
+
+3
+
+INT SRAM
+Vec SRAM
+
+FP SRAM
+
+10
+
+INT SRAM
+Vec SRAM
+
+5k
+0
+
+24 8
+
+80 (d)
+
+FP SRAM
+
+16
+
+32
+
+40
+
+Latency (vlen=64)
+Latency (vlen=128) 8
+BW (vlen=64)
+BW (vlen=128)
+6
+
+20
+
+4
+
+60
+
+0
+
+50k
+
+large Vector SRAM capacities are not required to achieve near-peak
+efficiency, which is favorable for edge-oriented deployments.
+The bottom inset of each sub-figure reports the on-chip SRAM
+footprint (in bytes) for the 𝑉 𝐿𝐸𝑁 = 64 configuration. The SRAM
+cost is evaluated as the number of elements determined by Eq. 4–
+Eq. 6, multiplied by their respective byte widths. For the vector
+SRAM, 𝑉chunk < 𝑉 corresponds to the edge mode, whereas in performance mode, one can preload 𝑉 · 𝐿 · 𝑅 elements from HBM into
+SRAM with 𝑅 < 𝐵 and 𝑅 divisible by 𝐵. We report SRAM usage only
+for 𝑉 𝐿𝐸𝑁 = 64 because the Int SRAM and Vector SRAM footprints
+are invariant to 𝑉 𝐿𝐸𝑁 , and the FP SRAM differs only by a small
+additive term proportional to 𝑉 𝐿𝐸𝑁 . Under the proposed primitive design and across all parameter sweeps in the edge scenario,
+the on-chip SRAM footprint is dominated by the batch size 𝐵 and
+𝑉𝑐ℎ𝑢𝑛𝑘 ; varying 𝑇 , 𝑉 , or 𝑉 𝐿𝐸𝑁 does not materially affect the overall
+requirement.
+
+4
+
+5
+
+Diffusion steps (T)
+
+20
+
+(c)
+
+Latency (vlen=64)
+Latency (vlen=128)
+6
+BW (vlen=64)
+BW (vlen=128)
+
+15
+
+0
+10k
+
+7
+Latency (vlen=64)
+Latency (vlen=128) 6
+BW (vlen=64)
+BW (vlen=128)
+5
+
+30
+
+SRAM (bytes)
+
+24 8
+
+FP SRAM
+
+HBM Bandwidth (GB/s)
+
+5.0
+
+20 (b)
+
+HBM Bandwidth (GB/s)
+
+7.5
+
+0
+
+Bandwidth (GB/s)
+SRAM (bytes) HBM Latency
+(ms)
+
+Latency (vlen=64)
+Latency (vlen=128)
+6
+BW (vlen=64)
+BW (vlen=128)
+
+Bandwidth (GB/s)
+SRAM (bytes) HBM Latency
+(ms)
+
+Latency (ms)
+
+10.0 (a)
+
+2
+
+INT SRAM
+Vec SRAM
+
+4 Simulation Framework and KV Quantization
+4.1 Analytical Simulator
+
+FP SRAM
+
+25k
+
+0 20k 40k 60k 80k 100k120k
+
+Vocabulary size (V)
+
+0
+
+The analytical simulator provides closed-form latency, power, and
+energy estimates for rapid design-space exploration across hardware configurations (BLEN, MLEN, VLEN, HLEN, SRAM capacity, HBM)
+and workload parameters (model architecture, inference paradigm,
+prompt/generation length, denoising steps, block size).
+Each ISA instruction maps to a pipelined cycle count from a
+hardware-derived latency library. 𝑇cmp is the compute-bound cost
+under infinite memory bandwidth. The memory cost, 𝑇mem , is derived from the effective bandwidth of two physically independent
+SRAM paths: Matrix SRAM (weights, KV) and Vector SRAM (activations), each bounded by the on-chip port bandwidth and the off-chip
+HBM specification (stack count and per-stack bandwidth). With
+the two paths being accessed concurrently, per-operation latency
+applies a roofline model, 𝑇op = max(𝑇cmp, 𝑇mem ), at the instruction
+granularity across all dLLM operators.
+For block-diffusion paradigms, the simulator switches memory
+strategy per phase: the warm step uses strategy: (𝑀 = 𝐵×𝐿tot ,
+weights streamed) and each refinement step uses strategy:
+(𝑀 = 𝐵×𝐿, KV resident in SRAM), with per-block latency
+𝑇block = 𝑇warm (𝐿tot ) + (steps−1) · 𝑇refine (𝐿). The sampling stage
+models diffusion denoising over Z ∈ R𝐵×𝐿×𝑉 , each applying the
+same roofline; when the logit footprint exceeds Vector SRAM,
+bandwidth degrades to min(𝐵𝑊HBM, 𝐵𝑊VSRAM ).
+Power and area are estimated from parametric models calibrated
+against DART RTL post-synthesis results at the Synopsis DC tool
+with a library of 7 nm/1 GHz (ASAP7 [5]).
+
+0 5k 10k 15k 20k 25k 30k
+
+Chunk size (Vchunk)
+
+Figure 7: Sampling engine latency and on-chip memory utilization under parameter sweeps: (a) batch size 𝐵, (b) diffusion
+steps 𝑇 , (c) vocabulary size 𝑉 , (d) chunk size 𝑉chunk .
+file and with the Vector SRAM through S_MAP_V_FP.
+FP elements = max{𝐿, 𝑉 𝐿𝐸𝑁 }
+
+(5)
+
+Int SRAM holds integer token indices and boolean masks, physically isolated from the vector data path and coupled to the host
+output interface via a FIFO buffer to deliver final token IDs.
+Int elements = 2 · 𝐵 · 𝐿
+
+(6)
+
+Figure 7 characterizes the performance of the proposed diffusionsampling primitives under systematic sweeps of key workload parameters, with the model() execution excluded to isolate sampling
+overhead. All experiments fix the generation length to 𝐿 = 64 and
+𝑉 𝐿𝐸𝑁 =64, 128.
+We first evaluate scalability with respect to batch size and diffusion steps by sweeping 𝐵,𝑇 ∈ {2, 4, 8, 16, 32} while fixing 𝑉 = 2k
+and 𝑉𝑐ℎ𝑢𝑛𝑘 = 128, as shown in Fig. 7(a) and (b), respectively. We
+then study the impact of vocabulary size by sweeping 𝑉 from 2k to
+128k under a fixed configuration of 𝐵 = 2, 𝑇 = 1, and 𝑉𝑐ℎ𝑢𝑛𝑘 = 128,
+as reported in Fig. 7(c). Finally, Fig. 7(d) examines the effect of chunk
+size 𝑉𝑐ℎ𝑢𝑛𝑘 by sweeping it from 128 to 30k at the largest vocabulary
+setting (𝑉 = 128k), with 𝐵 = 2 and 𝑇 = 1 fixed.
+As shown in Fig. 7(a)–(c), the sampling latency scales approximately linearly with 𝐵, 𝑇 , and 𝑉 , while the achieved HBM bandwidth remains nearly constant. This indicates stable bandwidth
+utilization and predictable performance scaling across these workload dimensions. In contrast, Fig. 7(d) shows that increasing the
+chunk size 𝑉𝑐ℎ𝑢𝑛𝑘 reduces latency and improves effective HBM
+bandwidth by amortizing control and reduction overheads. Beyond
+approximately 4k entries, both metrics saturate, suggesting that
+
+4.2
+
+Rust-Based Cycle-Accurate Simulator
+
+The DART simulator is implemented in Rust and built on top of Ramulator [14], which provides a detailed HBM DRAM model including bank-level parallelism, row-buffer policies, and refresh overhead.
+All components, from individual ISA instructions to compound sequences such as the full Transformer Engine and Sampling Engine,
+are exercised by running DART compiler-generated assembly, with
+functional correctness cross-checked against PyTorch baselines.
+The simulator decodes DART ISA instructions (Table 1), models
+in-order issue with stall-on-dependency, and reports cycle-accurate
+6
+
+NPU Design for Diffusion Language Model Inference
+
+K
+
+latency, effective HBM bandwidth, and on-chip SRAM utilization.
+These outputs are cross-validated in Section 5.
+
+Weight and Activation Quantization
+Q
+
+X𝑏 (W𝑏 − 𝑄 (W𝑏 ; 𝑃𝑏 , 𝜏)) ⊤ 2 ,
+
+Qs· KsT
+
+Figure 8: Integration of Block-Adaptive Online Smoothing.
+
+scale(b) element(b)
+
+Under the same profiling setup, we further find that within an
+active generation block, the dominant outlier channels identified
+during the warm step remain largely consistent across subsequent
+scale(a) element(a)
+Data in steps: over 70% of the top-𝐾
+Data in
+refinement
+out outlier channel indices
+↓
+↓
+are shared between the warm step and all subsequent 128 refinement steps across all layers. This stability means that scaling factors ×
+computed once during the warm step can be reused throughout the to next
++
+PE
+refinement steps with limited mismatch, making online calibration
+practical with negligible overhead.
+arithmetic
+Shifter
+
+4.4.2 Method. Let the key (or value) tensor be 𝑥 ∈ R𝐵×𝐻 ×𝑆 ×𝐷 ,
+where 𝐵 is batch size, 𝐻 is the number of attention heads, 𝑆INT32
+is
+Accum.
+the sequence length within the active block, and 𝐷 is the head
+to as
+next
+dimension. For each generation block, we treat the warm step
+PE an
+online calibration point and compute a per-channel scaling factor
+of shape (𝐵, 𝐻, 1, 𝐷) by reducing over the sequence dimension 𝑆.
+In the mean-centered variant, the center 𝑐 is the temporal mean
+and the scaling factor is:
+
+2
+
+(7)
+
+where W𝑏 ∈ R𝑁 ×𝐵 and X𝑏 ∈ R𝑀 ×𝐵 are the weight and activation slices for block 𝑏, 𝑃𝑏 = (𝑝 1, . . . , 𝑝 𝑁 ) ∈ P 𝑁 collects the
+per-row clipping percentiles, 𝜏 = (𝑑, 𝑛, 𝐵) specifies the MX data format (datatype 𝑑, bit-width 𝑛, block size 𝐵), and 𝑄 (·; 𝑃𝑏 , 𝜏) denotes
+per-row MX-format quantization under the clipped range. After
+quantizing each block with 𝑃𝑏★, GPTQ compensates the resulting
+error across all remaining blocks via the Hessian update. In Tables 5, we evaluate clipping search and GPTQ both independently
+and in combination: x-clip denotes weight-norm guided clipping
+search and y-clip denotes output-norm guided clipping search
+(Equation 7). We additionally adapt QuaRot [3] to blocked dllm
+inference as baseline.
+For activations, DART stores BF16 in the Vector SRAM and dynamically quantizes to MXINT8 at the systolic array boundary
+(Section 3.1), avoiding the accuracy loss of static low-bit activation
+quantization while enabling efficient integer MACs.
+
+4.4
+
+Qs
+
+KV Cache
+MX-format
+4/6/8
+
+quantizer
+
+Data in
+↓
+
+𝑃𝑏 ∈ P 𝑁
+
+Q·f
+
+quantize
+de-quantize
+
+{factor, center}
+
+DART is the first to adapt microscaling data formats to block-wise
+dLLM quantization, building on the PTQ framework established
+in PLENA [1]. We adopt MXINT4 as the target weight format, as
+MXINT consistently outperforms MXFP under aggressive 4-bit
+weight quantization [1].
+For weight quantization, we apply the output-norm guided blockwise clipping method from PLENA’s accuracy simulator [1], which
+integrates a clipping search into GPTQ’s [6] iterative Hessian-based
+error propagation flow. Given a linear layer Y = XW⊤ with weights
+W ∈ R𝑁 ×𝐾 and calibration inputs X ∈ R𝑀 ×𝐾 , GPTQ processes
+the weights in column-wise blocks of size 𝐵 (aligned with the
+MX block size). For each row within a block, a clipping percentile
+𝑝 ∈ P ⊂ [0.5, 0.99] shrinks the effective representable range to
+[𝑝 min𝑤 , 𝑝 max𝑤 ], trading off clipping error on outliers against
+finer resolution for inliers. Rather than selecting percentiles to minimize weight reconstruction error, the search minimizes the output
+reconstruction error:
+𝑃𝑏★ = arg min
+
+Ks
+
+𝑓 = max(𝑥 max − arithmetic
+𝑐, 𝑐 − 𝑥 min ),
+
+(8)
+
+Shifter
+
+where 𝑥 max and 𝑥 min denote per-channel temporal extrema. In the
+minmax variant, the center is the midpoint between 𝑥 min and 𝑥 max ,
+with the same symmetric radius.
+To further suppress extreme channels without over-amplifying
+weak ones, we apply a per-channel power transform:
+𝑓 ← 𝑓 𝛼,
+
+𝛼 ∈ [0, 1.0].
+
+(9)
+
+This compresses the dynamic range of scaling factors: outlierdominated channels are damped while low-magnitude channels
+are moderately inflated. The choice of 𝛼 provides a practical DSE
+knob: Section 6.1 ablates its effect across workloads and datasets,
+showing that the optimal value varies with model and task. Before
+writing a KV tensor to the cache, we apply the asymmetric normalization (𝑥 − 𝑐)/𝑓 and feed the result into the MXINT/MXFP block
+quantizer, which now operates on a smoothed distribution with
+flattened per-channel dynamic range.
+
+Block-Adaptive Online Smoothing for KV
+Quantization
+
+KV activations in transformer-based AR LLMs are known to exhibit
+channel-wise outliers [25]. We profile this phenomenon on LLaDA8B-Instruct under the GSM8K benchmark using the dual-cache
+block-diffusion paradigm (128 denoising steps, generation length
+128, block length 32, giving 4 blocks of 32 steps each), collecting
+per-channel KV activation statistics across all 𝑁𝐿 layers at every
+diffusion step. Diffusion decoding exhibits a similar phenomenon
+under block-wise KV caching; a small fraction of KV channels
+displays magnitudes 13–19× larger than the global mean, producing
+severe distribution imbalance.
+
+4.4.3 System Integration. Figure 8 illustrates the integration of
+BAOS into the KV cache pipeline. At the warm step, per-channel
+scaling factors 𝑓 are computed, and the normalized key tensors
+𝐾𝑠 = (𝐾 − 𝑐)/𝑓 are written to the cache. During refinement attention, rather than unscaling 𝐾𝑠 before the multiply (which requires
+reading the full KV cache), we instead apply the inverse scaling to
+the query: 𝑄𝑠 = 𝑄 · 𝑓 , fusing this directly into the 𝑄𝑠 𝐾𝑠⊤ computation. In long-prefix decoding scenarios where the number of query
+tokens is far smaller than the number of cached key tokens, this
+avoids a bandwidth-intensive pass over the entire KV cache and
+keeps the effective memory overhead negligible.
+
+4.4.1 Warm-Step Calibration. In Fast-dLLM-style decoders [24],
+the warm step at the start of each generation block recomputes the
+full KV cache for the entire sequence, as described in Section 2.
+7
+
+partial sum
+feedback
+
+4.3
+
+(K-c)/f
+
+Table 2: Memory subsystem validation: DART simulator vs.
+physical HBM2e on AMD Alveo V80 (2-stack, 64 ch, datasheet
+peak 819 GB/s). 4-stack projects peak NPU performance (no
+physical counterpart).
+Metric
+2-stack (64 ch): cross-validation
+Datasheet spec (GB/s)
+Physical BW (GB/s)
+DART sim BW (GB/s)
+Sim error vs. physical
+Sim error vs. spec
+4-stack (128 ch): peak NPU performance
+DART sim BW (GB/s)
+
+5
+
+Write
+
+Table 3: Compute pipeline validation: DART simulator vs.
+Verilator RTL (𝑉 𝐿𝐸𝑁 = 8, 𝐵𝐿𝐸𝑁 = 4).
+Primitive / Sequence
+RTL (cyc) Sim (cyc) Error
+Single instructions (pipeline RTL-calibrated; Sim ≡ RTL by construction)
+V_ADD_VV
+7
+0%
+V_EXP_V
+7
+0%
+V_RED_MAX
+4
+0%
+V_RED_SUM
+20
+0%
+V_TOPK_MASK (𝐿 = 32, 𝑘 = 8)
+32
+0%
+V_TOPK_MASK (𝐿 = 64, 𝑘 = 16)
+64
+0%
+Compound sequences
+Softmax
+43
+38
+−11.6%
+GEMM [1 × 64 × 64] (proj., 16 tiles)
+86
+80
+−7.0%
+FlashAttention (𝑑 = 64, 𝐻 = 2, 6 GEMMs)
+401
+365
+−8.9%
+↩→ FlashAttention layer per-op breakdown
+Error
+▶ Q-projection (1 × 64)@(64 × 64) , 16 tiles
+86
+80
+−6
+▶ K-projection (1 × 64)@(64 × 64) , 16 tiles
+86
+80
+−6
+▶ V-projection (1 × 64)@(64 × 64) , 16 tiles
+86
+80
+−6
+▶ 𝑄𝐾 ⊤ (1 × 32)@(32 × 1) , ×2 heads, 1 tile
+11
+5
+−6
+▶ 𝐴𝑉 (1 × 1)@(1 × 32) , ×2 heads, 8 tiles
+46
+40
+−6
+▶ O-projection (1 × 64)@(64 × 64) , 16 tiles
+86
+80
+−6
+
+Read
+819
+
+763 (93%)
+862.5
++13.0%
++5.3%
+
+705 (86%)
+846.4
++20.1%
++3.3%
+
+1739.1
+
+1415.9
+
+Simulator Cross-Validation
+
+To validate the DART simulator, we adopt a component-wise crossvalidation strategy in this section: the memory subsystem model is
+validated against physical HBM2e measurements, and the compute
+pipeline model is validated against Verilator RTL simulation.
+
+5.1
+
+Memory Subsystem Validation
+
+GEMM and FlashAttention cycles are measured at the matrix engine
+top-level. Table 3 presents results in a unified view.
+Per-instruction cycle counts are measured directly from Verilator
+RTL simulation and used to populate the simulator’s latency library;
+single-instruction error is therefore zero by construction. The RTL
+characterises each unit’s pipelined throughput.
+Since single-instruction latencies are exact by construction, all
+compound-sequence error originates from pipeline inter-stage costs
+that the simulator does not model. For GEMM, the simulator accumulates pipelined throughput (1+BLEN=5 cycles/tile) without
+modelling the first-tile pipeline-fill overhead of ≈6 cycles. The perop breakdown confirms this: every operation incurs a constant
+−6 cycle error regardless of tile count or sequence length, demonstrating that the error is a fixed structural overhead rather than
+a function of workload size. At production projection dimensions
+(𝑁 tiles =16), this corresponds to −7%; at larger tile counts the relative
+impact diminishes further. For Softmax, the −5 cycle error similarly
+reflects unmodelled pipeline-drain overhead between the sequential reduction and elementwise stages. Including these pipeline
+overheads will be considered as future work.
+Beyond compute pipeline validation, we cross-validate the two
+simulators on the diffusion sampling stage. Table 4 reports results
+for a sampling block with 𝑇 =1, 𝐵=16, 𝐿=32, and 𝑉 =126k, using
+𝑅=1 (full block logits preloaded into Vector SRAM per iteration to
+balance on-chip capacity against HBM transfers), at 𝑉 𝐿𝐸𝑁 =2048.
+The transactional and analytical simulators agree to within 4%,
+consistent with the compound-sequence errors characterized above,
+while the analytical simulator provides a ∼120× wall-clock speedup,
+making it the practical tool for the design-space sweeps reported
+in Section 6.
+
+To validate the memory subsystem model of the DART cycleaccurate simulator (Section 4.2), we collect physical HBM2e
+measurements from an AMD Alveo V80 FPGA (2 HBM2e stacks,
+64 pseudo-channels, datasheet peak 819 GB/s). To isolate HBM2e
+throughput from host-interface effects, we design a custom AXI
+bandwidth benchmark that runs entirely within the FPGA fabric:
+an AXI master issues transactions directly to the HBM2e controller
+without traversing PCIe. The AXI master is configured with
+256-bit data width (32 B per beat), burst length 128 (4 KB per
+burst), 3 outstanding write transactions, and 4 outstanding read
+transactions. The DART simulator is configured with 2 stacks
+to match the physical FPGA, and separately with 4 stacks to
+project the peak bandwidth of our target NPU configuration. In
+the DART simulator, we evaluate the read and write bandwidth by
+measuring the average throughput during continuous read and
+write operations of 64 MB of data within the same memory region.
+Under write-only and read-only traffic the physical measurements reach 93% and 86% of the datasheet peak, with the gap attributable to AXI scheduling overhead and bank-conflict penalties
+not captured by the specification. The DART simulator errs by only
++5.3% (write) and +3.3% (read) against the datasheet, indicating that
+the HBM2e model in the simulator accurately captures the specification. The larger error against physical measurements (+13.0%
+write, +20.1% read) reflects the simulator modeling ideal bank-level
+parallelism, whereas the physical device incurs contention and
+refresh overhead under sustained traffic. The 4-stack projection
+demonstrates the peak bandwidth achievable by our target NPU
+configuration.
+
+5.2
+
+Compute Pipeline Validation
+
+6 Experimental Results
+6.1 Quantization Quality
+
+We validate the DART compute pipeline bottom-up against Verilator
+RTL simulation: first at the single instruction level to characterize
+per-unit accuracy, then at the compound sequence level to show
+how individual errors propagate to realistic workloads. Vector unit
+RTL cycles are measured at the top-level vector machine wrapper;
+
+We evaluate generation quality under MXINT4 KV-cache and
+weight quantization using the DART accuracy simulator, across
+two cache structures under Fast-dLLM (LLaDA 8B backend,
+8
+
+NPU Design for Diffusion Language Model Inference
+
+Table 4: Cross-validation of DART transactional and analytical simulators on a sampling block.
+Evaluator
+
+Simulated Time
+
+Run Time
+
+DART transactional
+DART analytic
+
+0.99 ms
+0.95 ms (−4.0%)
+
+20 mins†
+<10 s
+
+Table 5: Quantization quality of LLaDA series.
+Cache Configuration
+GSM8K (0-shot) GSM8K (1-shot) HumanEval
+Baseline [24]†
+0.7172
+0.7521
+0.4268
+Sampling Quantization
+DART (BF16)
+0.7202
+0.7513
+0.4268
+DART (MXFP8)
+0.7218
+0.7362
+0.3719
+KV cache Quantization
+KV4
+0.7187
+0.7506
+0.4268
+QuaRot [3]
+0.7316
+0.7415
+0.4024
+¯
+DART-BAOS (𝛼=1.0
+)
+0.7362
+0.7483
+0.4207
+ˆ
+DART-BAOS (𝛼=1.0
+)
+0.7233
+0.7521
+0.4207
+Prefix DART-BAOS (𝛼=0.9
+¯
+)
+0.7248
+0.7346
+0.4268
+ˆ
+DART-BAOS (𝛼=0.9
+)
+0.7180
+0.7506
+0.4268
+¯
+DART-BAOS (𝛼=0.6
+)
+0.7286
+0.7437
+0.4390
+ˆ
+DART-BAOS (𝛼=0.6
+)
+0.7225
+0.7513
+0.4390
+Weight Quantization
+W4
+0.7180
+0.7286
+0.4268
+DART x-clip(W4)
+0.7074
+0.7483
+0.4329
+Full Quantization (KV4+W4+A8+S16)
+DART
+0.7286
+0.7165
+0.4268
+Baseline [24]†
+0.7202
+0.7331
+0.3658
+Sampling Quantization
+DART (BF16)
+0.7218
+0.7309
+0.3658
+DART (MXFP8)
+0.6937
+0.7400
+0.4085
+KV cache Quantization
+KV4
+0.7157
+0.7415
+0.3475
+QuaRot [3]
+0.7111
+0.7354
+0.3658
+¯
+DART-BAOS (𝛼=1.0
+)
+0.7013
+0.7513
+0.3719
+ˆ
+DART-BAOS (𝛼=1.0
+)
+0.7058
+0.7445
+0.3780
+Dual DART-BAOS (𝛼=0.9
+¯
+)
+0.7142
+0.7316
+0.3536
+ˆ
+DART-BAOS (𝛼=0.9
+)
+0.7165
+0.7293
+0.3536
+¯
+DART-BAOS (𝛼=0.6
+)
+0.7218
+0.7407
+0.3719
+ˆ
+DART-BAOS (𝛼=0.6
+)
+0.7218
+0.7354
+0.3719
+Weight Quantization
+W4
+0.7074
+0.7149
+0.3231
+DART x-clip(W4)
+0.6907
+0.7346
+0.3231
+Full Quantization (KV4+W4+A8+S16)
+DART
+0.6998
+0.7415
+0.3415
+
+† Includes ASM code generation; actual simulator execution is 3–4 min. The
+
+remainder is ASM file I/O overhead.
+
+Table 5). For KV quantization we compare a BF16 baseline, naive
+KV4, rotation-based smoothing QuaRot [3], and Block-Adaptive
+¯ and minmax
+Online Smoothing (DART-BAOS) with mean (𝛼)
+ˆ calibration at 𝛼 ∈{1.0, 0.9, 0.6}; for weight quantization we
+(𝛼)
+compare W4 (MXINT4) with GPTQ [6] calibration and activation
+clipping variants. KV cache and weight quantization are searched
+independently as two separate tracks, each evaluated in isolation
+to identify its best configuration, and the selected configurations
+(marked in green) are then combined with DART quantized
+sampling (BF16 and MXFP8) to form the final fully-quantized
+DART model, reported in the Full Quantization rows at the bottom
+of each section. All tested models are configured in their GitHub
+code-base reference setup.
+Under our best DART-BAOS configuration, KV4 quantization
+exceeds the BF16/FP64 baseline: +1.9 pp on GSM8K (0-shot) and
++1.2 pp on HumanEval in prefix-cache mode, and +1.8 pp on
+GSM8K (1-shot) and +1.2 pp on HumanEval in dual-cache mode.
+By contrast, rotation-based smoothing [3] yields inconsistent
+results: it improves 0-shot GSM8K in prefix-cache mode but
+degrades HumanEval, and provides little benefit under dual-cache,
+highlighting the sensitivity of these AR-verified methods to
+diffusion-specific KV activation patterns. On the sampling side,
+MXFP8 precision is broadly viable: under dual-cache, it surpasses
+the FP64 baseline on HumanEval by +4.3 pp, likely because
+reduced-precision token selection introduces stochastic variation
+that occasionally benefits generation diversity. Overall, our
+full-stack 4-bit KV, 4-bit weight, 8-bit activation, and 16-bit
+sampling quantization remains competitive with the BF16/FP64
+baseline across all evaluated benchmarks.
+
+6.2
+
+𝛼¯ : mean calibration; 𝛼ˆ : minmax calibration. † BF16/FP64: BF16 model weights,
+FP64 sampling (reference software configuration).
+
+over A6000 on LLaDA-8B and ×18.4–×19.7 on LLaDA-MoE. As for
+the area efficiency, DART achieves a compute area of 0.237 mm2
+and 27.83 TOPs/mm2 calibrated at 4096 PEs.
+
+Hardware Performance
+
+7
+
+Related Work
+
+NPU accelerators for LLM inference. A decade of NPU and
+systolic-array research has been shaped by the AR inference paradigm. Designs such as FIGNA [9], OLIVE [7], and TENDER [11]
+optimize for GEMM throughput under token-sequential decoding
+with append-only KV caching; MicroScopiQ [19] and PLENA [1]
+co-design weight quantization with MX data formats for systolic
+hardware. Analytical and cycle-accurate simulation frameworks
+such as Timeloop [18], MAESTRO [10], SCALE-Sim [21], and ONNXim [8] characterize GEMM dataflows but carry no model of
+non-GEMM sampling operations or diffusion-specific KV cache
+dynamics. None of these hardware designs address the non-GEMM
+sampling stage, block-wise KV refresh, or multiple-step refinement
+denoising in bi-directional attention that characterizes dLLM inference, and no dedicated NPU for dLLM inference exists.
+Diffusion language models and inference. Masked diffusion LLMs such as LLaDA [16], DREAM [27], and MDLM [28]
+
+Fig. 9 sweeps DART hardware configurations (𝑉 𝐿𝐸𝑁 ∈ {256,
+512, 1024, 2048}, 𝑀𝐿𝐸𝑁 ∈ {256, 512, 1024}, 𝐵𝐿𝐸𝑁 ∈ {4, 16, 64})
+across three inference paradigms and plots them against NVIDIA
+A6000 and H100 GPU. The workload is steps=16, block_length=64,
+gen_len=256, 𝐵 = 16 (IFEval prompts); DART configuration
+achieves higher tok/J than either GPU on the same throughput
+vertical line. Table 6 reports detailed results at the 𝐵𝐿𝐸𝑁 = 64,
+𝑉 𝐿𝐸𝑁 = 2048, 𝑀𝐿𝐸𝑁 = 512 operating point; TPS speedup and
+tok/J gain are relative to A6000 (×1) within each model/cache
+block.
+DART achieves ×4.91 TPS speedup over A6000 on LLaDA-8B
+(Prefix) and ×5.90 on LLaDA-8B (None), outperforming H100 across
+almost all configurations. Under the None cache paradigm, DART
+delivers ×5.90 and ×5.83 TPS speedup over A6000 for LLaDA-8B
+and LLaDA-MoE respectively. The energy efficiency advantage is
+substantial across all paradigms: DART delivers ×22.7–×22.9 tok/J
+9
+
+100
+
+10 1
+
+101
+
+102
+
+Throughput (tok/s)
+(a) LLaDA-8B
+
+101
+
+Table 6: End-to-end inference: A6000† , H100† , and DART‡ .
+TPS speedup and tok/J gain relative to A6000 (×1) per
+model/cache block.
+
+A6000
+H100
+
+better
+
+Model Cache
+
+Config
+
+GPU (A6000)
+None GPU (H100)
+
+100
+102
+
+LLaDA-8B
+
+better
+
+Dual-cache
+
+Energy Efficiency (tok/J)
+
+Energy Efficiency (tok/J)
+
+No-cache (standard)
+Prefix-cache
+
+103
+
+Throughput (tok/s)
+(b) LLaDA-MoE-7B-A1B
+
+DART
+GPU (A6000)
+Prefix GPU (H100)
+DART
+GPU (A6000)
+Dual GPU (H100)
+
+Figure 9: DART design-space sweep on dense and MoE diffusion models vs. GPU baselines.
+LLaDA-MoE-7B
+
+DART
+
+reformulate generation as iterative denoising of a fully masked
+sequence, achieving competitive quality with AR models on reasoning and instruction-following benchmarks. Block-wise decoding
+variants [2, 23, 24] accelerate inference by processing fixed-size
+token blocks with selective KV reuse, introducing the warm-step
+recomputation that BAOS exploits for calibration. On the software
+side, dInfer [15] builds a vLLM-based serving framework tailored
+to dLLM workloads, optimizing GPU throughput through kernel
+fusion and scheduling.
+LLM quantization. Post-training quantization (PTQ) for
+AR LLMs has been extensively studied across weight, activation, and KV cache quantization. For weight quantization,
+GPTQ [6], AWQ [13], and OmniQuant [22] represent widely
+adopted approaches. For activation and KV cache quantization,
+SmoothQuant [25] and QuaRot [3] address channel-wise outliers
+through per-channel scaling and Hadamard rotation, respectively,
+while P3-LLM [4] computes smoothing factors during the AR prefill
+phase and reuses them throughout decoding. Recent work has also
+explored quantization and hardware co-design: MicroScopiQ [19]
+and PLENA [1] co-design PTQ with microscaling (MX) data
+formats for systolic-array accelerators. These methods were
+designed under the static activation distributions characteristic of
+AR inference.
+Quantization for diffusion language models. As pretrained
+diffusion language models gain traction, recent work has begun
+adapting PTQ techniques from the AR literature to this setting. [12]
+is among the earliest to analysis the direct applciation of state-ofthe-art PTQ to dLLMs, evaluating primarily on LLaDA and DREAM.
+DLLMQuant [26] proposes a fine-grained quantization approach
+that adapts calibration and error compensation to dynamic masking and iterative decoding, while Quant-dLLM [29] introduces a
+sensitivity-based precision allocation scheme that adaptively assigns bit widths across channel groups. However, these efforts focus
+on standard dLLM inference and do not address KV cache quantization under blocked diffusion decoding. In Section 4.4, we adapt
+several AR PTQ methods [1, 3, 4, 6] to this setting and show that
+step-wise KV distribution shifts cause significant degradation. To
+our knowledge, DART is the first to apply microscaling data formats
+to dLLM quantization and the first to jointly address weight, activation, and KV cache quantization under blocked diffusion inference
+within a hardware co-designed framework.
+
+GPU (A6000)
+None GPU (H100)
+DART
+GPU (A6000)
+Prefix GPU (H100)
+DART
+GPU (A6000)
+Dual GPU (H100)
+DART
+
+Total(s) TPS Samp. (s, %) TPS tok/J(×A6000)
+190.97
+40.03
+
+31
+126
+
+3.93 (2.0%)
+0.45 (1.1%)
+
+× 1.00
+× 4.06
+
+× 1.00
+× 1.74
+
+22.32
+
+183
+
+0.15 (0.7%)
+
+× 5.90
+
+× 22.7
+
+90.24
+31.43
+
+52
+180
+
+0.72 (0.7%)
+0.42 (1.3%)
+
+× 1.00
+× 3.46
+
+× 1.00
+× 1.48
+
+16.06
+
+255
+
+0.10 (0.6%)
+
+× 4.91
+
+× 22.9
+
+37.95
+9.94
+
+144
+500
+
+0.60 (1.5%)
+0.33 (3.4%)
+
+× 1.00
+× 3.47
+
+× 1.00
+× 1.49
+
+10.77
+
+380
+
+0.06 (0.6%)
+
+× 2.64
+
+× 12.4
+
+39.76
+13.18
+
+165
+466
+
+0.79 (2.0%)
+0.42 (3.2%)
+
+× 1.00
+× 2.82
+
+× 1.00
+× 1.21
+
+4.26
+
+962
+
+0.19 (4.6%)
+
+× 5.83
+
+× 18.4
+
+26.30
+9.25
+
+227
+656
+
+0.77 (2.9%)
+0.37 (4.0%)
+
+× 1.00
+× 2.89
+
+× 1.00
+× 1.24
+
+4.39
+
+932
+
+0.12 (2.7%)
+
+× 4.11
+
+× 19.7
+
+12.74 476
+4.77 1279
+
+0.63 (4.7%)
+0.29 (6.1%)
+
+× 1.00
+× 2.69
+
+× 1.00
+× 1.15
+
+2.81 1456
+
+0.08 (2.7%)
+
+× 3.06
+
+× 14.6
+
+† GPU rows measured via the dInfer framework [15] (vLLM backend), BF16 model
+
+weights and BF16 sampling precision.
+‡ DART rows use the full-stack quantization configuration of Table 5: MXINT4 KV
+cache and weights, MXINT8 activations, BF16 sampling.
+
+8
+
+Conclusion
+
+We presented DART, the first configurable NPU platform for
+dLLM inference, providing a full-stack design that spans the
+transformer forward pass, diffusion sampling, block-wise KV
+caching, and hardware-friendly quantization. The platform was
+validated through a tri-path simulation framework cross-validated
+against AMD HBM2e physical measurements and Verilator RTL,
+and synthesized at 7 nm. Evaluation against A6000 and H100
+GPUs confirms that DART (VLEN =2048) achieves up to ×4.91 TPS
+speedup and ×23.3 energy efficiency over A6000 while surpassing
+H100 across all configurations. These results demonstrate that
+dedicated hardware support for dLLM-specific workload patterns,
+namely bidirectional full-sequence passes, non-monotonic KV
+refresh, and reduction-heavy sampling, translates directly into
+measurable efficiency gains over general-purpose GPU execution.
+Taken together, DART establishes both an efficient and scalable diffusion language model-specific NPU inference stack for the
+community.
+
+10
+
+NPU Design for Diffusion Language Model Inference
+
+References
+
+preprint arXiv:2310.10537 (2023).
+[21] Ananda Samajdar, Yuhao Zhu, Paul Whatmough, Matthew Mattina, and Tushar
+Krishna. 2018. SCALE-Sim: Systolic CNN Accelerator Simulator. arXiv preprint
+arXiv:1811.02883 (2018).
+[22] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian
+Li, Kaipeng Zhang, Peng Gao, Yu Qiao, and Ping Luo. 2023. Omniquant: Omnidirectionally calibrated quantization for large language models. arXiv:2308.13137
+(2023).
+[23] Chengyue Wu, Hao Zhang, Shuchen Xue, Shizhe Diao, Yonggan Fu, Zhijian Liu,
+Pavlo Molchanov, Ping Luo, Song Han, and Enze Xie. 2025. Fast-dllm v2: Efficient
+block-diffusion llm. arXiv preprint arXiv:2509.26328 (2025).
+[24] Chengyue Wu, Hao Zhang, Shuchen Xue, Zhijian Liu, Shizhe Diao, Ligeng Zhu,
+Ping Luo, Song Han, and Enze Xie. 2025. Fast-dllm: Training-free acceleration
+of diffusion llm by enabling kv cache and parallel decoding. arXiv preprint
+arXiv:2505.22618 (2025).
+[25] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song
+Han. 2023. SmoothQuant: Accurate and Efficient Post-Training Quantization
+for Large Language Models. In International Conference on Machine Learning.
+38087–38099.
+[26] Chen Xu and Dawei Yang. 2025. Dllmquant: Quantizing diffusion-based large
+language models. arXiv preprint arXiv:2508.14090 (2025).
+[27] Jiacheng Ye, Zhihui Xie, Lin Zheng, Jiahui Gao, Zirui Wu, Xin Jiang, Zhenguo Li,
+and Lingpeng Kong. 2025. Dream 7b: Diffusion large language models. arXiv
+preprint arXiv:2508.15487 (2025).
+[28] Runpeng Yu, Qi Li, and Xinchao Wang. 2025. Discrete diffusion in large language
+and multimodal models: A survey. arXiv preprint arXiv:2506.13759 (2025).
+[29] Tianao Zhang, Zhiteng Li, Xianglong Yan, Haotong Qin, Yong Guo, and Yulun Zhang. 2025. Quant-dllm: Post-training extreme low-bit quantization for
+diffusion large language models. arXiv preprint arXiv:2510.03274 (2025).
+
+[1] Anonymous. 2026. PLENA: Breaking the Memory Walls for Agentic LLM Inference. In ISCA 2026 Submission #1033. Confidential Draft.
+[2] Marianne Arriola, Aaron Gokaslan, Justin T Chiu, Zhihan Yang, Zhixuan Qi, Jiaqi
+Han, Subham Sekhar Sahoo, and Volodymyr Kuleshov. 2025. Block diffusion:
+Interpolating between autoregressive and diffusion language models. arXiv
+preprint arXiv:2503.09573 (2025).
+[3] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina
+Cameron, Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. 2024.
+QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs. In Advances in Neural
+Information Processing Systems.
+[4] Yuzong Chen, Chao Fang, Xilai Dai, Yuheng Wu, Thierry Tambe, Marian Verhelst, and Mohamed S. Abdelfattah. 2025. P3-LLM: An Integrated NPU-PIM
+Accelerator for LLM Inference Using Hybrid Numerical Formats. arXiv preprint
+arXiv:2511.06838 (2025).
+[5] Lawrence T. Clark, Vinay Vashishtha, Lucian Shifren, Aditya Gujja, Saurabh
+Sinha, Brian Cline, Chandarasekaran Ramamurthy, and Greg Yeric. 2016. ASAP:
+A 7-nm FinFET Predictive Process Design Kit. Microelectronics Journal 53 (2016),
+105–115.
+[6] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. 2022. GPTQ:
+Accurate Post-Training Quantization for Generative Pre-Trained Transformers.
+arXiv preprint arXiv:2210.17323 (2022).
+[7] Cong Guo, Jiaming Tang, Weiming Hu, Jingwen Leng, Chen Zhang, Fan Yang,
+Yunxin Liu, Minyi Guo, and Yuhao Zhu. 2023. OliVe: Accelerating Large Language
+Models via Hardware-Friendly Outlier-Victim Pair Quantization. In Proceedings
+of the 50th Annual International Symposium on Computer Architecture. 1–15.
+[8] Hyungkyu Ham, Wonhyuk Yang, Yunseon Shin, Okkyun Woo, Guseul Heo,
+Sangyeop Lee, Jongse Park, and Gwangsun Kim. 2024. Onnxim: A fast, cyclelevel multi-core npu simulator. IEEE Computer Architecture Letters 23, 2 (2024),
+219–222.
+[9] Janghoon Jang, Youngeun Kim, Jaewoong Lee, and Jae-Joon Kim. 2024. FIGNA:
+Integer Unit-Based Accelerator Design for FP-INT GEMM Preserving Numerical
+Accuracy. In 2024 IEEE International Symposium on High-Performance Computer
+Architecture (HPCA). 760–773.
+[10] Hyoukjun Kwon, Prasanth Chatarasi, Michael Pellauer, Angshuman Parashar,
+Vivek Sarber, and Tushar Krishna. 2019. MAESTRO: A Data-Centric Approach
+to Understand Reuse, Performance, and Hardware Cost of DNN Mappings. In
+Proceedings of the IEEE/ACM International Symposium on Microarchitecture (MICRO).
+[11] Jungi Lee, Wonbeom Lee, and Jaewoong Sim. 2024. TENDER: Accelerating Large
+Language Models via Tensor Decomposition and Runtime Requantization. In
+2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture
+(ISCA). 1048–1062.
+[12] Haokun Lin, Haobo Xu, Yichen Wu, Ziyu Guo, Renrui Zhang, Zhichao Lu, Ying
+Wei, Qingfu Zhang, and Zhenan Sun. 2025. Quantization meets dllms: A systematic study of post-training quantization for diffusion llms. arXiv preprint
+arXiv:2508.14896 (2025).
+[13] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen
+Wang, Guangxuan Xiao, Xinfeng Dang, Chuang Gan, and Song Han. 2024. AWQ:
+Activation-Aware Weight Quantization for On-Device LLM Compression and
+Acceleration. In Proceedings of Machine Learning and Systems, Vol. 6. 87–100.
+[14] Haocong Luo, Yahya Can Tugrul, F. Nisa Bostanci, Ataberk Olgun, A. Giray
+Yaglıkçı, and Onur Mutlu. 2023. Ramulator 2.0: A Modern, Modular, and Extensible DRAM Simulator. arXiv preprint arXiv:2308.11030 (2023).
+[15] Yuxin Ma, Lun Du, Lanning Wei, Kun Chen, Qian Xu, Kangyu Wang, Guofeng
+Feng, Guoshan Lu, Lin Liu, Xiaojing Qi, Xinyuan Zhang, Zhen Tao, Haibo Feng,
+Ziyun Jiang, Ying Xu, Zenan Huang, Yihong Zhuang, Haokai Xu, Jiaqi Hu,
+Zhenzhong Lan, Junbo Zhao, Jianguo Li, and Da Zheng. [n. d.]. dInfer: An
+Efficient Inference Framework for Diffusion Language Models. ([n. d.]).
+[16] Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu, Jun Zhou,
+Yankai Lin, Ji-Rong Wen, and Chongxuan Li. 2025. LLaDA: Large Language
+Diffusion with mAsking. In Advances in Neural Information Processing Systems.
+[17] NVIDIA Corporation. 2026. NVIDIA Vera Rubin Platform Opens the Next
+Frontier of Agentic AI. https://nvidianews.nvidia.com/news/nvidia-vera-rubinplatform. Press release, Accessed: 2026-03-22.
+[18] Angshuman Parashar, Priyanka Raina, Yakun Sophia Shao, Yu-Hsin Chen,
+Victor A Ying, Anurag Mukkara, Rangharajan Venkatesan, Brucek Khailany,
+Stephen W Keckler, and Joel Emer. 2019. Timeloop: A systematic approach to
+dnn accelerator evaluation. In 2019 IEEE international symposium on performance
+analysis of systems and software (ISPASS). IEEE, 304–315.
+[19] Aditi Ramachandran, Souvik Kundu, and Tushar Krishna. 2025. MicroScopiQ:
+Accelerating Foundational Models through Outlier-Aware Microscaling Quantization. In Proceedings of the 52nd Annual International Symposium on Computer
+Architecture. 1193–1209.
+[20] Bita Darvish Rouhani, Ritchie Zhao, Ankit More, Mathew Hall, Alireza Khodamoradi, Summer Deng, Dhruv Choudhary, Marius Cornea, Eric Dellinger,
+Kristof Denolf, et al. 2023. Microscaling data formats for deep learning. arXiv
+11
+
+

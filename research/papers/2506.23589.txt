@@ -1,0 +1,4011 @@
+Transition Matching: Scalable and Flexible
+Generative Modeling
+
+arXiv:2506.23589v1 [cs.LG] 30 Jun 2025
+
+Neta Shaul∗,1,† , Uriel Singer∗,2 , Itai Gat2 , Yaron Lipman2
+1
+
+Weizmann Institute of Science, 2 FAIR at Meta, † Work done during internship at FAIR at Meta
+
+∗
+
+Joint first author
+
+Diffusion and flow matching models have significantly advanced media generation, yet their design
+space is well-explored, somewhat limiting further improvements. Concurrently, autoregressive (AR)
+models, particularly those generating continuous tokens, have emerged as a promising direction
+for unifying text and media generation. This paper introduces Transition Matching (TM), a novel
+discrete-time, continuous-state generative paradigm that unifies and advances both diffusion/flow
+models and continuous AR generation. TM decomposes complex generation tasks into simpler Markov
+transitions, allowing for expressive non-deterministic probability transition kernels and arbitrary
+non-continuous supervision processes, thereby unlocking new flexible design avenues. We explore these
+choices through three TM variants: (i) Difference Transition Matching (DTM), which generalizes flow
+matching to discrete-time by directly learning transition probabilities, yielding state-of-the-art image
+quality and text adherence as well as improved sampling efficiency. (ii) Autoregressive Transition
+Matching (ARTM) and (iii) Full History Transition Matching (FHTM) are partially and fully causal
+models, respectively, that generalize continuous AR methods. They achieve continuous causal AR
+generation quality comparable to non-causal approaches and potentially enable seamless integration
+with existing AR text generation techniques. Notably, FHTM is the first fully causal model to match
+or surpass the performance of flow-based methods on text-to-image task in continuous domains. We
+demonstrate these contributions through a rigorous large-scale comparison of TM variants and relevant
+baselines, maintaining a fixed architecture, training data, and hyperparameters.
+Correspondence: First Author at neta.shaul@weizmann.ac.il, urielsinger@meta.com
+
+1
+
+Introduction
+
+Recent progress in diffusion models and flow matching has significantly advanced media generation (images,
+video, audio), achieving state-of-the-art results (Patrick et al., 2021; Labs, 2024; Polyak et al.; Chen et al.,
+2024). However, the design space of these methods has been extensively investigated (Song et al., 2021;
+Karras et al., 2022; Nichol and Dhariwal, 2021; Shaul et al., 2023; Dhariwal and Nichol, 2021), potentially
+limiting further significant improvements with current modeling approaches. An alternative direction focuses
+on autoregressive (AR) models to unify text and media generation. Earlier approaches generated media as
+sequences of discrete tokens either in raster order (Ramesh et al., 2021; Yu et al., 2022; Dhariwal et al., 2020);
+or in random order (Chang et al., 2022). Further advancement was shown by switching to continuous token
+generation (Li et al., 2024; Tschannen et al., 2024), while also improving performance at scale (Fan et al.,
+2024).
+This paper introduces Transition Matching (TM), a general discrete-time continuous-state generation paradigm
+that unifies diffusion/flow models and continuous AR generation. TM aims to advance both paradigms and
+create new state-of-the-art generative models. Similar to diffusion/flow models, TM breaks down complex
+generation tasks into a series of simpler Markov transitions. However, unlike diffusion/flow, TM allows for
+expressive non-deterministic probability transition kernels and arbitrary non-continuous supervision processes,
+offering new and flexible design choices.
+
+1
+
+FM
+
+MAR
+
+FHTM (Ours)
+
+DTM (Ours)
+
+“A portrait of a metal statue of a pharaoh wearing steampunk glasses and a leather jacket over a white t-shirt that has a
+drawing of a space shuttle on it.”
+
+“A solitary figure shrouded in mists peers up from the cobble stone street at the imposing and dark gothic buildings
+surrounding it. an old-fashioned lamp shines nearby. oil painting.”
+Figure 1 Transition Matching methods (FHTM and DTM) compared to baselines (FM and MAR) under a fixed
+
+architecture, dataset and training hyper-parameters.
+
+We explore these design choices and present three TM variants:
+(i) Difference Transition Matching (DTM): A generalization of flow matching to discrete time, DTM directly
+learns the transition probabilities of consecutive states in the linear (Cond-OT) process instead of just its
+expectation. This straightforward approach yields a state-of-the-art generation model with improved image
+quality and text adherence, as well as significantly faster sampling.
+(ii) Autoregressive Transition Matching (ARTM) and (iii) Full History Transition Matching (FHTM): These
+partially and fully causal models (respectively) generalize continuous AR models by incorporating a multi-step
+generation process guided by discontinuous supervising processes. ARTM and FHTM achieve continuous
+causal AR generation quality comparable to non-causal methods. Importantly, their causal nature allows
+for seamless integration with existing AR text generation methods. FHTM is the first fully causal model to
+match or surpass the performance of flow-based methods in continuous domains.
+In summary, our contributions are:
+1. Formulating transition matching: simplified and generalized discrete-time generative models based on
+matching transition kernels.
+2. Identifying and exploring key design choices, specifically the supervision process, kernel parameterization,
+and modeling paradigm.
+3. Introducing DTM, which improves upon state-of-the-art flow matching in image quality, prompt
+alignment, and sampling speed.
+4. Introducing ARTM and FHTM: partially and fully causal AR models (resp.) that match non-AR
+generation quality and state-of-the-art prompt alignment.
+5. Presenting a fair, large-scale comparison of the different TM variants and relevant baselines using a
+fixed architecture, data, and training hyper-parameters.
+
+2
+
+2
+
+Transition Matching
+
+We start by describing the framework of Transition Matching (TM), which can be seen as a simplified and
+general discrete time formulation for diffusion/flow models. Then, we focus on several, unexplored TM design
+choices and instantiations that goes beyond diffusion/flow models. In particular: we consider more powerful
+transition kernels and/or discontinuous noise-to-data processes. In the experiments section we show these
+choices lead to state-of-the-art image generation methods.
+
+2.1
+
+General framework
+
+Notation We use capital letters X, Y, Z, A, B to denote random variables (RVs) and lower-case letter x, y, z, a, b
+
+to denote their particular states. One exception is time t where we abuse notation a bit and use it to denote
+both particular times and a RV. All our variables and states reside in euclidean spaces x ∈ Rd . The probability
+density function (PDF) of a random variable Y is denoted pY (x). For RVs Xt (and only for them) we use the
+simpler PDF notation pt (xt ). We use the standard notations for joints pX,Y (x, y) and conditional densities
+pX|Y (x|y) densities. We denote [T ] = {0, 1, . . . , T }.
+Problem definition Given a training set of i.i.d. samples from an unknown target distribution pT , and some easy
+
+to sample source distribution p0 . Our goal is to learn a Markov Process, defined by a probability transition
+kernel pθt+1|t (xt+1 |xt ), where t ∈ [T − 1] taking us from X0 ∼ p0 to XT ∼ pT . That is, we define a series of
+random variables (Xt )t∈[T ] such that X0 ∼ p0 and
+Xt+1 ∼ pθt+1|t (·|Xt ) for all t ∈ [T − 1] then XT ∼ pT .
+Supervising process Training such a Markov process is done with the help
+
+XT
+
+(1)
+X0 , . . . , XT −1
+
+of a supervising process, which is a stochastic process (X0 , X1 , . . . , XT )
+defined given data samples XT using a conditional process q0,...,T −1|T ,
+Figure 2 Supervising process.
+i.e.,
+q0,...,T (x0 , . . . , xT ) = q0,...,T −1|T (x0 , . . . , xT −1 |xT )pT (xT ),
+
+(2)
+
+and q0,...,T denotes the joint probability of the supervising process (Xt )t∈T . The only constraint on the
+conditional process is that its marginal at time t = 0 is the easy to sample distribution p0 , i.e.,
+q0 = p0 .
+
+(3)
+
+Note that this definition is very general and allows, for example, arbitrary non-continuous processes, and
+indeed we utilize such a process below. Transition matching engages with the supervising process (Xt )t∈T by
+sampling pairs of consecutive states (Xt , Xt+1 ) ∼ qt,t+1 , t ∈ [T − 1].
+Loss The model pθt+1|t is trained to transition between consecutive states Xt → Xt+1 in the sense of
+
+equation 1 by regressing qt+1|t defined from the supervising process q. This motivates the loss utilizing a
+distance/divergence D between distributions
+
+L(θ) = Et,Xt D qt+1|t (·|Xt ), pθt+1|t (·|Xt ) ,
+(4)
+where t is sampled uniformly from [T − 1]. However, this loss requires evaluating qt+1|t which is usually hard
+to compute. Therefore, to make the training tractable we require that the distance D has an empirical form,
+i.e., can be expressed as an expectation of an empirical one-sample loss D̂ over target samples. We define the
+loss
+D in empirical form
+
+z
+}|
+{
+
+L(θ) = Et,Xt EXt+1 D̂(Xt+1 , pθt+1|t (·|Xt )) = Et,Xt ,Xt+1 D̂ Xt+1 , pθt+1|t (·|Xt ) ,
+
+(5)
+
+where (Xt , Xt+1 ) are sampled from the joint qt,t+1 with the help of equation 2, namely, first sample data
+XT ∼ pT and then (Xt , Xt+1 ) ∼ qt,t+1|T (·|XT ). Notably, equation 5 can be used to learn arbitrary transition
+kernels, in contrast to e.g., Gaussian kernels used in discrete time diffusion models or deterministic kernels
+used in flow matching. The particular choice of the cost D depends on the modeling paradigm chosen for the
+transition kernel pθt+1|t , and discussed later.
+3
+
+Algorithm 2 Transition Matching Sampling
+Require: p0
+▷ Source distribution
+Require: pθY |t
+▷ Trained model
+Require: qt+1|t,Y
+▷ Parametrization
+Require: T
+▷ Number of TM steps
+1: Sample X0 ∼ p0
+2: for t = 0 to T − 1 do
+3:
+Sample Y ∼ pθY |t (·|Xt )
+4:
+Sample Xt+1 ∼ qt+1|t,Y (·|Xt , Y )
+
+Algorithm 1 Transition Matching Training
+Require: pT
+▷ Data
+Require: qt,Y |T
+▷ Process
+Require: T
+▷ Number of TM steps
+1: while not converged do
+2:
+Sample t ∼ U([T −1]), XT ∼ pT
+3:
+Sample (Xt , Y ) ∼ qt,Y |T (·|XT )
+4:
+L(θ) ← D̂(Y, pθY |t (·|Xt ))
+5:
+θ ← θ − γ∇θ L
+▷ Optimization step
+
+5: end for
+6: return XT
+
+6: end while
+7: return θ
+
+Kernel parameterizations The first and natural option to parameterize pθt+1|t is to regress qt+1|t directly as is
+
+done in equation 5. This turns out to be a good modeling choice in certain cases. However, in some cases one
+can use other parameterizations that turn out to be beneficial, as is also done for flow and diffusion models.
+To do that in the general case, we use the law of total probability applied to the conditional probabilities qt+1|t
+with some latent RV Y :
+Z
+qt+1|t (xt+1 |xt ) = qt+1|t,Y (xt+1 |xt , y)qY |t (y|xt )dy,
+(6)
+where qY |t is the posterior distribution of Y given Xt = xt and qt+1|t,Y is easy to sample (often a deterministic
+function of Xt and Y ). Then the posterior of Y is set as the new target of the learning process instead of the
+transition kernel. That is, instead of the loss in equation 5 we consider
+
+L(θ) = Et,Xt ,Y D̂ Y, pθY |t (·|Xt ) .
+(7)
+Similarly, during training, sampling from the joint (Xt , Y ) ∼ qt,Y , is accomplished by first sampling data
+XT and then (Xt , Y ) ∼ qt,Y |T (·|Xt ). Once the posterior pθY |t is trained, sampling from the transition pθt+1|t
+during inference is done with the help of equation 6. To summarize, in cases we want to use non-trivial
+kernel parameterization, i.e., Y ̸= Xt+1 , we sample from qt+1|t,Y (in sampling) and qt,Y |T (in training). See
+Algorithms 1 and 2 the training and sampling pseudocodes.
+Kernel modeling Once a desirable Y is identified, the remaining part is to choose a generative model for the
+
+kernel pθY |t . Importantly, one of the key advantages in TM comes from choosing expressive kernels that result
+in more elaborate transition kernels than used previously. A kernel modeling is set by a choice of a probability
+model for pθY |t and a loss to learn it. We denote the probability model choice by B|A, where A denotes the
+condition and B the target. For example, Y |Xt will denote a model that predicts a sample of Y given a
+sample of Xt . We will also use more elaborate probability models, such as autoregressive models. To this end,
+consider the state Y reshaped into individual tokens Y = (Y 1 , . . . , Y n ), and then Y i | Y <i , Xt means that
+our model samples the token Y i given previous tokens of Y , Y <i = (Y 1 , . . . , Y i−1 ), and Xt .
+All our models are learned with flow matching (FM) loss. For completeness, we provide the key components of
+flow matching formulated generically to learn to sample from B|A. Individual states of A and B are denoted
+a and b, respectively. Flow matching models pθB|A via a velocity field uθs (b|a) that is used to sample from
+pθB|A (·|a) by solving the Ordinary Differential Equation (ODE)
+dBs
+= uθs (Bs |a)
+ds
+
+(8)
+
+initializing with a sample B0 ∼ N (0, I) (the standard normal distribution) and solving until t = 1. In turn,
+B1 is the desired sample, i.e., B1 ∼ pθB|A (·|a). The loss D, used to train FM, has an empirical form and
+minimizes the difference between qB|A and pθB|A ,
+
+2
+D̂ B, pθB|A (·|a) = Es,B0 uθs (Bs |a) − (B − B0 ) ,
+4
+
+(9)
+
+where s is sampled uniformly in [0, 1], B0 ∼ N (0, I), B ∼ qB|A (·|a), and Bs = (1 − s)B0 + sB.
+We summarize the key design choices in Transition Matching:
+TM design:
+
+2.2
+
+Supervising process
+
+Parametrization
+
+Modeling
+
+q
+
+Y
+
+B|A
+
+Transition Matching made practical
+
+The key contribution of this paper is identifying previously unexplored design choices in the TM framework
+that results in effective generative models. We focus on two TM variants: Difference Transition Matching
+(DTM), and Autoregressive Transition Matching (ARTM/FHTM).
+Difference Transition Matching Our first instance of TM makes the following choices:
+DTM:
+
+Supervising process
+
+Parametrization
+
+Modeling
+
+Xt linear
+
+Y = XT − X0
+
+B = Y | A = (t, Xt )
+
+As the supervising process q we use the standard linear process (a.k.a., Conditional Optimal Transport),
+defined by
+
+
+t
+t
+X0 + XT ,
+t ∈ [T ],
+(10)
+Xt = 1 −
+T
+T
+where X0 ∼ p0 = N (0, I) and XT ∼ pT . This is the same process used in (Lipman et al., 2022; Liu et al.,
+2022). For the kernel parameterization Y we will use the difference latent (see Figure 3, left),
+Y = XT − X0 .
+
+(11)
+
+During training, sampling qt,Y |T (·|XT ) (i.e., given XT ) is done by sampling X0 , and using 10 and 11 to
+compute Xt , Y . Using the definition in 10 and rearranging gives
+Xt+1 = Xt +
+
+1
+Y,
+T
+
+(12)
+
+and this equation can be used to sample from
+qt+1|t,Y (·|Xt , Y ) during inference. See Figure 4 for
+an illustration of a sampled path from this supervising process. We learn to sample from the posterior
+pθY |t ≈ qY |t using flow matching with A = (t, Xt )
+and B = Y . This means we learn a velocity field
+uθs (y|t, xt ) and train it with Algorithm 1 and the
+Figure 3 Difference prediction given Xt (left) and flow matching velocity ut (Xt ) (right).
+CFM loss in equation 9. Note that in this case one
+can also learn a continuous time t ∈ [0, T ] which allows more flexible sampling.
+The last remaining component is choosing the architecture for uθs . Let x =
+(x1 , . . . , xn ) be a reshaped state to n tokens. For example, each xi can represent
+a patch in an image x. Next, note that in each transition step we need to
+sample Y ∼ pθY |t (·|Xt ) by approximating the solution of the ODE in equation 8.
+Figure 4 DTM path, eq. 12.
+Therefore, to keep the sampling process efficient, we follow (Li et al., 2024) and
+θ
+use a small head g that generates all tokens in a batch and is fed with latents from a large backbone f θ . Our
+velocity model is defined as
+ θ 1 1
+
+θ
+uθs (y|t, xt ) = gs,t
+(y , ht ), . . . , gs,t
+(y n , hnt ) ,
+(13)
+where hit is the i-th output token of the backbone, i.e., [h1t , h2t , . . . , hnt ] = ftθ (xt ). See Figure 5 (DTM) for
+an illustration of this architecture. One limitation of this architecture worth mentioning is that in each
+transition step, each token y i is generated independently, which limits the power of this kernel. We discuss
+this in the experiments section but nevertheless demonstrate that DTM with this architecture still leads to
+state-of-the-art image generation model.
+5
+
+DTM
+
+ARTM
+
+FHTM
+
+Figure 5 Architectures of the methods suggested in the paper. Backbone (orange) is the main network (transformer);
+
+head (green) is a small network (2% backbone parameters); blue tokens use full attention, gray tokens are causal; uis is
+the output velocity.
+Connection to flow matching Although flow matching (Lipman et al., 2022; Liu et al., 2022; Albergo and
+Vanden-Eijnden, 2022) is a deterministic process while DTM samples from a stochastic transition kernel in
+each step, a connection between the two is revealed by noting that the expectation of a DTM step coincides
+with Flow Matching Euler step, i.e.,
+
+E [Y |Xt = x] = E [XT − X0 |Xt = x] = ut (x),
+
+(14)
+
+which is exactly the marginal velocity in flow matching, see Figure 3. In fact, as T → ∞ (or equivalently,
+steps are getting smaller), DTM is becoming more and more deterministic, converging to FM with Euler step,
+providing a novel and unexpected elementary proof (i.e., without the continuity equation) for FM marginal
+velocity. In Appendix C we prove
+Theorem 1. (informal) As the number of steps increases, T → ∞, DTM converges to Euler step FM,
+Xt+k ≈ xt +
+
+k
+E [XT − X0 |Xt = xt ] ,
+T
+
+as k/T → 0, where Xℓ , ∀ℓ > t is defined by Algorithm 2 with a optimally trained pθY |t .
+We attribute the empirical success of DTM over flow matching to its more elaborate kernel.
+Autoregressive Transition Matching Our second instance of TM is geared towards incorporating state-of-the-art
+
+media generation in autoregressive models, and utilizes the following choices:
+ARTM:
+
+Supervising process
+
+Xt independent linear
+
+Parametrization
+
+Modeling
+
+Y = Xt+1
+
+<i
+B = Y | A = (t, Xt , Xt+1
+)
+i
+
+In this case we use a novel supervising process we call independent linear process, defined by
+
+
+t
+t
+Xt = 1 −
+X0,t + XT , t ∈ [T ],
+T
+T
+
+(15)
+
+where X0,t ∼ N (0, I), t ∈ [T ] are all i.i.d. samples. Sampling qt,t+1|T (·|XT ) is done by sampling X0,t and
+X0,t+1 and using 15. Although the independent linear process has the same marginals qt as the linear process
+in equation 10, it enjoys better regularity of the conditional qt+1|t (·|xt ), see Figure 6 for an illustration, and as
+demonstrated later in experiments is key for building state-of-the-art Autoregressive image generation models.
+For the transition kernel we use an Autoregressive
+(AR) model with the choice of Y = Xt+1 . As
+before, we let a state written as series of tokens
+x = (x1 , . . . , xn ) and write the target kernel qt+1|t
+using the probability chain rule (as usual in AR
+modeling),
+qt+1|t (Xt+1 |Xt ) =
+
+n
+Y
+i=1
+
+i
+i
+<i
+qt+1|t
+(Xt+1
+|Xt , Xt+1
+),
+
+Figure 6 Linear process (left) and independent linear process
+(right) showing possible Xt+1 given a sample Xt . The independent process has much wider support for Xt+1 given Xt .
+
+6
+
+<1
+<i
+i
+where Xt+1
+is the empty state. We will learn to sample from qt+1|t
+using FM with A = (t, Xt , Xt+1
+) and
+<i
+i
+θ i
+B = Xt+1 . That is, we learn a velocity field us (y |t, xt , xt+1 ) trained with the CFM loss in equation 9. This
+method builds upon the initial idea (Li et al., 2024) that uses such AR modeling to map in a single transition
+step from X0 to XT using diffusion, and in that sense ARTM is a generalization of that method. Lastly the
+architecture for uθs is based on a similar construction to DTM with a few, rather minor changes. Using the
+same notation for the head g θ and backbone f θ models we define
+θ
+i
+i
+uθs (y i |t, xt , x<i
+t+1 ) = gs,t (y , ht+1 ),
+
+(16)
+
+with hit+1 = ftθ (xt , x<i
+t+1 ). Figure 5 (ARTM) shows an illustration of this architecture.
+Full-History ARTM We consider a variant of ARTM that allows full "teacher-forcing" training and consequently
+
+provides a good candidate to be incorporated into multimodal AR model.
+FHTM:
+
+Supervising process
+
+Parametrization
+
+Modeling
+
+X≤t independent linear
+
+Y = Xt+1
+
+<i
+B = Y i | A = (X0 , . . . , Xt , Xt+1
+)
+
+The idea is to use the full history of states, namely considering the kernel
+qt+1|0,...,t (Xt+1 |X0 , . . . , Xt ) =
+
+n
+Y
+
+i
+i
+<i
+qt+1|0,...,t
+(Xt+1
+|X0 , . . . , Xt , Xt+1
+),
+
+(17)
+
+i=1
+<i
+i
+and train an FM sampler from qt+1|0,...,t
+with the choices A = (X0 , . . . , Xt , Xt+1
+) (no need to add time t due
+i
+to the full state sequence) and B = Xt+1 . The architecture of the velocity us is defined by
+θ i
+i
+uθs (y i |x0 , . . . , xt , x<i
+t+1 ) = gs (y , ht+1 ),
+
+(18)
+
+with hit+1 = f θ (x0 , . . . , xt , x<i
+t+1 ) and we take f to be fully causal. See Figure 5 (FHTM).
+
+3
+
+Related work
+
+Diffusion and flows We draw the connection to previous works from the perspective of transition matching.
+
+Diffusion models (Sohl-Dickstein et al., 2015; Ho et al., 2020; Song et al., 2022; Kingma et al., 2023) can
+be seen as an instance of TM by choosing D in the loss (5) to be the KL divergence, derived in diffusion
+literature as the variational lower bound (Kingma et al., 2013). The popular ϵ-prediction (Ho et al., 2020) in
+transition matching formulation is achieved by the design choices
+ϵ-prediction:
+
+Supervising process
+
+Parametrization
+
+Modeling
+
+Xt = σt X0 + αt XT
+
+Y = X0
+
+Y |Xt ∼ N Y | ϵθt (Xt ), wt2 I
+
+
+
+where (σt , αt ) is the scheduler, and non-zero wt reproduces the sampling algorithm in (Ho et al., 2020), while
+taking the limit wt → 0 yields the sampling of (Song et al., 2022). Similarly, x-prediction (Kingma et al.,
+2023) is achieved by the parametrization Y = XT . In contrast to these work, our TM instantiations use more
+expressive kernel modeling. Relation to flow matching(Lipman et al., 2022; Liu et al., 2022; Albergo and
+Vanden-Eijnden, 2022) is discussed in Section 2.2. Generator matching (Holderrieth et al., 2025) generalizes
+diffusion and flow models to general continuous time Markov process modeled with arbitrary generators,
+while we focus on discrete time Markov processes. Another line of works adopted supervision processes that
+transition between different resolutions; (Jin et al., 2025) used flow matching with a particular coupling
+between different resolution as the kernel modeling; (Yuan et al., 2024) implemented a similar scheme but
+allowed the FM to be dependent on the previous states (frames) in an AR manner.
+Autoregressive image generation Early progress in text-to-image generation was achieved using autoregressive
+
+models over discrete latent spaces (Ramesh et al., 2021; Ding et al., 2021; Yu et al., 2022), with recent
+advances (Tian et al., 2024; Sun et al., 2024; Han et al., 2024) claiming to surpass flow-based approaches. A
+complementary line of work explores autoregressive modeling directly in continuous space (Li et al., 2024;
+7
+
+FM
+
+MAR
+
+FHTM (Ours)
+
+DTM (Ours)
+
+FM
+
+MAR
+
+FHTM (Ours)
+
+DTM (Ours)
+
+“A richly textured oil painting of a young badger delicately sniffing a yellow rose next to a tree trunk. A small waterfall
+can be seen in the background.”
+
+“a robot holding a sign with "Let’s PAINT!" written on it”
+
+“The Statue of Liberty with the face of an owl”
+
+“a blue airplane taxiing on a runway with the sun behind it”
+
+“a racoon holding a shiny red apple over its head”
+
+“A green sign that says "Very Deep Learning" and is at the edge of the Grand Canyon.”
+
+Figure 7 Samples comparison of our DTM, FHTM vs. FM, and MAR; Images were generated on similar DiT models
+
+trained for 1M iterations.
+
+Tschannen et al., 2024), demonstrating some advantages over discrete methods. In (Fan et al., 2024) this
+direction is scaled further, achieving SOTA results. In our experiments we compare these models in controlled
+setting and show that our autoregressive transition matching variants improves upon these models and achieves
+SOTA text-to-image performance with a fully causal architecture.
+
+4
+
+Experiments
+
+We evaluate the performance of our Transition Matching (TM) variants—Difference TM (DTM), with T = 32
+TM steps, Autoregressive TM (ARTM-2,3) with T = 2, 3 (resp.), and Full History TM (FHTM-2,3) with
+T = 2, 3 (resp.) — on the text-to-image generation task. In Appendix B we provide training and sampling
+pseudocodes of the three variants in Algorithms 3-8, and python code for training in Figures 25,26, and 27.
+Our baselines include flow matching (FM) (Esser et al., 2024), continuous-token autoregressive (AR) and
+masked AR (MAR) (Li et al., 2024), and discrete-token AR (Yu et al., 2022) and MAR (Chang et al., 2022).
+For continuous-token MAR we include two baselines: the original truncated Gaussian scheduler version (Li
+et al., 2024), and the cosine scheduler used by Fluid (MAR-Fluid) (Fan et al., 2024).
+Datasets and metrics Training dataset is a collection of 350M licensed Shutterstock image-caption pairs. Images
+
+are of 256 × 256 × 3 resolution and captions span 1–128 tokens embedded with the CLIP tokenizer (Radford
+et al., 2021). Consistent with prior work (Rombach et al., 2022), for continuous state space, the images
+are embedded using the SDXL-VAE (Podell et al., 2023) into a 32 × 32 × 4 latent space, and subsequently
+all model training are done within this latent space. For discrete state space, images are tokenized with
+Chameleon-VQVAE (Chameleon-Team, 2025). Evaluation datasets are PartiPrompts (Yu et al., 2022) and
+MS-COCO (Lin et al., 2015) text/image benchmarks. And the reported metrics are: CLIPScore (Hessel et al.,
+2022), that emphasize prompt alignment; Aesthetics (Schuhmann et al., 2022) and DeQA Score (You et al.,
+2025) that focus on image quality; PickScore (Kirstain et al., 2023), ImageReward (Xu et al., 2023a), and
+UnifiedReward (Wang et al., 2025) which are human preference-based and consider both image quality and
+text adherence. Additionally, we report results on the GenEval (Ghosh et al., 2023) benchmark.
+Architecture and optimization All experiments are performed with the same 1.7B parameters DiT backbone
+(f θ ) (Peebles and Xie, 2023), excluding a single case in which we compare to a standard LLM architecture (Vaswani et al., 2023; Meta, 2024). Methods that require a small flow head (g θ ), replace the final linear
+layer with a 40M parameters MLP (Li et al., 2024). Text conditioning is embedded through a Flan-UL2
+encoder (Tay et al., 2022) and injected via cross attention layers, or as prefix in the single case of the LLM
+architecture. Finally, the models are trained for 500K iterations with a 2048 batch size. Precise details are in
+
+8
+
+Appendix A.1. We aim to facilitate a fair and useful comparison between methods in large scale by fixing the
+training data, using the same size architectures with identical backbone (excluding the LLM architecture that
+use standard transformer backbone), and same optimization hyper-parameters. To this end, we restrict our
+comparison to baselines which we re-implemented.
+
+4.1
+
+Main results: Text-to-image generation
+
+Our main evaluation results are reported in Tables 1 and 7 (in Appendix) on the DiT architecture. We find
+that DTM outperforms all baselines, and yields the best results across all metrics except the CLIPScore, where
+on the PartiPrompts benchmark it is a runner-up to MAR and our ARTM-3 and FHTM-3. On the MS-COCO
+benchmark, the discrete-state space models achieve the highest CLIPScore but lag behind on all other metrics,
+as well as on the GenEval benchmark. DTM shows a considerable gain in text adherence over the baseline
+FM and sets a new SOTA on the text-to-image task. Next, our AR kernels with 3 TM steps: ARTM-3 and
+FHTM-3, demonstrate a significant improvement compared to the AR baseline, see comparison of samples in
+Figure 15 in the Appendix. When compared to MAR, ARTM-3 and FHTM-3 have comparable CLIPScore,
+but improve considerably on all other image quality metrics, where this is also noticeable qualitatively in
+Figure 7 and Figures 11-14 in the Appendix. GenEval results are reported in Table 2 and show overall DTM is
+leading with FHTM-3/ARTM-3 and MAR closesly follows. To our knowledge, FHTM is the first fully causal
+model to match FM performance on text-to-image task in continuous domain, with improved text alignment.
+Inference with activation caching. NFE∗ counts only
+backbone model evaluation (f ). LLM and DiT have comparable number of parameters.
+
+Table 1 Evaluation of TM vs. baselines on PartiPrompts.
+
+†
+
+θ
+
+Arch
+
+NFE∗
+
+MAR-discrete
+MAR
+MAR-Fluid
+FM
+
+DiT
+DiT
+DiT
+DiT
+
+256
+256
+256
+256
+
+26.8
+27.0
+26.0
+26.0
+
+20.7
+20.7
+20.5
+21.0
+
+0.14
+0.33
+0.07
+0.23
+
+4.31
+4.26
+3.82
+4.78
+
+5.15
+4.95
+4.74
+5.29
+
+2.48
+2.36
+2.36
+2.55
+
+DTM
+
+DiT
+
+32
+
+26.8
+
+21.2
+
+0.53
+
+5.12
+
+5.42
+
+2.65
+
+DiT
+DiT
+
+256
+256
+
+26.7
+24.9
+
+20.4
+20.1
+
+−0.01
+−0.43
+
+3.74
+3.41
+
+4.81
+4.50
+
+2.38
+2.27
+
+DiT
+DiT
+DiT
+DiT
+LLM
+
+2 × 256
+2 × 256
+3 × 256
+3 × 256
+3 × 256
+
+26.8
+26.8
+27.0
+27.0
+27.0
+
+20.8
+20.8
+20.9
+20.9
+21.0
+
+0.29
+0.30
+0.38
+0.31
+0.43
+
+4.49
+4.59
+4.77
+4.77
+5.02
+
+5.03
+5.13
+5.21
+5.15
+5.30
+
+2.37
+2.44
+2.53
+2.44
+2.54
+
+Attention Kernel
+
+Baseline
+
+Full
+
+TM
+
+AR-discrete
+AR†
+
+Baseline
+
+Causal
+TM
+
+†
+
+ARTM−2†
+FHTM−2†
+ARTM−3†
+FHTM−3†
+FHTM−3†
+
+CLIPScore ↑ PickScore ↑ ImageReward ↑ UnifiedReward ↑ Aesthetic ↑ DeQA Score ↑
+
+Table 2 Evaluation of TM versus baselines on GenEval; same settings as Table 1.
+Arch
+
+NFE∗
+
+MAR-discrete
+MAR
+MAR-Fluid
+FM
+
+DiT
+DiT
+DiT
+DiT
+
+256
+256
+256
+256
+
+TM
+
+DTM
+
+DiT
+
+32
+
+0.54
+
+Baseline
+
+AR-discrete†
+AR†
+
+DiT
+DiT
+
+256
+256
+
+0.41
+0.34
+
+ARTM−2†
+
+DiT
+DiT
+DiT
+DiT
+LLM
+
+2 × 256
+2 × 256
+3 × 256
+3 × 256
+3 × 256
+
+0.49
+0.48
+0.51
+0.52
+0.49
+
+0.95
+0.96
+0.95
+0.98
+0.94
+
+Attention Kernel
+
+Baseline
+
+Full
+
+Causal
+TM
+
+FHTM−2†
+ARTM−3†
+FHTM−3†
+FHTM−3†
+
+Overall ↑ Single-object ↑ Two-objects ↑ Counting ↑ Colors ↑ Position ↑ Color Attribute ↑
+0.44
+0.52
+0.44
+0.47
+
+0.86
+0.98
+0.90
+0.91
+
+0.43
+0.56
+0.33
+0.52
+
+0.37
+0.43
+0.37
+0.27
+
+0.93
+
+0.58
+
+0.35
+
+0.79
+
+0.20
+
+0.46
+
+0.96
+0.86
+
+0.40
+0.26
+
+0.33
+0.15
+
+0.60
+0.63
+
+0.07
+0.06
+
+0.19
+0.15
+
+0.51
+0.48
+0.54
+0.54
+0.55
+
+0.39
+0.25
+0.41
+0.44
+0.37
+
+0.79
+0.78
+0.79
+0.74
+0.69
+
+0.11
+0.09
+0.16
+0.16
+0.17
+
+0.27
+0.37
+0.28
+0.34
+0.29
+
+9
+
+0.66
+0.73
+0.76
+0.71
+
+0.13
+0.11
+0.12
+0.12
+
+0.29
+0.38
+0.28
+0.34
+
+Image generation with causal model Beyond improving prompt alignment and image quality in text-to-image
+
+task, a central goal of recent research (Zhou et al., 2024; Yu et al., 2023) is to develop multimodal models
+also capable of reasoning about images. This direction aligns naturally with our approach, as the fully causal
+FHTM variant enables seamless integration with large-language models (LLM) standard architecture, training,
+and inference algorithms. As a first step toward this goal, we demonstrate in Table 1 and 7 that FHTM,
+implemented with an LLM architecture replacing 2D with 1D positional encoding and input the text condition
+only at the first layer, can match and even surpass the performance of approximately the same size DiT
+architecture. Furthermore, it matches or improve upon all baselines across all metrics. Further implementation
+details are in Appendix A.1.
+
+4.2
+
+Evaluations
+
+Sampling efficiency One important benefit in the DTM variant is
+
+Table 3 FM and DTM sampling times.
+
+its sampling efficiency compared to flow matching. In Table 8 we
+Kernel time (sec) CLIPScore PickScore
+report CLIPScore and PickScore for DTM and FM for different
+FM
+10.8
+26.0
+21.0
+numbers of backbone and head steps while in Table 9 we log the
+1.6
+26.8
+21.1
+DTM
+corresponding forward times. Notably, the number of backbone
+forwards in DTM sampling can be reduced considerably without
+sacrificing generation quality. Table 3 presents the superior sampling efficiency of DTM over FM: DTM achieves
+state-of-the-art results with only 16 backbone forwards, leading to an almost 7-fold speedup compared to FM,
+which requires 128 backbone forwards for optimal quality in this case. In contrast to DTM, ARTM/FHTM
+do not offer any speed-up, in fact they require backbone forwards equal to the number of transition steps
+times the number of image tokens, as specified in Tables 1,2,7; Figure 7 reports CLIPScore and PickScore for
+different number of head forwards which demonstrates that this number can be reduced up to 4 with some
+limited reduction in performance for ARTM/FHTM sampling.
+Dependent vs. independent linear process To highlight the impact of the supervising process, we compare the
+
+linear process (10), where X0 is sampled once for all t ∈ [T ], with the independent linear process (15), where
+X0,t is sampled for each t ∈ [T ] independently, on our autoregressive kernels: ARTM-3 and FHTM-3. The
+models are trained for 100K iterations and CLIPScore and PickScore are evaluated every 10K iterations. As
+shown in Figure 9, the independent linear process is far superior to the linear process on these kernels, see
+further discussion in Appendix A.4.
+DTM Kernel expressiveness The DTM kernel (see equation 13) generates each token y i of dimension 2 × 2 × 4,
+
+corresponding to an image patch, independently in each transition step. This architecture choice is done
+mainly for performance reasons to allow efficient transitions. In Figure 10 we compare performance using
+a higher dimension y i , corresponding to a 2 × 8 × 4 patches. As can be seen in these graphs, performance
+improves for this larger patch kernel for low number of transition steps (1-4 steps) and surprisingly stays
+almost constant for very low number of head step, up to even a single step. The fact that performance does
+not improve for larger number of transition steps can be partially explained with Theorem 1 that shows that
+larger number of steps result in a simpler transition kernel (which in the limit coincides with flow matching).
+
+5
+
+Conclusions
+
+We introduce Transition Matching (TM), a novel generative paradigm that unifies and generalizes diffusion,
+flow and continuous autoregressive models. We investigate three instances of TM: DTM, which surpasses
+state-of-the-art flow matching in image quality and text alignment; and the causal ARTM and fully causal
+FHTM that achieve generation quality comparable to non-causal methods. The improved performance of
+ARTM/FHTM comes at the price of a higher sampling cost (e.g., see the NFE counts in Table 1). DTM,
+in contrast, requires less backbone forwards and leads to significant speed-up over flow matching sampling,
+see e.g., Table 3. Future research directions include improving the training and/or sampling via different
+time schedulers and distillation, as well as incorporating FHTM in a multimodal system. Our work does not
+introduce additional societal risks beyond those related to existing image generative models.
+
+10
+
+References
+Michael S Albergo and Eric Vanden-Eijnden. Building normalizing flows with stochastic interpolants. arXiv preprint
+arXiv:2209.15571, 2022.
+Chameleon-Team. Chameleon: Mixed-modal early-fusion foundation models, 2025. https://arxiv.org/abs/2405.09818.
+Huiwen Chang, Han Zhang, Lu Jiang, Ce Liu, and gledhhnddinerbdcilnulnfjWilliam T. Freeman. Maskgit: Masked
+generative image transformer, 2022. https://arxiv.org/abs/2202.04200.
+Yushen Chen, Zhikang Niu, Ziyang Ma, Keqi Deng, Chunhui Wang, Jian Zhao, Kai Yu, and Xie Chen. F5-tts: A
+fairytaler that fakes fluent and faithful speech with flow matching. arXiv preprint arXiv:2410.06885, 2024.
+Mostafa Dehghani, Basil Mustafa, Josip Djolonga, Jonathan Heek, Matthias Minderer, Mathilde Caron, Andreas
+Steiner, Joan Puigcerver, Robert Geirhos, Ibrahim Alabdulmohsin, Avital Oliver, Piotr Padlewski, Alexey Gritsenko,
+Mario Lučić, and Neil Houlsby. Patch n’ pack: Navit, a vision transformer for any aspect ratio and resolution, 2023.
+https://arxiv.org/abs/2307.06304.
+Prafulla Dhariwal and Alex Nichol. Diffusion models beat gans on image synthesis, 2021. https://arxiv.org/abs/2105.
+05233.
+Prafulla Dhariwal, Heewoo Jun, Christine Payne, Jong Wook Kim, Alec Radford, and Ilya Sutskever. Jukebox: A
+generative model for music, 2020. https://arxiv.org/abs/2005.00341.
+Ming Ding, Zhuoyi Yang, Wenyi Hong, Wendi Zheng, Chang Zhou, Da Yin, Junyang Lin, Xu Zou, Zhou Shao,
+Hongxia Yang, and Jie Tang. Cogview: Mastering text-to-image generation via transformers, 2021. https:
+//arxiv.org/abs/2105.13290.
+Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi, Dominik
+Lorenz, Axel Sauer, Frederic Boesel, Dustin Podell, Tim Dockhorn, Zion English, Kyle Lacey, Alex Goodwin,
+Yannik Marek, and Robin Rombach. Scaling rectified flow transformers for high-resolution image synthesis, 2024.
+https://arxiv.org/abs/2403.03206.
+Lijie Fan, Tianhong Li, Siyang Qin, Yuanzhen Li, Chen Sun, Michael Rubinstein, Deqing Sun, Kaiming He, and
+Yonglong Tian. Fluid: Scaling autoregressive text-to-image generative models with continuous tokens, 2024.
+https://arxiv.org/abs/2410.13863.
+Dhruba Ghosh, Hanna Hajishirzi, and Ludwig Schmidt. Geneval: An object-focused framework for evaluating
+text-to-image alignment, 2023. https://arxiv.org/abs/2310.11513.
+Jian Han, Jinlai Liu, Yi Jiang, Bin Yan, Yuqi Zhang, Zehuan Yuan, Bingyue Peng, and Xiaobing Liu. Infinity: Scaling
+bitwise autoregressive modeling for high-resolution image synthesis, 2024. https://arxiv.org/abs/2412.04431.
+Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Le Bras, and Yejin Choi. Clipscore: A reference-free evaluation
+metric for image captioning, 2022. https://arxiv.org/abs/2104.08718.
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models, 2020. https://arxiv.org/abs/
+2006.11239.
+Peter Holderrieth, Marton Havasi, Jason Yim, Neta Shaul, Itai Gat, Tommi Jaakkola, Brian Karrer, Ricky T. Q.
+Chen, and Yaron Lipman. Generator matching: Generative modeling with arbitrary markov processes, 2025.
+https://arxiv.org/abs/2410.20587.
+Yang Jin, Zhicheng Sun, Ningyuan Li, Kun Xu, Kun Xu, Hao Jiang, Nan Zhuang, Quzhe Huang, Yang Song,
+Yadong Mu, and Zhouchen Lin. Pyramidal flow matching for efficient video generative modeling, 2025. https:
+//arxiv.org/abs/2410.05954.
+Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine. Elucidating the design space of diffusion-based generative
+models. Advances in neural information processing systems, 35:26565–26577, 2022.
+Diederik P Kingma, Max Welling, et al. Auto-encoding variational bayes, 2013.
+Diederik P. Kingma, Tim Salimans, Ben Poole, and Jonathan Ho. Variational diffusion models, 2023. https:
+//arxiv.org/abs/2107.00630.
+Yuval Kirstain, Adam Polyak, Uriel Singer, Shahbuland Matiana, Joe Penna, and Omer Levy. Pick-a-pic: An open
+dataset of user preferences for text-to-image generation, 2023. https://arxiv.org/abs/2305.01569.
+
+11
+
+Black Forest Labs. Flux. https://github.com/black-forest-labs/flux, 2024.
+Tianhong Li, Yonglong Tian, He Li, Mingyang Deng, and Kaiming He. Autoregressive image generation without vector
+quantization. Advances in Neural Information Processing Systems, 37:56424–56445, 2024.
+Tsung-Yi Lin, Michael Maire, Serge Belongie, Lubomir Bourdev, Ross Girshick, James Hays, Pietro Perona, Deva
+Ramanan, C. Lawrence Zitnick, and Piotr Dollár. Microsoft coco: Common objects in context, 2015. https:
+//arxiv.org/abs/1405.0312.
+Yaron Lipman, Ricky TQ Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching for generative
+modeling. arXiv preprint arXiv:2210.02747, 2022.
+Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight and fast: Learning to generate and transfer data with
+rectified flow. arXiv preprint arXiv:2209.03003, 2022.
+Llama 3 Team Meta. The llama 3 herd of models, 2024. https://arxiv.org/abs/2407.21783.
+Alex Nichol and Prafulla Dhariwal. Improved denoising diffusion probabilistic models, 2021. https://arxiv.org/abs/
+2102.09672.
+Patrick, Robin Rombach, and Björn Ommer. Taming transformers for high-resolution image synthesis, 2021. https:
+//arxiv.org/abs/2012.09841.
+William Peebles and Saining Xie. Scalable diffusion models with transformers, 2023. https://arxiv.org/abs/2212.09748.
+Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe Penna, and Robin
+Rombach. Sdxl: Improving latent diffusion models for high-resolution image synthesis, 2023. https://arxiv.org/
+abs/2307.01952.
+A Polyak, A Zohar, A Brown, A Tjandra, A Sinha, A Lee, A Vyas, B Shi, CY Ma, CY Chuang, et al. Movie gen: A
+cast of media foundation models, 2025. URL https://arxiv. org/abs/2410.13720, page 51.
+Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry, Amanda
+Askell, Pamela Mishkin, Jack Clark, Gretchen Krueger, and Ilya Sutskever. Learning transferable visual models
+from natural language supervision, 2021. https://arxiv.org/abs/2103.00020.
+Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena, Yanqi Zhou, Wei
+Li, and Peter J. Liu. Exploring the limits of transfer learning with a unified text-to-text transformer, 2023.
+https://arxiv.org/abs/1910.10683.
+Aditya Ramesh, Mikhail Pavlov, Gabriel Goh, Scott Gray, Chelsea Voss, Alec Radford, Mark Chen, and Ilya Sutskever.
+Zero-shot text-to-image generation, 2021. https://arxiv.org/abs/2102.12092.
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. High-resolution image
+synthesis with latent diffusion models, 2022. https://arxiv.org/abs/2112.10752.
+Christoph Schuhmann, Romain Beaumont, Richard Vencu, Cade Gordon, Ross Wightman, Mehdi Cherti, Theo
+Coombes, Aarush Katta, Clayton Mullis, Mitchell Wortsman, Patrick Schramowski, Srivatsa Kundurthy, Katherine
+Crowson, Ludwig Schmidt, Robert Kaczmarczyk, and Jenia Jitsev. Laion-5b: An open large-scale dataset for
+training next generation image-text models, 2022. https://arxiv.org/abs/2210.08402.
+Neta Shaul, Ricky T. Q. Chen, Maximilian Nickel, Matt Le, and Yaron Lipman. On kinetic optimal probability paths
+for generative models, 2023. https://arxiv.org/abs/2306.06626.
+Jascha Sohl-Dickstein, Eric A. Weiss, Niru Maheswaranathan, and Surya Ganguli. Deep unsupervised learning using
+nonequilibrium thermodynamics, 2015. https://arxiv.org/abs/1503.03585.
+Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models, 2022. https://arxiv.org/abs/
+2010.02502.
+Yang Song, Jascha Sohl-Dickstein, Diederik P. Kingma, Abhishek Kumar, Stefano Ermon, and Ben Poole. Score-based
+generative modeling through stochastic differential equations, 2021. https://arxiv.org/abs/2011.13456.
+Peize Sun, Yi Jiang, Shoufa Chen, Shilong Zhang, Bingyue Peng, Ping Luo, and Zehuan Yuan. Autoregressive model
+beats diffusion: Llama for scalable image generation, 2024. https://arxiv.org/abs/2406.06525.
+Yi Tay, Mostafa Dehghani, Vinh Q Tran, Xavier Garcia, Jason Wei, Xuezhi Wang, Hyung Won Chung, Siamak Shakeri,
+Dara Bahri, Tal Schuster, et al. Ul2: Unifying language learning paradigms. arXiv preprint arXiv:2205.05131, 2022.
+
+12
+
+Keyu Tian, Yi Jiang, Zehuan Yuan, Bingyue Peng, and Liwei Wang. Visual autoregressive modeling: Scalable image
+generation via next-scale prediction, 2024. https://arxiv.org/abs/2404.02905.
+Michael Tschannen, Cian Eastwood, and Fabian Mentzer. Givt: Generative infinite-vocabulary transformers, 2024.
+https://arxiv.org/abs/2312.02116.
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz Kaiser, and Illia
+Polosukhin. Attention is all you need, 2023. https://arxiv.org/abs/1706.03762.
+Yibin Wang, Yuhang Zang, Hao Li, Cheng Jin, and Jiaqi Wang. Unified reward model for multimodal understanding
+and generation, 2025. https://arxiv.org/abs/2503.05236.
+Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and Yuxiao Dong. Imagereward:
+Learning and evaluating human preferences for text-to-image generation, 2023a. https://arxiv.org/abs/2304.05977.
+Yilun Xu, Mingyang Deng, Xiang Cheng, Yonglong Tian, Ziming Liu, and Tommi Jaakkola. Restart sampling for
+improving generative processes. Advances in Neural Information Processing Systems, 36:76806–76838, 2023b.
+Zhiyuan You, Xin Cai, Jinjin Gu, Tianfan Xue, and Chao Dong. Teaching large language models to regress accurate
+image quality scores using score distribution, 2025. https://arxiv.org/abs/2501.11561.
+Jiahui Yu, Yuanzhong Xu, Jing Yu Koh, Thang Luong, Gunjan Baid, Zirui Wang, Vijay Vasudevan, Alexander
+Ku, Yinfei Yang, Burcu Karagol Ayan, Ben Hutchinson, Wei Han, Zarana Parekh, Xin Li, Han Zhang, Jason
+Baldridge, and Yonghui Wu. Scaling autoregressive models for content-rich text-to-image generation, 2022. https:
+//arxiv.org/abs/2206.10789.
+Lili Yu, Bowen Shi, Ramakanth Pasunuru, Benjamin Muller, Olga Golovneva, Tianlu Wang, Arun Babu, Binh Tang,
+Brian Karrer, Shelly Sheynin, et al. Scaling autoregressive multi-modal models: Pretraining and instruction tuning.
+arXiv preprint arXiv:2309.02591, 2023.
+Zhihang Yuan, Yuzhang Shang, Hanling Zhang, Tongcheng Fang, Rui Xie, Bingxin Xu, Yan Yan, Shengen Yan, Guohao
+Dai, and Yu Wang. E-car: Efficient continuous autoregressive image generation via multistage modeling, 2024.
+https://arxiv.org/abs/2412.14170.
+Chunting Zhou, Lili Yu, Arun Babu, Kushal Tirumala, Michihiro Yasunaga, Leonid Shamis, Jacob Kahn, Xuezhe Ma,
+Luke Zettlemoyer, and Omer Levy. Transfusion: Predict the next token and diffuse images with one multi-modal
+model, 2024. https://arxiv.org/abs/2408.11039.
+
+13
+
+Contents
+1 Introduction
+
+1
+
+2 Transition Matching
+2.1 General framework . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+2.2 Transition Matching made practical . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+3
+3
+5
+
+3 Related work
+
+7
+
+4 Experiments
+4.1 Main results: Text-to-image generation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+4.2 Evaluations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+8
+9
+10
+
+5 Conclusions
+
+10
+
+A Experiments
+A.1 Implementation details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.2 Main results: Text-to-image generation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.3 Sampling efficiency . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.4 Dependent vs. independent linear process . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.5 DTM Kernel expressiveness . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.6 Scheduler ablation for independent linear process . . . . . . . . . . . . . . . . . . . . . . . . .
+A.7 Additional generated images comparison . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.8 Generation process visualization . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+A.9 Classifier free guidance sensitivity . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+15
+15
+15
+17
+18
+19
+19
+20
+25
+29
+
+B Training and sampling algorithms
+
+31
+
+C Convergence of DTM to flow matching
+C.1 The DTM case . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+38
+40
+
+14
+
+Appendix
+A
+
+Experiments
+
+A.1
+
+Implementation details
+
+DiT architecture The DiT architecture (Peebles and Xie, 2023) uses 24 blocks of a self-attention layer
+followed by cross attention layer with the text embedding (Raffel et al., 2023), with a 2048 hidden dimension,
+16 attention heads, and utilize a 3D positional embedding (Dehghani et al., 2023). Embedded image (Podell
+et al., 2023) size is 32 × 32 × 4 and input to the DiT trough a patchify layer with patch size of 2 × 2 × 4. The
+total number of parameters is 1.7B.
+LLM architecture The LLM architecture (Meta, 2024) is similar to the DiT with the following differences: (i)
+time injection is removed, (ii) cross attention layer is removed and text embedding is input as a prefix (iii) it
+uses a simple 1D instead of 3D positional embedding. To compensate for reduction in number of parameters,
+we increase the number of self-attention layers to 34, reaching 1.7B total number of parameters (comparable
+to the DiT).
+Flow head architecture Following (Li et al., 2024) we use an MLP with 6 layers and a hidden dimension of
+1024. to convert from the backbone hidden dimension (2048) to the MLP hidden dimension (1024) we use a
+simple linear layer. Finally, we replace the time input with AdaLN(Peebles and Xie, 2023) time injection.
+Optimization The models are trained for 500K iterations, with a 2048 total batch size, 1 ∗ e−4 constant
+learning rate and 2K iterations warmup.
+Classifier free guidance To support classifier free guidance (CFG), during training, with probability of 0.15,
+we drop the text prompt and replace it with empty prompt. Following (Li et al., 2024), during sampling, we
+apply CFG to the velocity of the flow head (g θ ) with a guidance scale of 6.5.
+
+A.2
+
+Main results: Text-to-image generation
+
+Additional Kernels and Baselines Similar to the extension of the AR kernel to ARTM, We extend the MARFluid kernel to 2 and 3 transition steps, resulting with the MARTM−2 and MARTM−3 kernels. Furthermore,
+we investigate the performance of the Restart sampling algorithm (Xu et al., 2023b) on the FM kernel, were
+noise is added during the sampling process. We follow the authors’ suggestion and perform 1 restart from
+t = 0.6 to t = 0.4, 3 restarts from t = 0.8 to t = 0.6, and an additional 3 restarts from t = 1 to t = 0.8. The
+sampling is performed on a base of 1000 steps, resulting with a total of 2400 NFE. As an additional baseline,
+we sample the FM kernel with 2400 NFE. Results can be found in Tables 4,5,6.
+Table 4 Evaluation of MARTM and the Restart sampling algorithm baselines on PartiPrompts.
+Attention Kernel
+
+Baseline
+
+Full
+
+Arch NFE∗ CLIPScore ↑ PickScore ↑ ImageReward ↑ UnifiedReward ↑ Aesthetic ↑ DeQAScore ↑
+
+MAR-Fluid
+MARTM−2
+MARTM−3
+
+DiT
+DiT
+DiT
+
+256
+256
+256
+
+26.0
+26.7
+26.4
+
+20.5
+20.9
+20.9
+
+0.07
+0.36
+0.25
+
+3.82
+4.69
+4.48
+
+4.74
+5.13
+5.11
+
+2.36
+2.42
+2.49
+
+FM
+FM
+FM-Restart
+
+DiT
+DiT
+DiT
+
+256
+2400
+2400
+
+26.0
+26.0
+26.1
+
+21.0
+21.1
+21.1
+
+0.23
+0.24
+0.34
+
+4.78
+4.81
+4.83
+
+5.29
+5.29
+5.31
+
+2.55
+2.55
+2.53
+
+Flow head NFE We ablate the number of NFE required by the flow head (g θ ) to reach best performance
+for each model. As shown in Figure 8, we observe the models reach saturation with relatively low NFE, and
+decide to report results on Tables 1, 7 and 2 with 64 NFE for the flow head.
+
+15
+
+Table 5 Evaluation of MARTM and the Restart sampling algorithm baselines on GenEval.
+Arch NFE∗ Overall ↑ Single-object ↑ Two-objects ↑ Counting ↑ Colors ↑ Position ↑ Color Attribute ↑
+
+Attention Kernel
+
+Baseline
+
+Full
+
+MAR-Fluid
+MARTM−2
+MARTM−3
+
+DiT
+DiT
+DiT
+
+256
+256
+256
+
+0.44
+0.51
+0.52
+
+0.90
+0.94
+0.91
+
+0.33
+0.55
+0.58
+
+0.37
+0.35
+0.41
+
+0.76
+0.77
+0.77
+
+0.12
+0.21
+0.14
+
+0.28
+0.32
+0.38
+
+FM
+FM
+FM-Restart
+
+DiT
+DiT
+DiT
+
+256
+2400
+2400
+
+0.47
+0.47
+0.49
+
+0.91
+0.91
+0.89
+
+0.52
+0.51
+0.59
+
+0.27
+0.25
+0.29
+
+0.71
+0.72
+0.73
+
+0.12
+0.14
+0.13
+
+0.34
+0.36
+0.38
+
+Table 6 Evaluation of MARTM and the Restart sampling algorithm baselines on MS-COCO.
+Arch NFE∗ CLIPScore ↑ PickScore ↑ ImageReward ↑ UnifiedReward ↑ Aesthetic ↑ DeQAScore ↑
+
+Attention Kernel
+
+Baseline
+
+Full
+
+MAR-Fulid
+MARTM−2
+MARTM−3
+
+DiT
+DiT
+DiT
+
+256
+256
+256
+
+25.5
+25.9
+25.7
+
+20.5
+21.0
+20.9
+
+−0.11
+0.17
+0.04
+
+3.94
+4.93
+4.67
+
+4.86
+5.33
+5.21
+
+2.38
+2.41
+2.45
+
+FM
+FM
+FM-Restart
+
+DiT
+DiT
+DiT
+
+256
+2400
+2400
+
+25.8
+25.8
+25.8
+
+21.1
+21.1
+21.1
+
+0.09
+0.09
+0.15
+
+5.00
+5.00
+5.11
+
+5.45
+5.45
+5.48
+
+2.47
+2.47
+2.44
+
+TM steps vs Flow head NFE for DTM We test the performance of the DTM variant as function of TM steps
+and Flow head NFE. As shown in Table 8, our DTM model achieve reach saturation about 16 TM steps and
+4 Flow head steps, according to CLIPScore and PickScore. Generation time for a single image on a single
+H100 GPU is provided in Table 9.
+Table 7 Evaluation of TM versus baselines on MS-COCO. † Inference is done with activation caching. NFE∗ counts
+
+only backbone model evaluation (f θ ). LLM and DiT have comparable number of parameters.
+Arch
+
+NFE∗
+
+MAR-discrete
+MAR
+MAR-Fulid
+FM
+
+DiT
+DiT
+DiT
+DiT
+
+256
+256
+256
+256
+
+26.6
+26.1
+25.5
+25.8
+
+20.6
+20.7
+20.5
+21.1
+
+0.01
+0.17
+−0.11
+0.09
+
+4.14
+4.62
+3.94
+5.00
+
+5.27
+5.06
+4.86
+5.45
+
+2.41
+2.34
+2.38
+2.47
+
+DTM
+
+DiT
+
+32
+
+26.2
+
+21.2
+
+0.22
+
+5.38
+
+5.55
+
+2.58
+
+DiT
+DiT
+
+256
+256
+
+26.7
+24.8
+
+20.3
+20.1
+
+−0.06
+−0.48
+
+3.83
+3.60
+
+4.93
+4.76
+
+2.34
+2.34
+
+DiT
+DiT
+DiT
+DiT
+LLM
+
+2 × 256
+2 × 256
+3 × 256
+3 × 256
+3 × 256
+
+25.9
+25.9
+26.1
+26.1
+26.1
+
+20.8
+20.8
+20.9
+21.0
+21.1
+
+0.07
+0.07
+0.11
+0.15
+0.24
+
+4.70
+4.78
+4.99
+5.23
+5.51
+
+5.19
+5.27
+5.35
+5.38
+5.53
+
+2.41
+2.45
+2.46
+2.41
+2.51
+
+Attention Kernel
+
+Baseline
+
+Full
+
+TM
+
+AR-discrete
+AR†
+
+Baseline
+
+Causal
+TM
+
+ARTM−2†
+FHTM−2†
+ARTM−3†
+FHTM−3†
+FHTM−3†
+
+†
+
+CLIPScore ↑ PickScore ↑ ImageReward ↑ UnifiedReward ↑ Aesthetic ↑ DeQAScore ↑
+
+16
+
+A.3
+
+Sampling efficiency
+
+Table 8 Performance of FM (c-d) and DTM (a-b) for different combinations of Head NFE and TM steps, computed on
+
+a subset of the PartiPrompts dataset (1024 out of 1632). Color intensity increases with higher performance.
+(b) DTM PickScore
+
+(a) DTM CLIPScore
+TM steps
+
+2
+
+4
+
+8
+
+16
+
+32
+
+64
+
+128
+
+15.8
+16.1
+17.9
+18.8
+18.9
+19.0
+19.0
+18.9
+
+17.0
+18.6
+21.1
+21.2
+21.3
+21.2
+21.3
+21.3
+
+20.4
+24.2
+25.4
+25.5
+25.5
+25.5
+25.4
+25.4
+
+22.8
+26.2
+26.7
+26.6
+26.7
+26.7
+26.7
+26.7
+
+23.2
+26.4
+26.8
+26.8
+26.8
+26.7
+26.8
+26.9
+
+23.2
+26.4
+26.7
+26.6
+26.6
+26.7
+26.6
+26.7
+
+23.0
+26.2
+26.5
+26.5
+26.5
+26.6
+26.4
+26.5
+
+22.8
+26.2
+26.5
+26.5
+26.4
+26.5
+26.5
+26.4
+
+1
+2
+4
+8
+16
+32
+64
+128
+
+Head NFE
+
+Head NFE
+
+1
+2
+4
+8
+16
+32
+64
+128
+
+TM steps
+
+1
+
+1
+
+2
+
+4
+
+8
+
+16
+
+32
+
+64
+
+128
+
+17.6
+17.7
+18.1
+18.3
+18.3
+18.3
+18.3
+18.3
+
+17.8
+18.3
+18.8
+18.8
+18.8
+18.8
+18.8
+18.8
+
+18.6
+19.7
+20.0
+20.0
+20.0
+20.0
+20.0
+20.0
+
+19.4
+20.6
+20.8
+20.8
+20.9
+20.9
+20.9
+20.8
+
+19.6
+20.9
+21.1
+21.1
+21.1
+21.1
+21.1
+21.1
+
+19.7
+21.0
+21.1
+21.1
+21.1
+21.1
+21.1
+21.1
+
+19.6
+21.0
+21.1
+21.1
+21.1
+21.1
+21.1
+21.1
+
+19.6
+21.0
+21.1
+21.2
+21.1
+21.1
+21.1
+21.1
+
+32
+
+64
+
+128
+
+(c) FM CLIPScore
+
+(d) FM PickScore
+
+Euler steps
+
+1
+
+2
+
+4
+
+8
+
+Euler steps
+
+16
+
+32
+
+64
+
+128
+
+1
+
+0 15.8 16.6 19.7 23.8 25.6 25.9 25.9 26.0
+
+2
+
+4
+
+8
+
+16
+
+0 17.9 18.0 18.7 20.0 20.8 21.0 21.0 21.0
+
+Table 9 DTM inference time (in seconds) for different combinations of Head NFE and TM steps on a single H100 GPU.
+
+Color intensity increases with runtime. Note that 0 head steps refers to FM.
+
+Head NFE (3.5 ms/step)
+
+TM steps (84 ms/step)
+
+0
+1
+2
+4
+8
+16
+32
+64
+128
+
+1
+
+2
+
+4
+
+8
+
+16
+
+32
+
+64
+
+128
+
+0.1
+0.1
+0.1
+0.1
+0.1
+0.1
+0.2
+0.3
+0.5
+
+0.2
+0.2
+0.2
+0.2
+0.2
+0.3
+0.4
+0.6
+1.1
+
+0.3
+0.4
+0.4
+0.4
+0.4
+0.6
+0.8
+1.2
+2.1
+
+0.7
+0.7
+0.7
+0.8
+0.9
+1.1
+1.6
+2.5
+4.3
+
+1.3
+1.4
+1.5
+1.6
+1.8
+2.2
+3.1
+4.9
+8.5
+
+2.7
+2.8
+2.9
+3.1
+3.6
+4.5
+6.3
+9.9
+17.0
+
+5.4
+5.6
+5.8
+6.3
+7.2
+9.0
+12.5
+19.7
+34.0
+
+10.8
+11.2
+11.6
+12.5
+14.3
+17.9
+25.1
+39.4
+68.1
+
+21.0
+
+27
+26
+
+20.5
+
+24
+
+PickScore
+
+CLIPScore
+
+25
+23
+22
+21
+
+ARTM 3-steps (DiT)
+FHTM 3-steps (DiT)
+FHTM 3-steps (LLM)
+
+20
+19
+
+1
+
+2
+
+4
+
+8
+
+16
+
+Head NFE
+
+32
+
+64
+
+20.0
+19.5
+
+ARTM 3-steps (DiT)
+FHTM 3-steps (DiT)
+FHTM 3-steps (LLM)
+
+19.0
+18.5
+
+128
+
+1
+
+2
+
+4
+
+8
+
+16
+
+Head NFE
+
+32
+
+64
+
+128
+
+Figure 8 Comparison of flow head NFE vs. CLIPScore (left), and PickScore (right) computed on the PartiPrompts
+
+dataset.
+
+17
+
+A.4
+
+Dependent vs. independent linear process
+
+Further analysis of the generated images reveals that the AR kernels are unable to learn the linear process,
+resulting in low quality image generation. We hypothesize that the AR kernels exploit the linear relationship
+between Xt and Xt+1 during training, which leads the model to learn a degenerate function and causes it to
+fail in inference.
+MS-COCO
+
+PartiPrompts
+
+26
+
+26
+
+24
+
+24
+22
+
+20
+18
+16
+
+ARTM:Dependent
+ARTM:Independent
+FHTM:Dependent
+FHTM:Independent
+
+14
+12
+10
+
+0
+
+20000
+
+40000
+
+60000
+
+Training iteration
+
+CLIPScore
+
+CLIPScore
+
+22
+
+20
+18
+
+ARTM:Dependent
+ARTM:Independent
+FHTM:Dependent
+FHTM:Independent
+
+16
+14
+12
+
+80000
+
+0
+
+20000
+
+40000
+
+60000
+
+Training iteration
+
+80000
+
+20.5
+20.0
+19.5
+
+19
+18
+
+ARTM:Dependent
+ARTM:Independent
+FHTM:Dependent
+FHTM:Independent
+
+17
+0
+
+20000
+
+40000
+
+60000
+
+Training iteration
+
+PickScore
+
+PickScore
+
+20
+
+19.0
+18.5
+
+ARTM:Dependent
+ARTM:Independent
+FHTM:Dependent
+FHTM:Independent
+
+18.0
+17.5
+17.0
+
+80000
+
+0
+
+20000
+
+40000
+
+60000
+
+Training iteration
+
+80000
+
+Figure 9 Dependent linear process (10) vs. Independent linear process (15) on the AR kernels: ARTM-3 and FHTM-3.
+The models are evaluated on the MS-COCO (left) and PartiPrompts (right) with CLIPScore and PickScore every 10K
+training iterations across 100K iterations. Observe that on the AR kernels trained with the independent linear process
+are far superior to the ones trained with the dependent linear process.
+
+18
+
+A.5
+
+DTM Kernel expressiveness
+
+26
+
+26.5
+
+25
+
+26.0
+
+24
+
+25.5
+
+CLIPScore
+
+CLIPScore
+
+27
+
+23
+22
+21
+19
+
+1
+
+2
+
+4
+
+8
+
+16
+
+TM steps
+
+32
+
+64
+
+Flow Head 2x2x4
+Flow Head 2x8x4
+
+23.5
+
+128
+
+1
+
+2
+
+4
+
+8
+
+16
+
+Head NFE
+
+32
+
+64
+
+128
+
+21.2
+
+21.0
+
+21.0
+
+20.5
+
+20.8
+
+20.0
+
+20.6
+
+PickScore
+
+PickScore
+
+24.5
+24.0
+
+Flow Head 2x2x4
+Flow Head 2x8x4
+
+20
+
+25.0
+
+19.5
+19.0
+
+1
+
+2
+
+4
+
+8
+
+16
+
+TM steps
+
+32
+
+64
+
+20.2
+20.0
+
+Flow Head 2x2x4
+Flow Head 2x8x4
+
+18.5
+
+20.4
+
+Flow Head 2x2x4
+Flow Head 2x8x4
+
+19.8
+19.6
+
+128
+
+1
+
+2
+
+4
+
+8
+
+16
+
+Head NFE
+
+32
+
+64
+
+128
+
+Figure 10 Impact of flow head patch size: 2 × 2 × 4 vs. 2 × 8 × 4, on the DTM performance, evaluated across varying
+
+numbers of TM steps (Left, with 32 Head NFE) and variying number of Head NFE (Right, with 32 TM steps). The
+metrics are CLIPScore (Top) and PickScore (Bottom) computed on the PartiPrompts dataset. On low number of TM
+steps, the larger flow head patch size shows an advantage in both metrics. On high number of TM steps, both patch
+sizes yield comparable results. This aligns with Theorem 1, which predicts that for infinitesimal steps size, the entries
+of Y ∈ Rd defined in equation 11 become independent.
+
+A.6
+
+Scheduler ablation for independent linear process
+
+We have experimented with two transition scheduler options: uniform (as described in 15) and "exponential",
+i.e., Tt ∈ {0, 0.5, 0.75, 1}. The results for ARTM and FHTM are reported in Table 10 and show almost the
+same performance with a slight benefit towards exponential in DiT architecture and these are used in our
+main implementations.
+Table 10 Comparison of uniform and exponential transition steps.
+
+MS-COCO
+
+PartiPrompts
+
+CLIPScore ↑ PickScore ↑ CLIPScore ↑ PickScore ↑
+
+Kernel Arch TM Steps
+
+Scheduler
+
+ARTM
+
+DiT
+
+3
+
+Uniform
+Exponential
+
+26.0
+26.1
+
+20.8
+20.9
+
+26.8
+27.0
+
+20.8
+20.9
+
+FHTM
+
+DiT
+
+3
+
+Uniform
+Exponential
+
+25.9
+26.1
+
+21.0
+21.0
+
+26.9
+27.0
+
+20.9
+20.9
+
+FHTM LLM
+
+3
+
+Uniform
+Exponential
+
+26.1
+26.1
+
+21.0
+21.1
+
+27.0
+27.0
+
+21.0
+21.0
+
+19
+
+A.7
+
+Additional generated images comparison
+FM
+
+MAR
+
+FHTM
+
+DTM
+
+“a coffee mug floating in the sky”
+
+”
+
+“The Alamo with bright white clouds above it”
+
+”
+
+“a tornado passing over a corn field”
+
+”
+
+“A raccoon wearing formal clothes, wearing a tophat and holding a cane. The raccoon is holding a garbage bag. Oil
+painting in the style of Rembrandt.”
+
+“a harp with a carved eagle figure at the top”
+Figure 11 Additional generated samples of FM, MAR, FHTM, and DTM with models that are trained for 1M iterations.
+
+20
+
+FM
+
+MAR
+
+FHTM
+
+DTM
+
+“A close-up photo of a wombat wearing a red backpack and raising both arms in the air. Mount Rushmore is in the
+background.”
+
+“a blue airplane taxiing on a runway with the sun behind it”
+
+“The Statue of Liberty with the face of an owl”
+
+“A photograph of a bird made of wheat bread and an egg.”
+
+“a living room with a large Egyptian statue in the corner”
+Figure 12 Additional generated samples of FM, MAR, FHTM, and DTM with models that are trained for 1M iterations.
+
+21
+
+FM
+
+MAR
+
+FHTM
+
+DTM
+
+“a blue wooden pyramid on top of a red plastic box”
+
+“A bowl of soup that looks like a monster knitted out of woo”
+
+“Portrait of a gecko wearing a train conductor’s hat and holding a flag that has a yin-yang symbol on it. Child’s crayon
+drawing.”
+
+“a dolphin in an astronaut suit”
+
+“a moose standing over a fox”
+Figure 13 Additional generated samples of FM, MAR, FHTM, and DTM with models that are trained for 1M iterations.
+
+22
+
+FM
+
+MAR
+
+FHTM
+
+DTM
+
+“a portrait of a statue of a pharaoh wearing steampunk glasses, white t-shirt and leather jacket. dslr photograph.”
+
+“panda mad scientist”
+
+“a futuristic city in synthwave style”
+Figure 14 Additional generated samples of FM, MAR, FHTM, and DTM with models that are trained for 1M iterations.
+
+23
+
+AR
+
+ARTM-2
+
+ARTM-3
+
+“a half-peeled banana”
+
+“beer”
+
+“a blue wall with a large framed watercolor painting of a mountain”
+
+“the word ’START’ ”
+Figure 15 Samples comparison of AR (left) vs. ARTM-2 (middle) vs. ARTM-3 (right) on models trained for 500K
+
+iteration with the DiT architecture.
+
+24
+
+A.8
+
+Generation process visualization
+
+“a comic about an owl family in the forest”
+
+“A photo of a maple leaf made of water.”
+
+“A tornado made of sharks crashing into a skyscraper. painting in the style of watercolor.”
+
+“A single beam of light enter the room from the ceiling. The beam of light is illuminating an easel. On the easel there is
+a Rembrandt painting of a raccoon”
+
+“the word ’START’ written in chalk on a sidewalk”
+Figure 16 Generation process of FM (first row), DTM (second row), and FHTM (third row) with models that are
+
+trained for 1M iterations. FM and DTM are visualized using a denoising estimation. FHTM-3 is visualized with 4
+intermediates per transition step.
+
+25
+
+“a photograph of an ostrich wearing a fedora and singing soulfully into a microphone”
+
+“An oil painting of two rabbits in the style of American Gothic, wearing the same clothes as in the original.”
+
+“a cloud in the shape of a teacup”
+
+“A map of the United States with a pin on San Francisco”
+
+“A giant cobra snake made from sushi”
+Figure 17 Generation process of FM (first row), DTM (second row), and FHTM (third row) with models that are
+
+trained for 1M iterations. FM and DTM are visualized using a denoising estimation. FHTM-3 is visualized with 4
+intermediates per transition step.
+
+26
+
+“a stained glass window of a panda eating bamboo”
+
+“a cross-section view of a walnut”
+
+“A photo of a lotus flower made of water.”
+
+“A map of the United States made out sushi. It is on a table next to a glass of red wine.”
+
+“a green pepper cut in half on a plate”
+Figure 18 Generation process of FM (first row), DTM (second row), and FHTM (third row) with models that are
+
+trained for 1M iterations. FM and DTM are visualized using a denoising estimation. FHTM-3 is visualized with 4
+intermediates per transition step.
+
+27
+
+“a cloud in the shape of a elephant”
+
+“A photo of a teddy bear made of water.”
+
+“a robot painted as graffiti on a brick wall. a sidewalk is in front of the wall, and grass is growing out of cracks in the
+concrete.”
+
+“a capybara”
+
+“A television made of water that displays an image of a cityscape at night.”
+Figure 19 Generation process of FM (first row), DTM (second row), and FHTM (third row) with models that are
+
+trained for 1M iterations. FM and DTM are visualized using a denoising estimation. FHTM-3 is visualized with 4
+intermediates per transition step.
+
+28
+
+A.9
+
+Classifier free guidance sensitivity
+21.25
+
+27
+
+21.00
+
+DTM (DiT)
+FHTM 3-step (LLM)
+FM (DiT)
+AR (DiT)
+AR-discrete (DiT)
+MAR (DiT)
+MAR-fluid (DiT)
+MAR-fluid-discrete (DiT)
+
+25
+24
+23
+22
+
+4
+
+6
+
+8
+
+10
+
+Guidance scale
+
+12
+
+20.75
+
+PickScore
+
+CLIPScore
+
+26
+
+20.50
+20.25
+20.00
+19.75
+19.50
+
+14
+
+4
+
+6
+
+8
+
+10
+
+Guidance scale
+
+12
+
+14
+
+Figure 20 CLIPScore vs. CFG guidance scale (left) and PickScore vs. CFG guidance scale (right) of DTM and FHTM
+variants, and the baselines: FM, AR, AR-Discrete, MAR, MAR-Fluid, MAR-Fluid-Discrete on the PartiPrompts
+dataset.
+
+29
+
+3
+
+4
+
+5
+
+6
+
+7
+
+8
+
+9
+
+10
+
+11
+
+12
+
+13
+
+14
+
+“A raccoon wearing formal clothes, wearing a tophat and holding a cane. The raccoon is holding a garbage bag. Oil
+painting in the style of Hokusai.”
+
+“a stop sign knocked over on a sidewalk”
+
+“a beach with a cruise ship passing by”
+
+“a spaceship hovering over The Alamo”
+
+“five red balls on a table”
+
+Figure 21 Classifier free guidance sensitivity for FM (first row), DTM (second row), and FHTM (third row) with
+
+models that are trained for 500k iterations.
+
+30
+
+B
+
+Training and sampling algorithms
+
+Algorithms 1 and 2 describe and training and sampling (resp.) of transition matching for a general supervision
+process, kernel parametrization, and kernel modeling. In this section, we provide training and sampling
+algorithms tailored to the specific desgin choices of our three variants: (i) DTM is described in Figure 22, (ii)
+ARTM is described in Figure 23, and (iii) FHTM is described in Figure 24. Additionally, we provide Python
+code of a training step for each variant: (i) DTM in Figure 25, (ii) ARTM in Figure 26, and (iii) FHTM in
+Figure 27.
+
+31
+
+Algorithm 3 DTM Training
+Require: pT
+Require: T
+1: while not converged do
+2:
+Sample XT ∼ pT
+3:
+Sample t ∼ U([T −1])
+4:
+5:
+6:
+7:
+8:
+9:
+10:
+11:
+12:
+13:
+14:
+
+▷ Data
+▷ Number of TM steps
+
+Sample X0 ∼N (0, Id )
+Xt ← 1 − Tt X0 + Tt XT
+Y ← XT − X0
+
+Sample (Xt , Y ) ∼ qt,Y |T (·|XT )
+
+ht ← ftθ (Xt )
+parallel for i = 1, ..., n do
+Sample Y0i ∼ N (0, Id/n )
+Sample s ∼ U([0, 1])
+Ysi ← (1 − s) Y0i + sY i
+ 2
+θ
+(Ysi , hit ) − Y i − Y0i
+Li (θ) ← gs,t
+
+L(θ) ← D̂(Y, pθY |t (·|Xt ))
+
+end for
+
+L(θ) ← n1
+
+i
+i L (θ)
+
+P
+
+15:
+θ ← θ − γ∇θ L
+16: end while
+17: return θ
+
+▷ Optimization step
+
+Algorithm 4 DTM Sampling
+Require: θ
+Require: T
+
+▷ Trained model
+▷ Number of TM steps
+
+1: Sample X0 ∼ N (0, Id )
+2: for t = 0 to T − 1 do
+3:
+4:
+5:
+6:
+7:
+
+ht ← f θ (Xt , t)
+parallel for i = 1, ..., n do
+Sample Y0i ∼ N (0, Id/n )
+
+θ
+Y i ← ode_solve Y0i , g·,t
+·, hit
+
+Sample Y ∼ pθY |t (·|Xt )
+
+end for
+
+8:
+Xt+1 ← Xt + T1 Y
+9: end for
+10: return XT
+
+Sample Xt+1 ∼ qt+1|t,Y (·|Xt , Y )
+
+Figure 22 n is the effective sequence length after patchify layer. The parallel for operations run simultaneously across
+
+the "sequence length" dimension of the tensor; ode_solve is any generic ODE solver for solving equation 8.
+
+32
+
+Algorithm 5 ARTM Training
+Require: pT
+Require: T
+1: while not converged do
+2:
+Sample XT ∼ pT
+3:
+Sample t ∼ U([T −1])
+4:
+5:
+6:
+7:
+8:
+9:
+10:
+11:
+
+Sample X0,t ∼
+ N (0, Id )
+Xt ← 1 − Tt X0,t + Tt XT
+Sample X0,t+1 ∼ N (0, Id )
+Xt+1 ← 1 − t+1
+X0,t+1 + t+1
+T
+T XT
+
+Sample (Xt , Y ) ∼ qt,Y |T (·|XT )
+
+parallel for i = 1, ..., n do
+
+<i
+hit+1 ← ftθ Xt , Xt+1
+i
+Sample Y0 ∼ N (0, Id/n )
+Sample s ∼ U([0, 1])
+i
+Ysi ← (1 − s) Y0i + sXt+1
+ 2
+θ
+i
+− Y0i
+Li (θ) ← gs,t
+(Ysi , hit+1 ) − Xt+1
+
+12:
+13:
+14:
+15:
+
+▷ Data
+▷ Number of TM steps
+
+L(θ) ← D̂(Y, pθY |t (·|Xt ))
+
+end for
+
+L(θ) ← n1
+
+i
+i L (θ)
+
+P
+
+16:
+θ ← θ − γ∇θ L
+17: end while
+
+▷ Optimization step
+
+18: return θ
+
+Algorithm 6 ARTM Sampling
+Require: θ
+Require: T
+
+▷ Trained model
+▷ Number of TM steps
+
+1: Sample X0 ∼ N (0, Id )
+2: for t = 0 to T − 1 do
+3:
+4:
+5:
+
+for i = 1, ..., n do
+
+
+<i
+hit+1 ← ftθ Xt , Xt+1
+Sample Y0i ∼ N (0, Id/n )
+
+i
+θ
+Xt+1
+← ode_solve Y0i , g·,t
+·, hit+1
+
+Sample Xt+1 ∼ pθt+1|t (·|Xt )
+
+6:
+7:
+end for
+8: end for
+9: return XT
+
+Figure 23 n is the effective sequence length after patchify layer. The parallel for operations run simultaneously across
+
+the "sequence length" dimension of the tensor; ode_solve is any generic ODE solver for solving equation 8.
+
+33
+
+Algorithm 7 FHTM Training
+Require: pT
+Require: T
+1: while not converged do
+2:
+Sample XT ∼ pT
+3:
+4:
+5:
+6:
+7:
+8:
+9:
+10:
+11:
+12:
+13:
+14:
+
+▷ Data
+▷ Number of TM steps
+
+parallel for t = 0, ..., T do
+
+Sample X0,t ∼
+ N (0, Id )
+Xt ← 1 − Tt X0,t + Tt XT
+
+Sample (Xt , Y ) ∼ qt,Y |T (·|XT )
+
+end for
+
+parallel for t = 0, ..., T − 1, i = 1,
+ ..., n do
+
+<i
+hit+1 ← ftθ X0 , ..., Xt , Xt+1
+i
+Sample Y0 ∼ N (0, Id/n )
+Sample s ∼ U([0, 1])
+i
+Ysi ← (1 − s) Y0i + sXt+1
+ 2
+i
+θ
+− Y0i
+(Ysi , hit+1 ) − Xt+1
+Lit (θ) ← gs,t
+
+L(θ) ← D̂(Y, pθY |t (·|Xt ))
+
+end for
+
+1
+L(θ) ← nT
+
+i
+i,t Lt (θ)
+
+P
+
+15:
+θ ← θ − γ∇θ L
+16: end while
+17: return θ
+
+▷ Optimization step
+
+Algorithm 8 FHTM Sampling
+Require: θ
+Require: T
+
+▷ Trained model
+▷ Number of TM steps
+
+1: Sample X0 ∼ N (0, Id )
+2: for t = 0 to T − 1 do
+3:
+for i = 1, ..., n do
+
+<i
+4:
+hit+1 ← ftθ X0 , ..., Xt , Xt+1
+5:
+Sample Y0i ∼ N (0, Id/n )
+i
+Xt+1
+← ode_solve
+
+6:
+7:
+end for
+8: end for
+
+θ
+Y0i , g·,t
+
+·, hit+1
+
+
+
+Sample Xt+1 ∼ pθt+1|t (·|Xt )
+
+9: return XT
+
+Figure 24 n is the effective sequence length after patchify layer. The parallel for operations run simultaneously across
+
+the "sequence length" dimension of the tensor; ode_solve is any generic ODE solver for solving equation 8.
+
+34
+
+1
+2
+3
+
+import torch
+from torch import nn, Tensor
+from einops import rearrange
+
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+
+def dtm_train_step(
+
+backbone:nn.Module, # Denoted as `f^\theta`
+head:nn.Module,
+# Denoted as `g^\theta`
+X_T:Tensor,
+# Image from training set `X_T~p_T`
+T:int
+# Number of TM steps
+patch_size:int
+# Patch size
+) -> Tensor:
+# Convert image to sequence using patchify
+X_T = rearrange(
+X_T,
+"b c (h dh) (w dw) -> b (h w) (dh dw c)",
+dh=patch_size,
+dw=patch_size,
+)
+bsz, seq_len = X_T.shape[:2]
+
+20
+21
+22
+
+# Sample time step `t~U[T-1]`
+t = torch.randint(0, T, (bsz,))
+
+23
+24
+25
+26
+27
+
+# Sample a pair `(X_t,Y)~q_{t,Y|T}(.|X_T)``
+X_0 = torch.rand_like(X_T)
+X_t = (1-t/T).view(-1,1,1) * X_0 + (t/T).view(-1,1,1) * X_T
+Y = X_T - X_0
+
+28
+29
+30
+
+# Backbone forward
+h_t = backbone(X_t, t)
+
+31
+32
+33
+34
+35
+
+# Reshape sequence for head
+h_t = h_t.view(bsz*seq_len, -1)
+Y = Y.view(bsz*seq_len, -1)
+t = t.repeat_interleave(seq_len)
+
+36
+37
+38
+39
+40
+
+# Flow matching loss with the head as velocity and Y as target
+Y_0 = torch.rand_like(Y)
+s = torch.rand(bsz*seq_len)
+Y_s = (1-s).view(-1,1) * Y_0 + s.view(-1,1) * Y
+
+41
+42
+43
+44
+
+# Head forward
+u = head(h_t, t, Y_s, s)
+loss = torch.nn.functional.mse_loss(u, Y - Y_0)
+
+45
+46
+
+return loss
+
+Figure 25 Python code for DTM training
+
+35
+
+1
+2
+
+import torch
+from torch import nn, Tensor
+
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+
+def artm_train_step(
+
+backbone:nn.Module, # Denoted as `f^\theta`
+head:nn.Module,
+# Denoted as `g^\theta`
+X_T:Tensor,
+# Image from training set `X_T~p_T`
+T:int
+# Number of TM steps
+patch_size:int
+# Patch size
+) -> Tensor:
+# Convert image to sequence using patchify
+X_T = rearrange(
+X_T,
+"b c (h dh) (w dw) -> b (h w) (dh dw c)",
+dh=patch_size,
+dw=patch_size,
+)
+bsz, seq_len = X_T.shape[:2]
+
+19
+20
+21
+
+# Sample time step `t~U[T-1]`
+t = torch.randint(0, T, (bsz,))
+
+22
+23
+24
+25
+26
+27
+
+# Sample a pair `(X_t,Y)~q_{t,Y|T}(.|X_T)``
+X_0_t = torch.rand_like(X_T)
+X_t = (1-t/T).view(-1,1,1) * X_0_t + (t/T).view(-1,1,1) * X_T
+X_0_tp1 = torch.rand_like(X_T)
+Y = (1-(t+1)/T).view(-1,1,1) * X_0_tp1 + ((t+1)/T).view(-1,1,1) * X_T
+
+28
+29
+30
+31
+
+# Backbone forward
+output = backbone(torch.cat([X_t, Y], dim=1), t)
+h_tp1 = output[:, seq_len-1:-1]
+
+32
+33
+34
+35
+36
+
+# Reshape sequence for head
+h_tp1 = h_tp1.view(bsz*seq_len, -1)
+Y = Y.view(bsz*seq_len, -1)
+t = t.repeat_interleave(seq_len)
+
+37
+38
+39
+40
+41
+
+# Flow matching loss with the head as velocity and Y as target
+Y_0 = torch.rand_like(Y)
+s = torch.rand(bsz*n_tokens)
+Y_s = (1-s).view(-1,1) * Y_0 + s.view(-1,1) * Y
+
+42
+43
+44
+45
+
+# Head forward
+u = head(h_tp1, t, Y_s, s)
+loss = torch.nn.functional.mse_loss(u, Y - Y_0)
+
+46
+47
+
+return loss
+
+Figure 26 Python code for ARTM training
+
+36
+
+1
+2
+
+import torch
+from torch import nn, Tensor
+
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+
+def fhtm_train_step(
+
+backbone:nn.Module, # Denoted as `f^\theta`
+head:nn.Module,
+# Denoted as `g^\theta`
+X_T:Tensor,
+# Image from training set `X_T~p_T`
+T:int
+# Number of TM steps
+patch_size:int
+# Patch size
+) -> Tensor:
+# Convert image to sequence using patchify
+X_T = rearrange(
+X_T,
+"b c (h dh) (w dw) -> b (h w) (dh dw c)",
+dh=patch_size,
+dw=patch_size,
+)
+
+18
+19
+
+bsz, seq_len, d = X_T.shape
+
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+
+# Sample a pair `(X_t,Y)~q_{t,Y|T}(.|X_T)``
+boi = torch.zeros(bsz,1,d) # begin of image token
+X_FH = [boi]
+for t in range(1,T+1):
+X_0_t = torch.rand_like(X_T)
+X_FH.append(
+(1-t/T) * X_0_t + t/T * X_T
+)
+X_FH = torch.cat(X_FH, dim=1)
+X_t = X_FH[:, :-1]
+Y = X_FH[:, 1:]
+
+32
+33
+34
+
+# forward for teacher forcing
+h_tp1 = backbone(X_t)
+
+35
+36
+37
+38
+
+# Reshape sequence for head
+h_tp1 = h_tp1.view(bsz*seq_len*T, -1)
+Y = Y.view(bsz*seq_len*T, -1)
+
+39
+40
+41
+42
+43
+
+# Flow matching loss with the head as velocity and Y as target
+Y_0 = torch.rand_like(Y)
+s = torch.rand(bsz*seq_len*T)
+Y_s = (1-s).view(-1,1) * Y_0 + s.view(-1,1) * Y
+
+44
+45
+46
+47
+
+# Head forward
+u = head(h_tp1, Y_s, s)
+loss = torch.nn.functional.mse_loss(u, Y - Y_0)
+
+48
+49
+
+return loss
+
+Figure 27 Python code for FHTM training
+
+37
+
+C
+
+Convergence of DTM to flow matching
+
+Here we want to prove the following fact: Assume we have a sequence of Markov chains {X0 , Xh , X2h , . . . , X1 },
+with an initial state X0 = x, where h = T1 and T → ∞. For convenience note that we index the Markov
+states with fractions ℓh, ℓ ∈ [T ], and we denote the RV
+Yt =
+
+Xt+h − Xt
+.
+h
+
+(19)
+
+Assume the Markov chains satisfy:
+1. The function ft (x) = E [Yt |Xt = x] is Lipshcitz continuous. By Lipschitz we mean that ∥fs (y) − ft (x)∥ ≤
+cL (|s − t| + ∥x − y∥).
+h
+i
+2
+2. For ℓ ∈ [k] the quadratic variation satisfies, E ∥Yℓh ∥ |X0 = x ≤ c(x).
+Let k = k(h) ∈ N be an integer-valued function of h such that k → ∞ and 12 ≥ kh → 0 as h → 0. We will
+prove that the random variable
+Xkh − X0
+(20)
+kh
+converges in mean to f0 (x). That is, we want to show
+Theorem 2. Considering a sequence of Markov processes {X0 , Xh , X2h , . . . , X1 } satisfying the assumptions
+above, then
+"
+#
+2
+Xkh − X0
+lim E
+X0 = x = 0.
+(21)
+− f0 (X0 )
+h→0
+kh
+Proof. First,
+"
+E
+
+Xkh − X0
+− f0 (X0 )
+kh
+
+2
+
+
+
+#
+
+k−1
+
+2
+
+1X
+X0 = x = E 
+Yℓh − f0 (X0 )
+k
+
+
+X0 = x
+
+and if we open the squared norm we get three terms:
+i
+h
+2
+2
+E ∥f0 (X0 )∥ X0 = x = ∥f0 (x)∥ .
+
+(23)
+
+"
+
+#
+"
+k−1
+k−1
+1X
+1X
+E
+Yℓh · f0 (X0 ) X0 = x = f0 (x) ·
+E Yℓh
+k
+k
+ℓ=0
+
+"
+
+(22)
+
+ℓ=0
+
+#
+X0 = x
+
+(24)
+
+ℓ=0
+
+#
+
+k−1 k−1
+
+1 XX
+Yℓh · Ymh
+E 2
+k
+m=0
+
+X0 = x =
+
+ℓ=0
+
+k−1
+i
+1 X h
+2
+E ∥Yℓh ∥ |X0 = x
+2
+k
+ℓ=0
+"
+k−1 ℓ−1
+2 XX
++ 2
+E Yℓh · Ymh
+k
+m=0
+
+#
+X0 = x
+
+ℓ=0
+
+We will later show that E [Yℓh |X0 = x] = f0 (x) + O(kh) and for ℓ ̸= m we have E [Yℓh · Ymh |X0 = x] =
+2
+∥f0 (x)∥ + O(kh). Plugging these we get that equation 22 equals
+2
+
+2
+
+∥f0 (x)∥ − 2 ∥f0 (x)∥ +
+
+k2 − k
+2
+∥f0 (x)∥ + O(kh + k −1 ) → 0,
+k2
+
+38
+
+(25)
+
+h
+i
+2
+as h → 0, where we used assumption 2 above to bound E ∥Yℓh ∥ |X0 = x ≤ c(x). Now to conclude we show
+∥E [Yℓh |X0 = x] − f0 (x)∥ = ∥E [E [Yℓh |Xℓh ] |X0 = x] − f0 (x)∥
+
+(26)
+
+= ∥E [fℓh (Xℓh )|X0 = x] − f0 (x)∥
+
+(27)
+
+= ∥E [fℓh (Xℓh ) − f0 (X0 )|X0 = x]∥
+
+(28)
+
+= E [∥fℓh (Xℓh ) − f0 (X0 )∥ |X0 = x]
+
+(29)
+
+≤ cL E [ℓh + ∥Xℓh − X0 ∥ |X0 = x]
+"
+ℓ−1
+X
+≤ cL E ℓh +
+X(m+1)h − Xmh
+
+(30)
+#
+X0 = x
+
+(31)
+
+m=0
+
+≤ O(kh) + cL h
+
+ℓ−1
+X
+
+
+
+E ∥Ymh ∥ X0 = x
+
+(32)
+
+m=0
+
+≤ O(kh) + cL hk
+
+p
+c(x)
+
+(33)
+
+= O(hk).
+
+(34)
+
+Now for m < ℓ we have
+|E [Yℓh · Ymh | X0 = x] − f0 (x) · E [Ymh |X0 = x]|
+
+(35)
+
+= |E [Ymh · (Yℓh − f0 (X0 )) | X0 = x]|
+
+(36)
+
+= |E [Ymh · E [Yℓh − f0 (X0 )|Xℓh ] | X0 = x]|
+
+(37)
+
+= |E [Ymh · (fℓh (Xℓh ) − f0 (X0 )) | X0 = x]|
+
+(38)
+
+≤ E [|Ymh · (fℓh (Xℓh ) − f0 (X0 ))| | X0 = x]
+
+(39)
+
+≤ E [∥Ymh ∥ ∥fℓh (Xℓh ) − f0 (X0 )∥ | X0 = x]
+
+
+ℓ−1
+X
+≤ E ∥Ymh ∥ cl (kh +
+X(j+1)h − Xjh | X0 = x
+
+(40)
+(41)
+
+j=0
+
+
+≤ E ∥Ymh ∥ cl (kh + h
+
+ℓ−1
+X
+
+
+∥Yjh ∥) | X0 = x
+
+(42)
+
+j=0
+
+
+
+ℓ−1
+X
+∥Ymh ∥ ∥Yjh ∥ | X0 = x
+≤ O(kh) + cL hE 
+
+(43)
+
+j=0
+
+
+
+ℓ−1
+cL h X
+2
+2
+E
+∥Ymh ∥ + ∥Yjh ∥ | X0 = x
+≤ O(kh) +
+2
+j=0
+
+(44)
+
+= O(kh).
+
+(45)
+
+|E [Yℓh · Ymh | X0 = x] − f0 (x) · f0 (x)|
+
+(46)
+
+≤ |E [Yℓh · Ymh | X0 = x] − f0 (x) · E [Ymh |X0 = x]|
+
+(47)
+
+Therefore,
+
++ |f0 (x) · E [Ymh |X0 = x] − f0 (x) · f0 (x)|
+≤ O(kh),
+
+(48)
+(49)
+
+where we used equation 34 and equation 45, and the proof is done since kh → 0 as h → 0.
+
+39
+
+C.1
+
+The DTM case
+
+We note show that the DTM process satisfies the two assumptions above. We recall that the DTM process is
+defined by Yt ∼ qY |t (·|Xt ) where Y = X1 − X0 .
+First we check the Lipchitz property.
+ft (x) = E [Yt |Xt = x]
+
+(50)
+
+= E [X1 − X0 |Xt = x]
+
+(51)
+
+= ut (x)
+Z
+x1 − x
+p1|t (x1 |x)dx1
+=
+1−t
+Z
+x1 − x pt|1 (x|x1 )p1 (x1 )
+R
+dx1
+=
+1 − t pt|1 (x|x′1 )p1 (x′1 )dx′1
+
+(52)
+(53)
+(54)
+
+which is Lipschitz for t < 1 as long as pt|1 (x|x1 ) > 0 for all x, and is continuously differentiable in t and x,
+both hold for the Gaussian kernel pt|1 (x|x1 ) = N (x|tx1 , (1 − t)I).
+Let us check the second property. For this end we make the realistic assumption that our data is bounded, i.e.,
+∥X1 ∥ ≤ r for some constant r > 0. Then, consider some RV X1′ − X0′ = Yt ∼ pY |t (·|Xt ). Then by definition
+we have that Xt+h = Xt + h(X1′ − X0′ ) and Xt = (1 − t)X0′ + tX1′ . Therefore,
+∥Xt+h ∥ = ∥Xt + h(X1′ − X0′ )∥
+=
+
+(1 − t − h)Xt + h(1 + t)X1′
+
+(1 − t)
+(1 − (t + h))
+1+t
+≤
+∥Xt ∥ + h
+r.
+(1 − t)
+1−t
+
+(55)
+(56)
+(57)
+
+We apply this to t + h = ℓh where ℓ ∈ [k] and therefore
+1 + kh
+r
+1 − kh
+1 + kh
+≤ ∥X0 ∥ + kh
+r
+1 − kh
+3r
+≤ ∥x∥ +
+= c̃(x)
+2
+
+∥Xℓh ∥ ≤ X(ℓ−1)h + h
+
+where we used kh ≤ 21 . Finally,
+h
+i
+h h
+i
+i
+2
+2
+E ∥Yt ∥ |X0 = x = E E ∥Yt ∥ |Xt |X0 = x
+h h
+i
+i
+2
+= E E ∥X1′ − X0′ ∥ |Xt |X0 = x
+#
+#
+" "
+′ 2
+X
+−
+tX
+t
+1
+|Xt |X0 = x
+≤ E E X1′ −
+(1 − t)
+" "
+#
+#
+2
+Xt − (1 + t)X1′
+≤E E
+|Xt |X0 = x
+(1 − t)
+
+
+1
+(1 + t)2 2
+2
+≤ 2E
+∥Xt ∥ +
+r |X0 = x ,
+(1 − t)2
+(1 − t)2
+
+(58)
+(59)
+(60)
+
+(61)
+(62)
+(63)
+
+(64)
+(65)
+
+where we used again Xt = (1 − t)X0′ + tX1′ . Lastly, applying this to t = ℓh ≤ kh ≤ 21 and using equation 60
+we get
+h
+i
+2
+E ∥Ykℓ ∥ |X0 = x ≤
+
+2
+(1 + t)2 2
+c̃(x)2 + 2
+r = c(x).
+2
+(1 − t)
+(1 − t)2
+
+40
+
+(66)
+
+

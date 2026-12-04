@@ -1,0 +1,2052 @@
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+arXiv:2602.19161v2 [cs.CV] 5 Aug 2026
+
+Lunjie Zhu 1 Yushi Huang 1 Xingtong Ge 1 Yufei Xue 1 Zhening Liu 1 Yumeng Zhang 1 Zehong Lin 2
+Jun Zhang 1
+
+6.16x
+5090 D Decoding Speed (FPS)
+
+(a) Top:
+
+Wan 2.1
+
+Jetson Orin Decoding Speed (FPS)
+
+Middle:
+
+LightVAE-Wan 2.1
+
+5.63x
+
+5.71x
+
+5.69x
+
+Bottom:
+
+PSNR
+
+5090 D Decoding Speed (FPS)
+
+(b) Top:
+
+Flash-VAED-Wan 2.1
+
+LTX Video
+
+Jetson Orin Decoding Speed (FPS)
+
+Middle:
+
+Turbo-VAED-LTX
+
+PSNR
+
+Bottom:
+
+Flash-VAED-LTX
+
+Figure 1. Qualitative and quantitative comparisons of video reconstruction results. We evaluate Flash-VAED (Bottom) against the
+original VAE decoder (Top) and the current state-of-the-art baseline (Middle). Flash-VAED offers the fastest decoding speed with minimal
+loss of fidelity to the original VAE decoder.
+
+Abstract
+
+3D convolutions in VAE decoders. Based on
+these innovations, we construct a Flash-VAED
+family. Moreover, we design a three-phase dynamic distillation framework that efficiently transfers the capabilities of the original VAE decoder
+to Flash-VAED. Extensive experiments on Wan
+and LTX-Video VAE decoders demonstrate that
+our method outperforms baselines in both quality and speed, achieving approximately a 6×
+speedup while maintaining the reconstruction performance up to 96.9%. Notably, Flash-VAED
+accelerates the end-to-end generation pipeline
+by up to 36% with negligible quality drops on
+VBench-2.0. Our code is available at https:
+//github.com/Aoko955/Flash-VAED.
+
+Latent diffusion models have enabled high-quality
+video synthesis, yet their inference remains costly
+and time-consuming. As diffusion transformers
+become increasingly efficient, the latency bottleneck inevitably shifts to VAE decoders. To
+reduce their latency while maintaining quality,
+we propose a universal acceleration framework
+for VAE decoders that preserves full alignment
+with the original latent distribution. Specifically,
+we propose (1) an independence-aware channel
+pruning method to effectively mitigate severe
+channel redundancy, and (2) a stage-wise dominant operator optimization strategy to address
+the high inference cost of the widely used causal
+1
+
+iComAI Lab, Hong Kong University of Science and Technology, Hong Kong SAR, China 2 School of Data Science, Lingnan
+University, Hong Kong SAR, China. Correspondence to: Jun
+Zhang <eejzhang@ust.hk>.
+
+1. Introduction
+Recently, artificial intelligence-generated content has witnessed remarkable breakthroughs across various domains,
+including text (Touvron et al., 2023; DeepSeek-AI et al.,
+2025), image (Labs, 2024; Xie et al., 2024), and video syn-
+
+rd
+
+Proceedings of the 43 International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026
+by the author(s).
+
+1
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+thesis (HaCohen et al., 2024; Wan et al., 2025), achieving
+unprecedented levels of realism and coherence. The success
+of modern video generation models is largely attributed to
+powerful latent diffusion models (LDMs) (Ma et al., 2025),
+which typically comprise video variational auto-encoders
+(VAEs) (Kingma & Welling, 2013) and diffusion transformers (DiT) (Peebles & Xie, 2023).
+
+VAE decoder to Flash-VAED, we develop a three-phase dynamic distillation training framework, achieving stage-wise
+alignment of Flash-VAED with the original VAE decoder.
+In summary, our work aims to accelerate latent decoding for
+video generation and makes the following contributions:
+• We propose an independence-aware channel pruning
+method, which reduces the channel count to 12.5% −
+25% of the original with minimal quality loss.
+• We introduce a stage-wise dominant operator optimization
+strategy that targets the dominant CausalConv3D, substituting it with efficient operators based on stage-specific
+characteristics to maximize efficiency.
+• We present a three-phase dynamic distillation training
+framework that enables Flash-VAED to efficiently inherit
+the capabilities of the original VAE decoder.
+• Extensive experiments on Wan and LTX-Video VAE decoders demonstrate that our method outperforms baselines
+in both quality and speed, achieving an approximate 6×
+speedup while maintaining up to 96.9% performance
+in reconstruction quality. Moreover, our method accelerates the entire generation pipeline by up to 36% with
+negligible quality drops on VBench-2.0.
+
+Despite their exceptional performance, video generation
+models are computationally expensive and slow in inference. For instance, it requires more than 30 minutes and 50
+GB of GPU memory for the Wan 14B model to generate a
+10-second 720p video clip on a standard H100 GPU. Such
+inefficiency significantly hinders practical deployment (Wu
+et al., 2025; Kim et al., 2025) and calls for more efficient
+video generation pipelines. Prior research has primarily
+focused on the DiT module, aiming to accelerate video generation by reducing denoising latency (Huang et al., 2026;
+Zhang et al., 2025) or applying model compression (Guo
+et al., 2020; Wang et al., 2024; Huang et al., 2025b; Huang
+et al., 2025c). Nevertheless, as DiT acceleration techniques
+advance, the latency bottleneck has gradually shifted towards the VAE decoder, which has been largely overlooked.
+In light of this issue, some recent studies have explored
+training lightweight VAEs from scratch (Cheng & Yuan,
+2025; Li et al., 2025b). However, these models often suffer
+from latent distribution misalignment with the original generation pipeline, incurring expensive fine-tuning on the DiT.
+In addition, some attempts have been made to structurally
+optimize the original VAE decoder (Zou et al., 2026; Contributors, 2025), yet they have neither fully investigated the
+underlying causes of the decoding latency bottleneck nor
+achieved an optimal trade-off between speed and quality.
+
+2. Related Work
+Latent Diffusion Models. Diffusion models have achieved
+remarkable success in generative tasks, delivering unprecedented performance in video generation (HaCohen et al.,
+2024; Wan et al., 2025). Among recent advancements, architectures that employ DiT (Peebles & Xie, 2023) as the
+backbone have become particularly prominent, demonstrating superior scalability and generation quality compared to
+traditional U-Net-based designs (Ronneberger et al., 2015).
+However, performing the iterative diffusion process directly
+in the high-dimensional pixel space incurs prohibitive computational costs. To address this, VAEs have been introduced
+to compress raw data into compact low-dimensional latent
+representations. This paradigm, referred to as LDMs (Ma
+et al., 2025), significantly reduces inference complexity
+while maintaining high-fidelity synthesis. Nevertheless, as
+models scale up, both computational overhead and inference
+latency escalate substantially. To address this challenge,
+prior research has primarily targeted the DiT module, with
+strategies generally falling into two categories: reducing the
+number of denoising steps and reducing the latency per step.
+The former largely employs distillation techniques (Yin
+et al., 2024; Ge et al., 2025), while the latter mainly utilizes
+model compression methods such as pruning (Guo et al.,
+2020; Wang et al., 2024) and quantization (Shang et al.,
+2023; Huang et al., 2024; Huang et al., 2025c). Yet, as
+the efficiency of DiT improves, the latency bottleneck has
+gradually shifted towards the VAE decoder. For instance,
+when generating an 81-frame 480p video using the original
+
+In this work, we propose Flash-VAED, a family of efficient VAE decoders designed to accelerate video generation
+while preserving full alignment with the original latent distribution. Specifically, after a thorough analysis of the VAE
+decoder, we identify two primary factors that make it a
+latency bottleneck. First, through a singular value decomposition (SVD) analysis, we find that retaining merely ∼22%
+of the channels is sufficient to explain 99% of the variance
+in the full channel feature maps, which indicates severe
+channel redundancy. Based on this insight, we introduce
+an independence-aware channel pruning method that selectively optimizes a limited number of retained channels
+to linearly reconstruct the full channel feature maps. Second, we notice that causal 3D convolutions (CausalConv3D)
+dominate the latency within each decoder block. To address
+this issue, we analyze CausalConv3D across different stages
+and propose a stage-wise dominant operator optimization
+strategy, which replaces CausalConv3D with more efficient
+operators tailored to stage-specific characteristics. Moreover, to efficiently transfer the capabilities of the original
+
+2
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+Base-VAED
+
+Stage-Wise Operator Optimization Flash-VAED
+
+Denoised Latent
+Denoised Latent
+Spatial-Temporal Stage：Depthwise Separation
+
+Independence-Aware Channel Pruning
+
+N×N×N filters
+
+mid
+
+C1 C2 C3
+
+3D Conv. Blocks
+
+up0
+
+3D Conv. Blocks
+
+up1
+
+3D Conv. Blocks
+
+3D DW Conv. Blocks
+3D DW Conv. Blocks
+Channel
+
+Input
+Latent
+
+H C7 C8 C9
+W
+
+up3
+
+3D Conv. Blocks
+3D Conv. Blocks
+
+Pruned 2D Conv. Blocks
+Remain
+
+H
+
+Delete
+
+W
+
+Spatial Stage：3D
+
+Pruned 2D Conv. Blocks
+
+F1 F2 F3
+
+2D & Channel Pruning
+
+C1 C2
+
+w11
+F1
+w21
+w19
+w29
+F9
+
+F4 F5 F6
+H F7 F8 F9
+W
+
+T
+
+F1
+F2
+
+Depthwise Conv Pointwise Conv
+
+up2
+
+T
+If
+
+3D DW Conv. Blocks
+
+1×1×1 filters
+
+Pruning
+
+C4 C5 C6
+
+T
+
+Ci: Channel i
+Fi: Feature map from Ci
+
+Figure 2. Overview of the Flash-VAED architecture2 . The proposed stage-wise dominant operator optimization substitutes CausalConv3D
+with stage-specific efficient operators (left), tailored to each decoding stage. Moreover, the independence-aware channel pruning method
+(right) reduces the channel count to 12.5% − 25% of the original with minimal quality loss, leveraging channel independence.
+
+3. Method
+
+pipeline for Wan 1.3B (Wan et al., 2025), VAE decoding
+accounts for only 2.3% of the total latency. However, with
+autoregressive few-step distillation (Huang et al., 2026),
+this proportion surges to 29.6%, representing more than a
+ten-fold increase.
+
+In this section, we analyze the two primary factors that contribute to the latency bottleneck in the VAE decoder for
+video generation and present our corresponding solutions.
+The first factor is severe channel redundancy, which we
+address by proposing independence-aware channel pruning,
+as illustrated on the right side of Figure 2 and detailed in
+Section 3.1. The second factor is the ubiquitous presence
+and high inference cost of CausalConv3D. To address this
+issue, we introduce a stage-wise dominant operator optimization strategy, as shown on the left side of Figure 2, with
+further details provided in Section 3.2. Building on these optimizations, we construct the Flash-VAED family. Finally,
+to efficiently transfer the capabilities of the original VAE
+decoder to Flash-VAED and seamlessly embed Flash-VAED
+into the original generation pipeline, we design a comprehensive three-stage feature distillation training framework,
+which is elaborated in Section 3.3.
+
+Video VAE Decoding Acceleration. Modern video VAE decoders (HaCohen et al., 2024; Kong et al., 2024; Wan et al.,
+2025) prioritize high-fidelity and consistent decoding by
+employing computationally intensive CausalConv3D and a
+large number of channels. While beneficial for quality, these
+designs incur prohibitive computational and memory costs,
+hindering real-time deployment. To address these challenges, some studies focus on designing novel lightweight
+VAE architectures from scratch (Cheng & Yuan, 2025; Li
+et al., 2025b). However, these approaches inevitably cause a
+latent distribution mismatch between the VAE decoder and
+the pre-trained DiT. Integrating them into the generation
+pipeline necessitates fine-tuning of the DiT, which incurs
+prohibitive computational costs. Alternatively, another line
+of research attempts to perform structural optimizations
+directly on the original VAE decoder to maintain latent consistency (Zou et al., 2026; Contributors, 2025). However,
+these methods neither fully address the root causes of the
+latency bottleneck in VAE decoders nor achieve an optimal
+trade-off between speed and quality. For instance, TurboVAED (Zou et al., 2026) addresses the parameter redundancy of CausalConv3D in low-resolution layers but fails to
+resolve the significant inference latency in high-resolution
+layers. Similarly, LightVAE (Contributors, 2025) identifies channel redundancy yet fails to effectively reduce it
+without incurring quality loss. In contrast, our work comprehensively identifies the underlying causes of the decoding
+latency bottleneck, achieving substantial acceleration with
+negligible quality degradation.
+2
+
+For clarity, we standardize the naming of the decoder blocks.
+From input to output, corresponding to low to high resolutions, we refer to the main blocks as the Middle Block,
+Upsample Block 0, Upsample Block 1, Upsample Block 2,
+and Upsample Block 3, denoted by mid, up0 , up1 , up2 , and
+up3 , respectively.
+3.1. Independence-Aware Channel Pruning
+Channel pruning is a widely used neural network acceleration technique (Liu et al., 2017; Cheng et al., 2024). However, applying conventional pruning methods to video VAE
+decoders faces several challenges. First, our visualization
+of the output feature maps and the calculation of the cosine
+similarity against Channel 0, as shown in Figure 3, reveal
+observable redundancy. Nevertheless, pairwise similarity
+measures fail to provide sufficient evidence for pruning de-
+
+We take Flash-VAED-Wan 2.1 as an example.
+
+3
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+cisions. Second, the extensive use of cascaded residual
+blocks in the decoder complicates the pruning process, as
+maintaining identical channel indices across different blocks
+is critical to preserve the model’s original connectivity. A
+detailed explanation is provided in Appendix A.2.
+
+from an initial range of 0.87−0.93 to consistently exceeding
+0.98 across all layers. Finally, to resolve the disruption of
+residual block continuity caused by mismatched retained
+indices across blocks, we implement a topology-preserving
+shortcut injection. Specifically, standard identity shortcuts
+are replaced with 1 × 1 convolutions. Since retained channels are capable of linearly representing any channel within
+the current block, we can directly derive the mapping matrix
+W from the retained indices of the current block to the retained indices of the subsequent block using the least squares
+method. By initializing the 1 × 1 convolution shortcut of
+the subsequent block with this matrix W, we effectively
+preserve the internal continuity of the pruned VAE decoder.
+More details are provided in Appendix A.2.
+
+To address these challenges, we shift from pairwise similarity to linear dependence, where a channel is considered
+redundant if it can be linearly represented by other channels.
+To validate this concept, we conduct an SVD analysis on the
+matrix of feature maps across all channels. As illustrated
+in Figure 4, we find that retaining only 22% of the singular
+values is sufficient to explain 99% of the total variance.
+Based on this insight, we propose an independence-aware
+channel pruning method that reduces the channel count to
+12.5%−25% of the original size with minimal quality loss,
+while maintaining the internal continuity of the model.
+
+Ch 0
+Sim: 1.000
+
+Top 8 Channels Similar to Ch 0
+Ch 2
+Ch 80
+Sim: 0.726
+Sim: 0.652
+
+Ch 52
+Sim: 0.646
+
+Ch 50
+Sim: 0.634
+
+Ch 85
+Sim: 0.626
+
+Ch 43
+Sim: 0.602
+
+Mathematically, we use X to denote the retained channel
+features and linearly reconstruct the full channel features Y
+as follows (Luo et al., 2017):
+Ŷ = WX,
+
+(1)
+
+where the projection matrix W is derived using the least
+squares method (Björck, 1990). Since traditional metrics for
+quantifying the reconstruction fidelity, such as mean squared
+error, exhibit inherent sensitivity to feature magnitude variations, we instead employ the coefficient of determination R2
+to measure how well the retained channel features explain
+the original full channel features (Lai et al., 2018a):
+R2 = 1 −
+
+SSres
+∥Y − WX∥2F
+,
+=1−
+SStot
+∥Y − Y∥2F
+
+Figure 3. Channel-wise similarity analysis. We visualize the
+top-8 channels most similar to Channel 0. Although the feature
+maps exhibit visual similarity, the quantitative similarity scores are
+not high enough to support pruning.
+
+3.2. Stage-Wise Dominant Operator Optimization
+
+(2)
+
+In addition to channel redundancy, our comprehensive latency analysis identifies CausalConv3D as another key computational bottleneck within the VAE decoder. As shown
+in Figure 6, this operator consistently consumes over 60%
+of the inference time across most blocks, with computational costs escalating dramatically in high-resolution stages.
+Therefore, we characterize CausalConv3D as the dominant
+operator. To tackle this, we propose a stage-wise replacement strategy that substitutes CausalConv3D with tailored
+efficient operators based on the specific characteristics of
+each decoding stage. This approach achieves significant
+reductions in both parameter count and inference latency
+with negligible quality degradation.
+
+where SSres and SStot denote the residual and total sum of
+squares, respectively, and ∥ · ∥F is the Frobenius norm.
+Based on this foundation, our independence-aware channel
+pruning framework unfolds in three integrated steps. First,
+we employ a greedy channel selection strategy to iteratively
+identify the optimal subset of channels. Specifically, given
+the current subset, the next channel is selected by ensuring
+that each addition maximizes the marginal gain of R2 until
+the target number of channels is reached. Second, to ensure that the selected channels adequately represent the full
+feature map, we introduce a pre-pruning retained channel
+enhancement. We encourage the model to maximize the
+expressive power of the retained channels by incorporating
+an expressivity loss during training with respect to W and
+X, which is formulated as:
+Lce = 1 − R2 =
+
+∥Y − WX∥2F
+.
+∥Y − Y∥2F
+
+Ch 27
+Sim: 0.623
+
+Specifically, guided by insights from previous works (Zou
+et al., 2026; Sandler et al., 2018; Howard et al., 2017), we
+start from the deep layers (low-resolution layers). In these
+layers, we substitute CausalConv3D with 3D depthwise
+separable convolutions (3D DW Conv.), reducing the parameter count to approximately 20% of the original VAE
+decoder with minimal quality degradation. The theoretical analysis is provided in Appendix A.1. For the shallow
+
+(3)
+
+As shown in Figure 5, this operation significantly enhances
+the reconstruction capability, with R2 scores improving
+4
+
+Cumulative Explained Variance Ratio
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+99%
+
+VAE decoder. The complete loss function is formulated as
+L = α1 L1 + α2 Llpips + α3 Ldistill + α4 Lssim .
+
+Then, phase 2 focuses on enhancing pre-pruned channels by
+incorporating Lce from Equation 3 into the overall objective
+to maximize the expressivity of retained channels. The
+complete loss function for this phase is represented as
+
+22.9% (22/96)
+
+L = α1 L1 +α2 Llpips +α3 Ldistill +α4 Lssim +α5 Lce . (6)
+
+Number of Components
+
+Figure 4. SVD analysis on channel features. The curve for
+cumulative explained variance ratio reveals the intrinsic low-rank
+nature of the feature maps. Notably, only 22 components (22.9%
+of the total) are required to explain 99% of the feature variance,
+providing strong empirical support for our pruning method.
+
+Finally, phase 3 targets fine-grained recovery in pruned
+shallow layers. To address channel number misalignment
+caused by pruning, we instantiate σ as a 1 × 1 convolution.
+Notably, we initialize this projection layer using W derived
+in Section 3.1 to significantly accelerate convergence. The
+loss function for this phase is the same as Equation 5.
+
+layers (high-resolution layers), since temporal upsampling
+has been completed in deep layers, we hypothesize that the
+reliance on inter-frame temporal dependencies diminishes
+here. Consequently, computationally expensive 3D operations can be safely replaced by spatial-only operators. To
+validate this hypothesis, we conduct an experiment by progressively replacing CausalConv3D with 2D convolutions
+from deep to shallow layers. As illustrated in Figure 7, a
+clear trend emerges: as the replacement shifts toward higherresolution layers, the latency increasingly reduces, while
+the quality loss diminishes. These empirical results strongly
+support our strategy to replace CausalConv3D in the shallow
+layers with lightweight 2D convolutions for faster inference.
+
+4. Experiments
+In this section, we first describe the experiment setup, including the implementation details of our Flash-VAED family,
+training and benchmark datasets, baselines, and evaluation
+protocols in Section 4.1. Then, we present our main results
+regarding both quality and efficiency in Section 4.2. Finally,
+we conduct ablation studies to justify the design choices for
+critical components and parameters in Section 4.3.
+4.1. Experimental Setup
+Flash-VAED Family. To demonstrate the versatility and
+robustness of our approach, we instantiate the Flash-VAED
+family by applying our optimization methods to the decoders of two representative state-of-the-art (SOTA) video
+VAEs: Wan (Wan et al., 2025) and LTX-Video (HaCohen
+et al., 2024). The rationale for this selection is twofold.
+First, we choose Wan (Wan et al., 2025) because its VAE
+decoder is widely recognized for delivering the highest quality among mainstream video generation models, serving as
+a benchmark for high-fidelity performance. Second, LTXVideo (HaCohen et al., 2024), which operates at an extreme
+spatial-temporal compression ratio of 1:192, demonstrates
+the superior efficiency and effectiveness of our method even
+under ultra-high compression regimes.
+
+3.3. Training Strategy: Three-Phase Dynamic
+Distillation Framework
+To enable Flash-VAED to efficiently inherit the capabilities
+of the original VAE decoder, we incorporate feature distillation into our training objective. Following the paradigm
+established in prior works (Bai et al., 2023; Doshi & Kim,
+2024), we define a feature-based distillation loss as follows:
+X
+1
+O
+σ(flF )i − fl,i
+,
+F
+1
+numel(f
+)
+l
+i
+l
+(
+Identity(·), phase 1 & 2,
+σ(·) =
+Conv1×1 (·), phase 3,
+
+Ldistill =
+with
+
+(5)
+
+X
+
+(4)
+
+Datasets. To ensure robustness for both reconstruction and
+generation tasks, we curate a hybrid training dataset that
+comprises 10K samples, equally drawn from two distinct
+sources. The first half consists of 5K video-latent pairs obtained through video reconstruction, where videos sampled
+from the VidGen (Tan et al., 2024) dataset and latents are
+extracted using the original VAE encoder. The second half
+comprises 5K latent-video pairs generated via a pipeline
+where diverse text prompts generated by GPT-4o are fed
+into the video generation model (Wan et al., 2025; HaCohen
+et al., 2024) to collect pairs of final denoised latents and
+
+where flF and flO denote the intermediate feature maps
+extracted from Flash-VAED and the original VAE decoder
+in block l, respectively, numel(·) is the normalization factor
+that represents the total element count, and σ(·) serves as a
+phase-dependent adaptation layer that aligns the features of
+Flash-VAED with the original feature space.
+Based on this, we propose a three-phase dynamic distillation
+training strategy. In phase 1, we aim to capture global
+structural information by directly aligning the features of
+the deep layers of Flash-VAED with those of the original
+5
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+Before Enhancement
+After Enhancement
+
+0.94
+0.92
+0.90
+0.88
+0.86
+L9-Res2
+
+L11-Res1
+
+L12-Res2 L13-Res2 L14-Res2
+
+Figure 5. Effectiveness of pre-pruning channel enhancement. We compare the reconstruction fidelity R2 of the retained channels
+before and after enhancement. The significant
+improvement across all layers validates that
+our strategy effectively forces the retained
+channels to encode more information.
+
+33.2
+
+73.2%
+
+80
+60
+59.6%
+
+40
+
+396
+
+Higher Resolution
+PSNR (dB)
+Inference Latency (ms)
+394
+
+420
+
+32.99
+
+380
+
+33.28
+
+33.0
+
+362
+
+32.8
+32.6
+32.42
+
+100%
+
+in
+
+39.6% 61.9%
+mid
+
+up0
+up1
+up2
+Decoder Blocks
+
+up3
+
+74.7%
+
+32.2
+
+out
+
+32.0
+
+Figure 6. Block-wise latency breakdown.
+The CausalConv3D operator occupies over
+60% of the total latency in most blocks,
+and its inference time grows rapidly with
+resolution. These observations jointly lead
+us to define it as the dominant operator.
+
+32.46
+
+400
+
+360
+
+345
+
+32.4
+
+20
+0
+
+L8-Res2
+
+CausalConv3D
+
+100
+
+PSNR (dB)
+
+0.96
+
+Inference Latency (ms)
+
+Reconstruction Fidelity (R2)
+
+1.00
+
+33.4
+
+74.2%
+
+Total Latency
+
+Inference Latency (ms)
+
+120
+
+340
+
+32.70
+307
+
+320
+300
+
+Baseline
+
+up0
+
+up1
+
+up2
+
+up3
+
+280
+
+Figure 7. Analysis of 2D convolution substitution. Moving towards higher resolution layers, replacing CausalConv3D with
+2D convolutions consistently reduces the latency while delivering less quality loss.
+
+maintain these values and additionally set α5 = 1. In terms
+of specific architectural adaptations, for the Wan 2.1 VAE
+decoder (Wan et al., 2025), we replace the blocks mid, up0 ,
+and up1 with depthwise separable convolutions, and switch
+up2 and up3 to 2D convolutions, applying 1/8 channel pruning to the latter two blocks. Similarly, for the LTX-Video
+VAE decoder (HaCohen et al., 2024), we replace the blocks
+mid, up0 , and up1 with depthwise separable convolutions,
+keep up2 unchanged, replace up3 with a 2D convolution,
+and apply 1/4 channel pruning to both up2 and up3 .
+
+generated videos. For quantitative evaluation, following
+prior work (Zou et al., 2026), we utilize the UCF-101 test
+set (Soomro et al., 2012) as our reconstruction benchmark.
+Baselines. We compare our Flash-VAED against the following baselines in terms of both quality and efficiency:
+• Turbo-VAED (Zou et al., 2026): The current SOTA
+framework for accelerating VAE decoders specifically
+for video generation tasks.
+• LightVAE (Contributors, 2025): An open-source solution
+in the Hugging Face LightX2V series, known for its strong
+practical adoption, with over 7,000 monthly downloads.
+
+4.2. Main Results
+
+Metrics. To comprehensively evaluate our method, we first
+assess the reconstruction quality using four standard metrics:
+PSNR for pixel-level fidelity, SSIM for structural preservation, LPIPS for perceptual realism aligned with human
+vision, and warping error (Lai et al., 2018b) for temporal
+consistency. To rigorously verify Flash-VAED’s capability
+on compute-constrained devices, we benchmark inference
+speed (FPS) on both a consumer-grade GPU (NVIDIA RTX
+5090D) and an edge device (NVIDIA Jetson AGX Orin
+64G). For the generation task, we measure end-to-end latency to evaluate efficiency. The quality evaluation is conducted using VBench 2.0 (Zheng et al., 2025), the most
+authoritative and comprehensive benchmark for assessing
+models across 18 distinct dimensions, ensuring that our acceleration maintains high-quality generation standards with
+holistic evaluation.
+
+Reconstruction Results. We present qualitative visual results in Figure 1 and report quantitative evaluations in Table 1 and Table 2. Table 1 compares reconstruction quality
+and inference speed, while Table 2 further evaluates temporal consistency using warping error (Lai et al., 2018b). For
+the Wan 2.1 VAE decoder (Wan et al., 2025), Flash-VAED
+achieves substantial speedups of 6.16× on the NVIDIA
+RTX 5090 D and 5.69× on the Jetson Orin, while retaining 93.1% of the original VAE decoder’s quality. Notably,
+our reconstructed PSNR reaches 37.61 dB, surpassing even
+the original VAE decoders of other SOTA video generation
+models (Kong et al., 2024; HaCohen et al., 2024; Yang
+et al., 2025), which demonstrates the effectiveness of our
+method on VAE decoders with mainstream compression
+ratios. Compared to the baseline LightVAE-Wan2.1 (Contributors, 2025), Flash-VAED achieves an impressive 5 dB
+gain in PSNR at the same inference speed. For the LTXVideo VAE (HaCohen et al., 2024), Flash-VAED achieves
+5.71× and 5.63× speedups on the NVIDIA RTX 5090 D
+and Jetson Orin, respectively, while preserving 96.9% of
+the original quality. This further validates the efficacy of
+our method on VAE decoders with high compression ratios. Compared with Turbo-VAED (Zou et al., 2026), FlashVAED outperforms in both speed and quality. Specifically,
+
+Implementation Details. Flash-VAED is trained on video
+sequences with a resolution of 480×832 spanning 81 frames.
+The training process is conducted on four NVIDIA A5880
+GPUs and requires approximately 300 GPU-hours. We employ the AdamW optimizer with a learning rate of 1 × 10−4
+and a weight decay of 1 × 10−4 . The loss coefficients are
+set as α1 = 10, α2 = 2, α3 = 1, and α4 = 5 during the
+first and third training stages, while in the second stage, we
+6
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+Table 1. Quantitative comparison of video reconstruction results with SOTA methods. We compare Flash-VAED against the original
+VAE decoders and competitive baselines on both a consumer-grade GPU (RTX 5090D) and an edge device (Jetson Orin), where dT , dH ,
+and dW denote the compression ratios for time, height, and width, respectively, ↑ indicates higher is better, while ↓ indicates lower is
+better. The best results among the methods are highlighted in bold. Flash-VAED outperforms all the baselines in both speed and quality.
+
+FPS ↑
+
+(dT , dH , dW )
+
+Model
+
+Reconstruction Quality
+
+RTX 5090D
+
+Jetson Orin
+
+PSNR ↑
+
+SSIM ↑
+
+LPIPS ↓
+
+Wan 2.1 (Wan et al., 2025)
+LightVAE-Wan 2.1 (Contributors, 2025)
+Flash-VAED-Wan 2.1 (Ours)
+
+(4, 8, 8)
+(4, 8, 8)
+(4, 8, 8)
+
+19.27
+118.60
+118.77
+
+0.65
+3.70
+3.70
+
+40.40
+32.61
+37.61
+
+0.9733
+0.9416
+0.9614
+
+0.0190
+0.0892
+0.0285
+
+LTX-Video (HaCohen et al., 2024)
+Turbo-VAED-LTX (Zou et al., 2026)
+Flash-VAED-LTX (Ours)
+
+(8, 32, 32)
+(8, 32, 32)
+(8, 32, 32)
+
+204.55
+623.08
+1167.99
+
+4.75
+23.24
+26.74
+
+33.28
+31.52
+32.24
+
+0.9253
+0.9275
+0.9293
+
+0.0497
+0.0555
+0.0551
+
+Table 2. Quantitative comparison of temporal consistency with
+SOTA methods. We report warping error to measure temporal
+coherence, where ↓ indicates lower is better. The best results
+among the methods are highlighted in bold.
+Model
+
+Ewarp ↓
+
+Wan 2.1 (Wan et al., 2025)
+LightVAE-Wan 2.1 (Contributors, 2025)
+Flash-VAED-Wan 2.1
+LTX-Video (HaCohen et al., 2024)
+Turbo-VAED-LTX (Zou et al., 2026)
+Flash-VAED-LTX
+
+0.017783
+0.026640
+0.018662
+0.022071
+0.026261
+0.024267
+
+corresponding baselines on both the Wan 2.1 (Wan et al.,
+2025) and LTX-Video (HaCohen et al., 2024) backbones.
+These results demonstrate that Flash-VAED delivers significant acceleration while incurring only minimal temporalconsistency degradation.
+This superiority arises from (i) a lightweight model design
+that facilitates fast inference, and (ii) an efficient training
+strategy that enables Flash-VAED to retain the capabilities
+of the original VAE decoders.
+Generation Results. To demonstrate the versatility of our
+method, we integrate Flash-VAED into two representative
+accelerated generation frameworks: Self Forcing-Wan 1.3B,
+an autoregressive acceleration framework (Huang et al.,
+2026), and FastVideo-Wan 1.3B, a few-step distillation
+acceleration framework (Zhang et al., 2025). The video
+generation results are qualitatively visualized in Figure 8
+for Self Forcing-Wan 1.3B (left) and FastVideo-Wan 1.3B
+(right), with the corresponding quantitative results evaluated
+on VBench 2.0 reported in Figure 9 on the left and right
+sides, respectively. For the Self Forcing pipeline (Huang
+et al., 2026), Flash-VAED achieves a 27% speedup in endto-end generation latency, while the performance curve in
+Figure 9a closely tracks that of the original VAE decoder
+across all dimensions in VBench-2.0 (Zheng et al., 2025).
+In contrast, the baseline LightVAE (Contributors, 2025), although comparable (slightly slower) in speed, demonstrates
+noticeable performance drops in several dimensions. The
+advantages of Flash-VAED are even more pronounced in the
+FastVideo pipeline (Zhang et al., 2025), where it achieves
+a 36% speedup while maintaining a closely aligned performance curve with the original VAE decoder. Conversely, the
+performance of the LightVAE-Wan 2.1 baseline degrades
+significantly, resulting in the decoding of latent information into meaningless noise. This disparity comes from the
+mismatch in latent distribution, as illustrated in Figure 10,
+which visualizes the latent distribution of the original VAE,
+Flash-VAED, and the baseline. It is evident that the latent
+distribution of Flash-VAED (red) perfectly overlaps with
+that of the original VAE decoder (black), ensuring seam-
+
+Flash-VAED is nearly 2× faster than Turbo-VAED on the
+NVIDIA RTX 5090 D and even faster on the Jetson Orin,
+without specific edge optimizations. For quality comparison,
+our proposed Flash-VAED surpasses Turbo-VAED across
+all PSNR, SSIM, and LPIPS metrics.
+Beyond frame-wise reconstruction quality and inference
+efficiency, we further evaluate the temporal coherence of
+reconstructed videos by evaluating the warping error (Lai
+et al., 2018b). Given a video sequence, let xt denote the
+ground-truth frame at time t, and x̂t denote the reconstructed
+frame. We first estimate the optical flow between adjacent
+ground-truth frames using a pre-trained RAFT model:
+Ft = RAFT(xt , xt−1 ),
+
+(7)
+
+where Ft represents the motion field from frame t − 1 to
+frame t. The warping error is computed by warping the
+previous reconstructed frame x̂t−1 to the current time step
+using Ft , and measuring its discrepancy from the current
+reconstructed frame x̂t . Formally, the warping error Ewarp
+is defined as:
+Ewarp =
+
+T
+1 X
+∥x̂t − Warp(x̂t−1 , Ft )∥1 .
+T − 1 t=2
+
+(8)
+
+A lower warping error indicates better temporal consistency,
+since temporally coherent reconstructions should remain
+well aligned after motion compensation. As shown in Table 2, Flash-VAED achieves lower warping error than the
+7
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+Prompt example: A stylish woman strolls down a bustling Tokyo street,
+the warm glow of neon lights and animated city signs casting vibrant
+reflections. She wears a sleek black leather jacket paired with a flowing
+red dress and black boots, her black purse slung over her shoulder.
+(a) Self Foring-Wan 1.3B
+Top: Wan 2.1 VAE
+
+Prompt example: A fluffy golden retriever sits calmly in a sunlit backyard,
+surrounded by vibrant green grass and colorful flower beds, its eyes alert
+and ears perked. Suddenly, with a burst of energy, it leaps up and begins to
+run in joyful circles, tail wagging furiously.
+
+Middle: LightVAE-Wan 2.1
+
+(b) FastVideo-Wan 1.3B
+Bottom: Flash-VAED-Wan 2.1
+
+Figure 8. Visual comparison of video generation results. Our Flash-VAED (bottom) matches closely with the original Wan 2.1 VAE
+(top) in fidelity, details and textures, whereas the LightVAE (middle) exhibits severe artifacts that results in invalid video content. The full
+prompts and additional details are provided in Appendix A.4.
+Speed/5090D: Wan 2.1: 9.66s LightVAE: 6.29s Flash-VAED: 6.15s 36%
+Human Identity
+Human Clothes
+Human Interaction
+
+Speed/5090D: Wan 2.1: 10.14s LightVAE: 7.52s Flash-VAED: 7.41s 27%
+Human Clothes
+
+Human Identity
+
+Human Interaction
+
+Dynamic Spatial
+Relationship
+Dynamic
+Attribute
+
+Dynamic Spatial
+Relationship
+Dynamic
+Attribute
+
+Material
+Mechanics
+
+Material
+Mechanics
+
+Composition
+
+Human Anatomy
+
+Composition
+
+Human Anatomy
+
+Multi-View
+Consistency
+
+Thermotics
+
+Multi-View
+Consistency
+
+Thermotics
+
+Motion
+Rationality
+
+Motion
+Rationality
+
+Diversity
+Instance
+Preservation
+Camera Motion
+
+Motion Order
+Understanding
+
+Complex Plot
+Complex Landscape
+Wan 2.1
+
+LightVAE-Wan 2.1
+
+Diversity
+Instance
+Preservation
+Camera Motion
+
+Motion Order
+Understanding
+
+Complex Plot
+Complex Landscape
+
+Flash-VAED-Wan 2.1
+
+Wan 2.1
+
+(a) Self Forcing-Wan 1.3B
+
+LightVAE-Wan 2.1
+
+Flash-VAED-Wan 2.1
+
+(b) FastVideo Wan-1.3B
+
+Figure 9. Generation performance of Flash-VAED embedded on the VBench-2.0. We employ Flash-VAED to replace the VAE decoders
+of: (a) the Self Forcing-Wan 1.3B, and (b) the FastVideo-Wan 1.3B, whose overall generation quality is evaluated on VBench-2.0.
+
+less compatibility with the generation pipeline, while LightVAE (blue) (Contributors, 2025) suffers from a significant
+distributional deviation.
+
+superior outcomes. These improvements verify that our
+independence-aware channel selection effectively preserves
+the most informative channels, laying a solid foundation
+for the retained-channel enhancement in the second stage,
+while ensuring that the retained channels effectively inherit
+the capabilities from the original full channel set.
+
+4.3. Ablation Study
+Ablation on Pruning Methods. To validate our proposed
+independence-aware channel pruning strategy, we compare
+it with two classic pruning methods: random pruning and
+L1-norm based channel pruning. For the L1-norm based
+channel pruning, the importance of each channel is estimated by the L1-norm of its corresponding channel weights.
+As shown in Figure 11, our method demonstrates a significantly higher starting point, faster performance growth, and
+
+Ablation on Pruning Ratios. Taking the LTX-Video VAE
+decoder (HaCohen et al., 2024) as a representative example,
+we investigate the speed-quality trade-off across different
+pruning ratios (1, 1/2, 1/4, 1/8), as presented in Table 3.
+As the pruning ratio decreases from 1 to 1/8, the inference
+speed steadily increases, with a degradation in performance.
+We select a 1/4 ratio for the LTX-Video VAE decoder (HaCo8
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+Table 3. Ablation results of using different pruning ratios.
+
+LTX VAE
+
+Flash-VAED-LTX
+
+Turbo-VAED-LTX
+
+Prune Ratio
+
+FPS/5090D ↑
+
+PSNR ↑
+
+SSIM ↑
+
+LPIPS ↓
+
+1
+1/2
+1/4
+1/8
+
+204.55
+625.00
+1167.99
+1907.23
+
+33.2883
+32.5421
+32.2400
+31.0786
+
+0.9253
+0.9307
+0.9293
+0.9162
+
+0.0497
+0.0521
+0.0551
+0.0804
+
+Table 4. Ablation results of different projected layer initialization.
+Wan2.1 VAE
+
+Flash-VAED-Wan 2.1
+
+LightVAE-Wan 2.1
+
+Figure 10. Visualization of samples from the latent distribution.
+
+PSNR ↑
+
+SSIM ↑
+
+LPIPS ↓
+
+Random Initialization
+Ours
+
+30.3061
+32.2400
+
+0.9013
+0.9293
+
+0.0978
+0.0551
+
+Table 5. Ablation results of using different distillation methods.
+
+27
+PSNR (dB)
+
+Project Layer
+
+26
+
+Training Methods
+
+PSNR ↑
+
+SSIM ↑
+
+LPIPS ↓
+
+25
+
+Without Distillation
+Deep-only Distillation
+Shallow-only Distillation
+Ours
+
+30.7957
+30.8065
+31.2386
+32.3768
+
+0.9125
+0.9126
+0.9152
+0.9317
+
+0.0831
+0.0830
+0.0722
+0.0566
+
+24
+23
+
+Independence-Aware Channel Pruning
+L1-norm Based Channel Pruning
+Random Pruning
+
+22
+125K
+
+250K
+375K
+500K
+Training Steps
+
+uitous presence and high inference cost of CausalConv3D
+operations. To address these challenges, we propose two
+targeted strategies: independence-aware channel pruning
+and stage-wise dominant operator optimization. Building on
+these optimizations, we introduce the Flash-VAED family.
+Furthermore, to facilitate the efficient transfer of capabilities
+from the original VAE decoders to Flash-VAED, we develop
+a three-phase dynamic distillation training pipeline. Extensive experiments demonstrate that Flash-VAED significantly
+outperforms baselines, achieving the fastest decoding speed
+with minimal loss of fidelity to the original VAE decoders.
+
+625K
+
+Figure 11. Ablation results of using different pruning methods.
+
+hen et al., 2024) as it achieves the best trade-off: compared
+with a 1/2 ratio, the 1/4 ration provides a 2× speedup with
+only a 0.93% drop in quality, while the 1/8 ratio incurs a
+more substantial 3.7% quality loss. Similarly, for the Wan
+2.1 VAE decoder (Wan et al., 2025), we identify the 1/8
+ratio as the optimal configuration that effectively balances
+speed and quality.
+
+Acknowledgement
+
+Ablation on Training Strategies. To validate the rationale
+behind our three-phase dynamic distillation pipeline, we
+compare our method against settings without distillation
+and those applying distillation exclusively to shallow or
+deep layers. As shown in Table 5, our method maximizes
+the transfer of capabilities from the original VAE decoders
+to Flash-VAED, achieving 96.9% of the original quality.
+Moreover, we evaluate the impact of initializing the projection layer using the W matrix derived from the second
+training stage during the third training stage, comparing
+it against random initialization. As indicated in Table 4,
+our initialization method leads to approximately a 6.25%
+improvement in reconstruction quality.
+
+This work was supported by the Hong Kong Research
+Grants Council under the Areas of Excellence scheme grant
+AoE/E-601/22-R and NSFC/RGC Collaborative Research
+Scheme grant CRS HKUST603/22.
+
+Impact Statement
+This paper presents work whose goal is to advance the field
+of Machine Learning. There are many potential societal
+consequences of our work, none of which we feel must be
+specifically highlighted here.
+
+References
+5. Conclusions
+
+Bai, Y., Wang, Z., Xiao, J., Wei, C., Wang, H., Yuille,
+A. L., Zhou, Y., and Xie, C. Masked autoencoders enable efficient knowledge distillers. In Proceedings of the
+IEEE/CVF conference on computer vision and pattern
+recognition, pp. 24256–24265, 2023.
+
+In this paper, we focus on accelerating VAE decoders for
+video generation while ensuring strict alignment with the
+original latent distribution. We first experimentally identify
+two primary factors that contribute to the latency bottleneck
+of VAE decoders: extreme channel redundancy and the ubiq-
+
+Björck, Å. Least squares methods. Handbook of numerical
+9
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+analysis, 1:465–652, 1990.
+
+Doshi, D. and Kim, J.-E. Reffakd: Resource-efficient
+autoencoder-based knowledge distillation. arXiv preprint
+arXiv:2404.09886, 2024.
+
+Caelles, S., Pont-Tuset, J., Perazzi, F., Montes, A., Maninis, K.-K., and Van Gool, L. The 2019 davis challenge on vos: Unsupervised multi-object segmentation.
+arXiv:1905.00737, 2019.
+
+Ge, X., Zhang, X., Xu, T., Zhang, Y., Zhang, X., Wang, Y.,
+and Zhang, J. Senseflow: Scaling distribution matching
+for flow-based text-to-image distillation, 2025. URL
+https://arxiv.org/abs/2506.00523.
+
+Cheng, H., Zhang, M., and Shi, J. Q. A survey on deep
+neural network pruning: Taxonomy, comparison, analysis,
+and recommendations. IEEE Transactions on Pattern
+Analysis and Machine Intelligence, 2024.
+
+Guo, J., Ouyang, W., and Xu, D. Multi-dimensional pruning: A unified framework for model compression. In
+Proceedings of the IEEE/CVF conference on computer
+vision and pattern recognition, pp. 1508–1517, 2020.
+
+Cheng, Y. and Yuan, F. Leanvae: An ultra-efficient reconstruction vae for video diffusion models. In Proceedings
+of the IEEE/CVF International Conference on Computer
+Vision, pp. 15692–15702, 2025.
+
+HaCohen, Y., Chiprut, N., Brazowski, B., Shalem, D.,
+Moshe, D., Richardson, E., Levin, E., Shiran, G., Zabari,
+N., Gordon, O., Panet, P., Weissbuch, S., Kulikov,
+V., Bitterman, Y., Melumian, Z., and Bibi, O. Ltxvideo: Realtime video latent diffusion. arXiv preprint
+arXiv:2501.00103, 2024.
+
+Contributors, L. Lightx2v: Light video generation inference
+framework.
+https://github.com/ModelTC/
+lightx2v, 2025.
+DeepSeek-AI, Liu, A., Feng, B., Xue, B., Wang, B., Wu, B.,
+Lu, C., Zhao, C., Deng, C., Zhang, C., Ruan, C., Dai, D.,
+Guo, D., Yang, D., Chen, D., Ji, D., Li, E., Lin, F., Dai,
+F., Luo, F., Hao, G., Chen, G., Li, G., Zhang, H., Bao,
+H., Xu, H., Wang, H., Zhang, H., Ding, H., Xin, H., Gao,
+H., Li, H., Qu, H., Cai, J. L., Liang, J., Guo, J., Ni, J., Li,
+J., Wang, J., Chen, J., Chen, J., Yuan, J., Qiu, J., Li, J.,
+Song, J., Dong, K., Hu, K., Gao, K., Guan, K., Huang,
+K., Yu, K., Wang, L., Zhang, L., Xu, L., Xia, L., Zhao,
+L., Wang, L., Zhang, L., Li, M., Wang, M., Zhang, M.,
+Zhang, M., Tang, M., Li, M., Tian, N., Huang, P., Wang,
+P., Zhang, P., Wang, Q., Zhu, Q., Chen, Q., Du, Q., Chen,
+R. J., Jin, R. L., Ge, R., Zhang, R., Pan, R., Wang, R.,
+Xu, R., Zhang, R., Chen, R., Li, S. S., Lu, S., Zhou, S.,
+Chen, S., Wu, S., Ye, S., Ye, S., Ma, S., Wang, S., Zhou,
+S., Yu, S., Zhou, S., Pan, S., Wang, T., Yun, T., Pei, T.,
+Sun, T., Xiao, W. L., Zeng, W., Zhao, W., An, W., Liu,
+W., Liang, W., Gao, W., Yu, W., Zhang, W., Li, X. Q.,
+Jin, X., Wang, X., Bi, X., Liu, X., Wang, X., Shen, X.,
+Chen, X., Zhang, X., Chen, X., Nie, X., Sun, X., Wang,
+X., Cheng, X., Liu, X., Xie, X., Liu, X., Yu, X., Song,
+X., Shan, X., Zhou, X., Yang, X., Li, X., Su, X., Lin, X.,
+Li, Y. K., Wang, Y. Q., Wei, Y. X., Zhu, Y. X., Zhang,
+Y., Xu, Y., Xu, Y., Huang, Y., Li, Y., Zhao, Y., Sun, Y.,
+Li, Y., Wang, Y., Yu, Y., Zheng, Y., Zhang, Y., Shi, Y.,
+Xiong, Y., He, Y., Tang, Y., Piao, Y., Wang, Y., Tan, Y.,
+Ma, Y., Liu, Y., Guo, Y., Wu, Y., Ou, Y., Zhu, Y., Wang,
+Y., Gong, Y., Zou, Y., He, Y., Zha, Y., Xiong, Y., Ma, Y.,
+Yan, Y., Luo, Y., You, Y., Liu, Y., Zhou, Y., Wu, Z. F.,
+Ren, Z. Z., Ren, Z., Sha, Z., Fu, Z., Xu, Z., Huang, Z.,
+Zhang, Z., Xie, Z., Zhang, Z., Hao, Z., Gou, Z., Ma, Z.,
+Yan, Z., Shao, Z., Xu, Z., Wu, Z., Zhang, Z., Li, Z., Gu,
+Z., Zhu, Z., Liu, Z., Li, Z., Xie, Z., Song, Z., Gao, Z.,
+and Pan, Z. Deepseek-v3 technical report, 2025. URL
+https://arxiv.org/abs/2412.19437.
+
+Howard, A. G., Zhu, M., Chen, B., Kalenichenko, D., Wang,
+W., Weyand, T., Andreetto, M., and Adam, H. Mobilenets:
+Efficient convolutional neural networks for mobile vision
+applications. arXiv preprint arXiv:1704.04861, 2017.
+Huang, X., Li, Z., He, G., Zhou, M., and Shechtman, E.
+Self forcing: Bridging the train-test gap in autoregressive video diffusion. Advances in Neural Information
+Processing Systems, 38:167283–167308, 2026.
+Huang, Y., Gong, R., Liu, J., Chen, T., and Liu, X. Tfmq-dm:
+Temporal feature maintenance quantization for diffusion
+models. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pp. 7362–
+7371, 2024.
+Huang, Y., Ge, X., Gong, R., Lv, C., and Zhang, J. Linvideo:
+A post-training framework towards o (n) attention in efficient video generation. arXiv preprint arXiv:2510.08318,
+2025a.
+Huang, Y., Gong, R., Liu, J., Ding, Y., Lv, C., Qin,
+H., and Zhang, J. Qvgen: Pushing the limit of quantized video generative models, 2025b. URL https:
+//arxiv.org/abs/2505.11497.
+Huang, Y., Gong, R., Liu, X., Liu, J., Li, Y., Lu, J., and
+Tao, D. Temporal feature matters: A framework for diffusion model quantization. IEEE Transactions on Pattern
+Analysis and Machine Intelligence, 2025c.
+Kim, B., Lee, K., Jeong, I., Cheon, J., Lee, Y., and Lee,
+S. On-device sora: Enabling training-free diffusionbased text-to-video generation for mobile devices. arXiv
+preprint arXiv:2502.04363, 2025.
+10
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+Kingma, D. P. and Welling, M. Auto-encoding variational
+bayes. arXiv preprint arXiv:1312.6114, 2013.
+
+Peebles, W. and Xie, S. Scalable diffusion models with
+transformers. In Proceedings of the IEEE/CVF international conference on computer vision, pp. 4195–4205,
+2023.
+
+Kong, W., Tian, Q., Zhang, Z., Min, R., Dai, Z., Zhou, J.,
+Xiong, J., Li, X., Wu, B., Zhang, J., et al. Hunyuanvideo: A systematic framework for large video generative
+models. arXiv preprint arXiv:2412.03603, 2024.
+
+Ronneberger, O., Fischer, P., and Brox, T. U-net: Convolutional networks for biomedical image segmentation, 2015.
+URL https://arxiv.org/abs/1505.04597.
+
+Labs, B. F.
+Flux.
+https://github.com/
+black-forest-labs/flux, 2024.
+
+Sandler, M., Howard, A., Zhu, M., Zhmoginov, A., and
+Chen, L.-C. Mobilenetv2: Inverted residuals and linear
+bottlenecks. In Proceedings of the IEEE conference on
+computer vision and pattern recognition, pp. 4510–4520,
+2018.
+
+Lai, G., Chang, W.-C., Yang, Y., and Liu, H. Modeling
+long-and short-term temporal patterns with deep neural
+networks. In The 41st international ACM SIGIR conference on research & development in information retrieval,
+pp. 95–104, 2018a.
+
+Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y. Posttraining quantization on diffusion models. In Proceedings
+of the IEEE/CVF conference on computer vision and
+pattern recognition, pp. 1972–1981, 2023.
+
+Lai, W.-S., Huang, J.-B., Wang, O., Shechtman, E., Yumer,
+E., and Yang, M.-H. Learning blind video temporal consistency. In Proceedings of the European conference on
+computer vision (ECCV), pp. 170–185, 2018b.
+
+Soomro, K., Zamir, A. R., and Shah, M. Ucf101: A
+dataset of 101 human actions classes from videos in
+the wild, 2012. URL https://arxiv.org/abs/
+1212.0402.
+
+Li, Y., Liu, Z., Li, Z., Lin, Z., and Zhang, J. Remedygs:
+Defend 3d gaussian splatting against computation cost
+attacks. arXiv preprint arXiv:2511.22147, 2025a.
+
+Tan, Z., Yang, X., Qin, L., and Li, H. Vidgen-1m: A largescale dataset for text-to-video generation, 2024. URL
+https://arxiv.org/abs/2408.02629.
+
+Li, Z., Lin, B., Ye, Y., Chen, L., Cheng, X., Yuan, S., and
+Yuan, L. Wf-vae: Enhancing video vae by wavelet-driven
+energy flow for latent video diffusion model. In Proceedings of the Computer Vision and Pattern Recognition
+Conference, pp. 17778–17788, 2025b.
+
+Touvron, H., Lavril, T., Izacard, G., Martinet, X., Lachaux,
+M.-A., Lacroix, T., Rozière, B., Goyal, N., Hambro, E.,
+Azhar, F., et al. Llama: Open and efficient foundation language models. arXiv preprint arXiv:2302.13971, 2023.
+
+Liu, Z., Li, J., Shen, Z., Huang, G., Yan, S., and Zhang, C.
+Learning efficient convolutional networks through network slimming. In Proceedings of the IEEE international
+conference on computer vision, pp. 2736–2744, 2017.
+
+Wan, T., Wang, A., Ai, B., Wen, B., Mao, C., Xie, C.-W.,
+Chen, D., Yu, F., Zhao, H., Yang, J., Zeng, J., Wang, J.,
+Zhang, J., Zhou, J., Wang, J., Chen, J., Zhu, K., Zhao, K.,
+Yan, K., Huang, L., Feng, M., Zhang, N., Li, P., Wu, P.,
+Chu, R., Feng, R., Zhang, S., Sun, S., Fang, T., Wang, T.,
+Gui, T., Weng, T., Shen, T., Lin, W., Wang, W., Wang, W.,
+Zhou, W., Wang, W., Shen, W., Yu, W., Shi, X., Huang,
+X., Xu, X., Kou, Y., Lv, Y., Li, Y., Liu, Y., Wang, Y.,
+Zhang, Y., Huang, Y., Li, Y., Wu, Y., Liu, Y., Pan, Y.,
+Zheng, Y., Hong, Y., Shi, Y., Feng, Y., Jiang, Z., Han,
+Z., Wu, Z.-F., and Liu, Z. Wan: Open and advanced
+large-scale video generative models, 2025. URL https:
+//arxiv.org/abs/2503.20314.
+
+Liu, Z., Hu, Y., Zhang, X., Song, R., Shao, J., Lin, Z., and
+Zhang, J. Dynamics-aware gaussian splatting streaming
+towards fast on-the-fly 4d reconstruction, 2025a. URL
+https://arxiv.org/abs/2411.14847.
+Liu, Z., Song, R., Huang, Y., Hu, Y., Zhang, X., Shao, J.,
+Lin, Z., and Zhang, J. Feed-forward 3d gaussian splatting
+compression with long-context modeling. arXiv preprint
+arXiv:2512.00877, 2025b.
+Luo, J.-H., Wu, J., and Lin, W. Thinet: A filter level pruning
+method for deep neural network compression. In Proceedings of the IEEE International Conference on Computer
+Vision (ICCV), Oct 2017.
+
+Wang, K., Chen, J., Li, H., Mi, Z., and Zhu, J. Sparsedm:
+Toward sparse efficient diffusion models. arXiv preprint
+arXiv:2404.10445, 2024.
+Wu, Y., Zhang, Z., Li, Y., Xu, Y., Kag, A., Sui, Y., Coskun,
+H., Ma, K., Lebedev, A., Hu, J., et al. Snapgen-v: Generating a five-second video within five seconds on a mobile
+device. In Proceedings of the Computer Vision and Pattern Recognition Conference, pp. 2479–2490, 2025.
+
+Ma, X., Wang, Y., Chen, X., Jia, G., Liu, Z., Li, Y.-F., Chen,
+C., and Qiao, Y. Latte: Latent diffusion transformer for
+video generation, 2025. URL https://arxiv.org/
+abs/2401.03048.
+11
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+Xie, E., Chen, J., Chen, J., Cai, H., Tang, H., Lin, Y., Zhang,
+Z., Li, M., Zhu, L., Lu, Y., and Han, S. Sana: Efficient high-resolution image synthesis with linear diffusion transformers, 2024. URL https://arxiv.
+org/abs/2410.10629.
+Xue, Y., Huang, Y., Shao, J., Zhu, L., Zhang, C., Li, X.,
+and Zhang, J. Vlmq: Token saliency-driven post-training
+quantization for vision-language models, 2026. URL
+https://arxiv.org/abs/2508.03351.
+Yang, Z., Teng, J., Zheng, W., Ding, M., Huang, S., Xu,
+J., Yang, Y., Hong, W., Zhang, X., Feng, G., et al.
+Cogvideox: Text-to-video diffusion models with an expert transformer. In International Conference on Learning Representations, volume 2025, pp. 83048–83077,
+2025.
+Yin, T., Gharbi, M., Park, T., Zhang, R., Shechtman, E., Durand, F., and Freeman, W. T. Improved distribution matching distillation for fast image synthesis. Advances in
+neural information processing systems, 37:47455–47487,
+2024.
+Zhang, P., Huang, H., Chen, Y., Lin, W., Liu, Z., Stoica, I., Xing, E., and Zhang, H. Vsa: Faster video diffusion with trainable sparse attention. arXiv preprint
+arXiv:2505.13389, 2025.
+Zheng, D., Huang, Z., Liu, H., Zou, K., He, Y., Zhang,
+F., Gu, L., Zhang, Y., He, J., Zheng, W.-S., Qiao, Y.,
+and Liu, Z. Vbench-2.0: Advancing video generation
+benchmark suite for intrinsic faithfulness, 2025. URL
+https://arxiv.org/abs/2503.21755.
+Zhu, H., Zhao, M., He, G., Su, H., Li, C., and Zhu, J. Causal
+forcing: Autoregressive diffusion distillation done right
+for high-quality real-time interactive video generation.
+arXiv preprint arXiv:2602.02214, 2026.
+Zou, Y., Yao, J., Yu, S., Zhang, S., Liu, W., and Wang,
+X. Turbo-vaed: Fast and stable transfer of video-vaes to
+mobile devices. In Proceedings of the AAAI Conference
+on Artificial Intelligence, volume 40, pp. 14086–14094,
+2026.
+
+12
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+A. Implementation Details
+A.1. Mechanism of Depthwise Separable Convolutions
+Standard 3D convolutions effectively model spatiotemporal correlations (across time, height, and width) and cross-channel
+correlations. While effective, this approach incurs high computational costs. To address this, depthwise separable 3D
+convolution decomposes this operation into two efficient stages: spatiotemporal filtering and channel mixing. We use T, H,
+and W to denote the number of frames, the height, and the width of the videos, respectively, while Cin and Cout represent
+the input and output channels of the convolution layers, respectively.
+Standard 3D Convolution. Given an input video tensor of size T × H × W , a standard 3D convolution with a cubic kernel
+size of N × N × N incurs a computational cost (measured in FLOPs) of:
+Coststd = T · H · W · Cin · Cout · N 3 .
+
+(9)
+
+Depthwise Separable 3D Convolution. The proposed mechanism splits the computation into two steps:
+1. Depthwise Convolution: We first apply spatiotemporal filters of size N × N × N to each input channel independently.
+This step captures both motion and spatial patterns while maintaining channel independence, with a computational cost
+(in FLOPs) of:
+Costdw = T · H · W · Cin · N 3 .
+(10)
+2. Pointwise Convolution: We then apply a 1 × 1 × 1 convolution to linearly combine the filtered features across channels,
+with a computational cost (in FLOPs) of:
+Costpw = T · H · W · Cin · Cout .
+
+(11)
+
+Efficiency Analysis. The total cost of the depthwise separable 3D convolution, denoted by Costsep , is the sum of Costdw and
+Costpw , i.e., Costsep = Costdw + Costpw . The reduction ratio of the computational cost relative to standard 3D convolution
+is derived as:
+Costsep
+1
+T · H · W · Cin (N 3 + Cout )
+1
+=
+(12)
+=
++ 3.
+3
+Coststd
+T · H · W · Cin · Cout · N
+Cout
+N
+1
+For a typical kernel size where N = 3, the term N13 is equal to 27
+. As Cout increases, C1out becomes negligible. Consequently,
+this design reduces the computational load and parameter count by approximately 27 times compared to standard 3D
+convolutions.
+
+A.2. Detailed Analysis of the Effectiveness of Shortcut Injection
+In this section, we detail why retaining different indices between residual
+blocks destroys the continuity of the original model. We also explain how
+our pruning strategy and 1 × 1 convolutional shortcut injection effectively
+address this issue.
+
+Pruned Residual
+Block 1
+Channels Subset 1
+
+Features Maps of Channels
+from Subsets 1
+
+Pruned Residual
+Block 2
+Channels Subset 2
+
+Shortcut
+1×1 Conv.
+
+Features Maps of Channels
+from Subsets 2
+
+Figure 12. Effectiveness of shortcut injection.
+
+A standard residual block consists of two parallel pathways: the main
+path, which comprises stacked convolutional layers that transform the
+features, and the shortcut path, which directly links the input to the output
+to prevent gradient vanishing.
+Typically, an identity mapping is employed for the shortcut path. However,
+when the retained channel indices of two consecutive blocks are different,
+using an identity shortcut become problematic. Specifically, it results
+in the addition of feature maps from Channel Subset 1 (the output of
+Residual Block 1) to feature maps from Channel Subset 2 (the output
+of Residual Block 2), thereby destructing the continuity of the original
+model. To address this, our pruning strategy ensures that the feature maps
+from the retained channels of Residual Block 1 can linearly represent the
+feature map from any channel within the same block. Consequently, we
+13
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+can establish a mapping from these retained channels to the specific channels in Residual Block 1 that correspond to the
+retained indices of Residual Block 2. This mapping matrix, denoted by W, is computed using the least squares method
+and is then used to initialize an injected 1 × 1 convolutional shortcut. This approach aligns the channel features from the
+shortcut pathway with those from the main path of the Pruned Residual Block 2, allowing for the effective summation of
+outputs and thus restoring connectivity within the model.
+As for the main path, although no projection layer is injected, it does not suffer from topological discontinuity. Since the
+feature maps output from Residual Block 1 can linearly reconstruct the feature map from any channel, the subsequent
+convolutional layers in Residual Block 2 can readily learn the mapping from the input to the desired feature representation.
+A.3. Gradient Mask for Training Stage 2
+In the second training stage, i.e., pre-pruning retained channel enhancement, we employ a gradient mask to prevent all
+channels from converging towards the retained channels. Specifically, for the to-be-pruned channels, we suspend weight
+updates, preserving their original information while compelling the retained channels to fit the full-channel representation.
+A.4. Additional Details for the Visual Comparison of Video Generation Results
+Due to space constraints in the main text, we present only partial prompts. Here, we provide the complete prompts used for
+visual comparisons.
+For the visual comparison of Self Forcing, the full prompt employed is: A stylish woman strolls down a bustling Tokyo street,
+the warm glow of neon lights and animated city signs casting vibrant reflections. She wears a sleek black leather jacket
+paired with a flowing red dress and black boots, her black purse slung over her shoulder. Sunglasses perched on her nose
+and a bold red lipstick add to her confident, casual demeanor. The street is damp and reflective, creating a mirror-like
+effect that enhances the colorful lights and shadows. Pedestrians move about, adding to the lively atmosphere. The scene is
+captured in a dynamic medium shot with the woman walking slightly to one side, highlighting her graceful strides.
+For FastVideo, the full prompt employed is: A fluffy golden retriever sits calmly in a sunlit backyard, surrounded by vibrant
+green grass and colorful flower beds, its eyes alert and ears perked. Suddenly, with a burst of energy, it leaps up and begins
+to run in joyful circles, tail wagging furiously. The camera captures its playful antics, zooming in on its gleeful expression
+and the way its fur catches the sunlight. As it races around, the flowers sway gently in the breeze, and the sound of its paws
+thumping on the ground adds to the lively atmosphere. Finally, it pauses, panting happily, before flopping down on the grass,
+basking in the warmth of the day.
+Additionally, for the FastVideo visual comparison, we replace the VAE decoder in the Fastvideo pipeline with the original
+VAE decoder from Wan 2.1 to ensure fairness. Note that Fastvideo recommends an inference resolution of 448 × 832, and its
+VAE decoder is specifically fine-tuned for this resolution. In contrast, both our VAE decoder and the Wan 2.1 VAE decoder
+are trained at a resolution of 480 × 832. Therefore, to maintain a fair comparison at the same resolution, we use the original
+Wan 2.1 VAE decoder. However, it is important to note that this replacement is not applied in quantitative evaluations.
+
+B. Supplementary Experimental Results
+B.1. Generalization to High-resolution and Complex Reconstruction Benchmark
+To further evaluate the generalization capability of Flash-VAED, we conduct challenging experiments on the DAVIS 2019
+Challenge test set (Caelles et al., 2019) at 720p resolution. Compared with UCF-101 (Soomro et al., 2012), DAVIS 2019
+features highly diverse, complex in-the-wild videos characterized by fast object motion, heavy occlusions, dynamic camera
+movement, and fine-grained visual details. These characteristics make it a desired benchmark for assessing the robustness of
+a accelerated VAE decoder in high-resolution and temporally complex scenarios.
+We present qualitative and quantitative results on DAVIS 2019 in Figure 13 -Figure 14, and Table 6 respectively. Flash-VAED
+consistently delivers superior reconstruction quality on both the Wan 2.1 (Wan et al., 2025) and LTX-Video (HaCohen et al.,
+2024) backbones, significantly outperforming baselines across all metrics. These results demonstrate that Flash-VAED
+generalizes effectively to high-resolution videos with complex motion and rich details, despite being trained only at 480p
+resolution. We attribute this zero-shot spatial generalization to the fully convolutional nature of Flash-VAED. Specifically,
+the decoder relies on local receptive fields to learn translation-equivariant mappings from latent representations to the pixel
+
+14
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+domain, and is hence agnostic to fixed input resolutions. Consequently, the learned convolutional kernels seamlessly scale to
+larger latent grids during inference. Moreover, since low-level visual statistics, such as textures, edges, and local structures,
+are largely invariant across spatial resolutions, the local reconstruction priors trained from 480p remain effective when
+transferred to 720p evaluation.
+Table 6. Reconstruction quality comparison on the DAVIS 2019 Challenge test set at 720p resolution, where ↑ indicates higher is better
+and ↓ indicates lower is better. The best results are highlighted in bold.
+
+Model
+Wan 2.1 (Wan et al., 2025)
+LightVAE-Wan 2.1 (Contributors, 2025)
+Flash-VAED-Wan 2.1
+LTX-Video (HaCohen et al., 2024)
+Turbo-VAED-LTX (Zou et al., 2026)
+Flash-VAED-LTX
+
+PSNR ↑
+34.13
+27.92
+32.03
+29.36
+26.82
+28.26
+
+SSIM ↑
+0.9079
+0.8397
+0.8825
+0.8134
+0.7805
+0.8031
+
+LPIPS ↓
+0.0487
+0.2069
+0.0769
+0.1555
+0.1783
+0.1214
+
+B.2. Additional Efficiency Analysis
+Table 7. Additional efficiency analysis on the Wan 2.1 VAE decoder. We report the parameter count and peak VRAM usage of different
+lightweight variants and methods.
+
+Model
+Wan 2.1 (Wan et al., 2025)
+Wan 2.1 + Channel Pruning
+Wan 2.1 + Operator Optimization
+LightVAE-Wan 2.1 (Contributors, 2025)
+Flash-VAED-Wan 2.1
+
+Number of Parameters ↓
+73.30 M
+65.20 M
+5.63 M
+4.62 M
+5.86 M
+
+Peak VRAM ↓
+7.11 GB
+2.31 GB
+3.51 GB
+1.17 GB
+2.00 GB
+
+Flash-VAED aims to improve the overall efficiency of VAE decoding, rather than merely increasing inference speed. To
+rigorously evaluate this, we take the Wan 2.1 VAE decoder as a testbed and compare Flash-VAED with representative
+baselines in terms of parameter count and peak GPU memory usage, measured by video random-access memory (VRAM).
+We also ablate the intermediate variants at each lightweighting operation to isolate the efficiency gains contributed by
+individual components.
+As shown in Table 7, both Flash-VAED and LightVAE compress the original decoder to less than 10% of its initial parameter
+count and reduce the peak VRAM to 2.00GB or lower. However, as evidenced by our main reconstruction results in
+Section 4.2, LightVAE suffers from severe quality degradation under such aggressive compression. In contrast, Flash-VAED
+achieves an extreme compact size while almost preserving the reconstruction quality of the original VAE decoder, thereby
+establishing a superior efficiency-fidelity trade-off.
+The intermediate variants further illustrate the efficiency contribution of each lightweighting stage. The operator-optimization
+variant, denoted as Wan 2.1 + Operator Optimization, significantly decreases both parameter count and computational
+overhead. Conversely, the channel-pruning variant, denoted as Wan 2.1 + Channel Pruning, is specifically tailored for peak
+VRAM reduction, driving a drastic reduction in peak VRAM from 7.11 GB to 2.31 GB.
+B.3. Plug-and-Play Generalization to New Generation Pipelines
+To further validate the plug-and-play capability and latent-space alignment of Flash-VAED, we extend its deployment to a
+pipeline that is distinct from the evaluation settings of the main body. Specifically, we replace the original Wan 2.1 VAE
+decoder (Wan et al., 2025) with Flash-VAED in Causal Forcing (Zhu et al., 2026), which is a recent representative method
+for autoregressive few-step distillation. We evaluate the generated videos using VBench 2.0 (Zheng et al., 2025) and report
+randomly selected metrics.
+As shown in Table 8, Flash-VAED-Wan 2.1 closely matches the original Wan 2.1 decoder (Wan et al., 2025) across most of the
+VBench 2.0 dimensions. In contrast, LightVAE-Wan 2.1 (Contributors, 2025) exhibits substantial performance degradation.
+These results validate that Flash-VAED possesses robust generalization and plug-and-play capabilities, seamlessly aligning
+with the original latent space even when integrated into entirely new generation pipelines.
+
+15
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+Table 8. Generation performance of Flash-VAED-integrated Causal Forcing on VBench 2.0. We replace the original Wan 2.1 VAE decoder
+with different accelerated decoders and report selected VBench 2.0 dimensions, including Dynamic Spatial Relationship (DSR), Human
+Clothes (HC), Human Identity (HId), Human Interaction (HIn), Instance Preservation (IP), Motion Order Understanding (MOU), and
+Multi-View Consistency (MVC).
+
+Model
+Wan 2.1 (Wan et al., 2025)
+LightVAE-Wan 2.1 (Contributors, 2025)
+Flash-VAED-Wan 2.1
+
+DSR ↑
+0.217
+0.198
+0.237
+
+HC ↑
+0.986
+0.953
+0.986
+
+HId ↑
+0.785
+0.527
+0.741
+
+HIn ↑
+0.600
+0.570
+0.590
+
+IR ↑
+0.924
+0.819
+0.918
+
+MOU ↑
+0.131
+0.121
+0.141
+
+MVC ↑
+0.424
+0.072
+0.318
+
+B.4. Discussion on Generalization to Additional Backbones
+To further examine the generalization capability of Flash-VAED, we extend our analysis to alternative VAE decoder
+backbones, including Hunyuan Video (Kong et al., 2024) and CogVideoX (Yang et al., 2025) VAE decoders. Architectural
+analysis reveals that these decoders exhibit computational bottlenecks and structural characteristics similar to those of the
+Wan 2.1 (Wan et al., 2025) and LTX-Video (HaCohen et al., 2024) decoders. Specifically, they rely on massive channel
+counts and the frequent usage of CausalConv3D, which collectively dominate the computational cost. Additionally, their
+decoder architectures similarly consist of cascaded residual blocks, with temporal upsampling mainly concentrated in
+low-resolution layers. This architectural homogeneity provides a strong basis for transferring the efficiency optimization
+principles of Flash-VAED to broader video VAE decoders.
+Our empirical analysis on these additional backbones further supports this transferability. By applying SVD to the feature
+maps of randomly sampled layers, we find that retaining only 12.5% and 11.72% of singular values is sufficient to explain
+99% of the total variance on Hunyuan Video (Kong et al., 2024) and CogVideoX (Yang et al., 2025) VAE decoders,
+respectively. This observation is consistent with our low-rank assumption, suggesting the presence of substantial channel
+redundancy across different architectures. Moreover, implementing our operator optimization strategy, which replaces 3D
+convolutions with 3D depthwise separable convolutions in low-resolution layers and 2D convolutions in high-resolution
+layers, reduces the parameter count to approximately 10% of the original size and achieves around 35% inference speedup
+for both Hunyuan Video (Kong et al., 2024) and CogVideoX (Yang et al., 2025) VAE decoders. These results indicate that
+the design principles of Flash-VAED extend well beyond Wan 2.1 (Wan et al., 2025) and LTX-Video (HaCohen et al., 2024),
+offering a high generalization potential to a wider range of video VAE decoders.
+B.5. Discussion on Architectural Generalization
+To further discuss the generalization of Flash-VAED across diverse VAE architectures, we analyze how its two main
+lightweighting components can be adapted to different decoder designs, including non-causal convolutional VAEs and
+transformer-based VAEs.
+For the pruning strategy, Flash-VAED does not strictly rely on causal convolutional structures. In our framework, highresolution layers are first converted to 2D convolutions, which are inherently non-causal, and channel pruning is then
+performed after this operator replacement. The effectiveness of pruning on both Wan (Wan et al., 2025) and LTXVideo (HaCohen et al., 2024) suggests that our channel selection criterion remains applicable to non-causal convolutional
+structures. For Transformer-based VAE decoders, the same principle can potentially be extended to other structurally
+redundant modules, such as Feed-Forward Network (FFN) hidden dimensions or embedding dimensions.
+For operator optimization, the specific efficient operator should be selected according to the dominant computational
+bottleneck of the target architecture. For non-causal convolution-based VAE decoders, replacing standard convolutions
+with depthwise separable convolutions remains a practical way to reduce parameter count and computational cost. For
+Transformer-based VAE decoders, where convolutions are no longer the dominant operators, the focus can shift toward
+accelerating attention modules with efficient alternatives, such as linear attention (Huang et al., 2025a) or other efficient
+attention mechanisms.
+Overall, computational cost remains a common challenge across many areas of artificial intelligence (Li et al., 2025a; Xue
+et al., 2026); therefore, model compression (Liu et al., 2025b) and acceleration will continue to be meaningful and important
+research directions. Although the specific operators may vary across different VAE architectures, the underlying design
+principle of Flash-VAED is broadly applicable: identifying heavy and redundant components and replacing or pruning them
+with efficient counterparts. This provides a promising direction for extending Flash-VAED to a wider range of VAE decoder
+architectures.
+16
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+B.6. Ablation on Resolution and Number of Frames
+LTX-VAE
+
+Turbo-VAED-LTX
+
+Flash-VAED-LTX
+
+Latency (ms)
+
+4.15 ×
+
+103
+
+3.92 ×
+
+103
+
+9.97 ×
+
+10.93 ×
+
+102
+102
+480p
+
+720p 1080p 2160p
+Resolution
+
+81 161 321
+641
+Number of Frames
+
+Figure 15. Ablation results of using different resolutions
+and numbers of frames.
+
+To evaluate the performance of Flash-VAED in compute-intensive
+scenarios, we systematically increase the resolution and the number
+of frames in the decoded videos, and plot the latency variations
+in Figure 15. It is evident that as the resolution and number of
+frames increase, the latency of Flash-VAED scales more slowly
+compared with both the original VAE decoders and Turbo-VAED.
+Consequently, under the conditions of high resolution and large
+frame count, our method achieves a significant acceleration ratio,
+reaching approximately a 10× speedup. The experiments confirm
+the superior scalability of Flash-VAED, and unleash its potential
+for high-compute scenarios.
+
+B.7. Latency Breakdown of Generation Pipelines
+To further verify the latency bottleneck shift induced by the acceleration of the DiT, we conduct a component-wise latency
+breakdown of the full generation pipeline. We evaluate the original Wan 1.3B model (Wan et al., 2025) alongside the Self
+Forcing (Huang et al., 2026) and FastVideo (Zhang et al., 2025) optimized variants, as detailed in Table 9. The results
+indicate that text encoding contributes only a negligible portion of the total latency in both the baseline and accelerated
+pipelines. In contrast, the relative latency associated with the decoding stage becomes significantly more pronounced, with
+its percentage contribution increasing by approximately 15× following the DiT acceleration.
+Table 9. Latency breakdown of generation pipelines
+
+Model
+
+Text Encoding
+
+Denoising
+
+Video Decoding
+
+Decoding Percentage
+
+Wan 1.3B (Wan et al., 2025)
+Self Forcing-Wan 1.3B (Huang et al., 2026)
+FastVideo-Wan 1.3B (Zhang et al., 2025)
+
+0.619
+0.598
+0.539
+
+178.066
+6.254
+5.136
+
+4.212
+3.172
+3.925
+
+2.3%
+31.6%
+40.9%
+
+B.8. Comparison of SOTA video VAE decoders
+Table 10. To validate our choices of Wan (Wan et al., 2025) and LTX-Video (HaCohen et al., 2024) as original VAE decoders, we compare
+them against current SOTA video VAE decoders. Wan establishes a clear lead in both quality and speed among models with mainstream
+compression ratios, while LTX-Video dominates in terms of inference speed.
+
+Model
+Wan 2.1 (Wan et al., 2025)
+HunyuanVideo (Kong et al., 2024)
+CogVideoX (Yang et al., 2025)
+LTX-Video (HaCohen et al., 2024)
+
+(dT , dH , dW )
+(4, 8, 8)
+(4, 8, 8)
+(4, 8, 8)
+(8, 32, 32)
+
+FPS ↑
+
+Reconstruction Quality
+
+RTX 5090D
+
+PSNR ↑
+
+SSIM ↑
+
+LPIPS ↓
+
+19.27
+6.77
+4.99
+204.55
+
+40.40
+33.05
+32.81
+33.28
+
+0.9733
+0.9392
+0.9351
+0.9253
+
+0.0190
+0.0272
+0.0302
+0.0497
+
+B.9. Limitations and Failure Cases
+Although Flash-VAED achieves substantial acceleration without compromising reconstruction quality in most scenarios, we
+may still observe its performance degradation in extreme cases. The qualitative comparisons in Figure 13 and Figure 14
+show that Flash-VAED consistently outperforms the baselines in high-resolution and dynamic scenes. Nevertheless, videos
+containing a large number of rapidly moving tiny objects or densely appearing human faces remain challenging. Such
+cases usually involve dense high-frequency details and complex temporal variations, imposing stronger demands on the
+representational capacity of the decoder. Consequently, Flash-VAED may still exhibit motion blur, local distortions, or
+degraded facial details in these particularly challenging regions.
+This limitation reflects the inherent trade-off between model efficiency and fine-grained reconstruction capability. Due to its
+17
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+highly lightweight architecture, Flash-VAED has limited parameter to precisely reconstruct small, fast-moving structures or
+frequent appearance changes. As a result, minor artifacts, temporal flickering, or the loss of fine details may appear under
+stringent conditions.
+Future work may tackle these challenging cases by introducing adaptive capacity allocation, motion-aware (Liu et al., 2025a)
+refinement modules, or specialized enhancement strategies in high-frequency regions. These directions could strengthen the
+representation of fine spatial details and rapid temporal dynamics while preserving the efficiency advantages of Flash-VAED.
+
+18
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+Figure 13. Qualitative comparison of video reconstruction results on the DAVIS 2019 Challenge test set for Wan 2.1-based VAE decoders.
+For each sample, the three rows from top to bottom correspond to the original Wan 2.1 decoder, LightVAE-Wan 2.1, and Flash-VAED-Wan
+2.1, respectively. In high-resolution videos with fine-grained details and highly dynamic scenes, Flash-VAED preserves visual details and
+temporal structures better than LightVAE.
+
+19
+
+Flash-VAED: Plug-and-Play VAE Decoders for Efficient Video Generation
+
+Figure 14. Qualitative comparison of video reconstruction results on the DAVIS 2019 Challenge test set for LTX-Video-based VAE
+decoders. For each sample, the three rows from top to bottom correspond to the original LTX-Video decoder, Turbo-VAED-LTX, and
+Flash-VAED-LTX, respectively. In high-resolution videos with fine-grained details and highly dynamic scenes, Flash-VAED achieves
+better reconstruction quality than Turbo-VAED.
+
+20
+
+

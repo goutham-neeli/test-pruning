@@ -1,0 +1,703 @@
+I-PARAKEET: INTEGER-ONLY CONFORMER ASR ON MOBILE NPU
+Taichi Nishimura
+Sony Interactive Entertainment, Tokyo, Japan
+
+arXiv:2609.30846v1 [cs.CL] 25 Sep 2026
+
+ABSTRACT
+In this paper, we propose I-Parakeet, an integer-only implementation of NVIDIA’s Parakeet-CTC (0.6B parameters) that
+runs on a smartphone NPU without any floating-point operator
+or CPU fallback. Modern Conformer ASR models are hard
+to deploy on edge devices because of their size, and quantized models still fall back to floating point for numerically
+sensitive operations. This prevents them from fully exploiting
+integer accelerators such as mobile NPUs. To achieve this,
+our contributions are threefold. First, we derive an integer
+formulation of the relative-positional self-attention at the core
+of the Conformer. We fuse its two score branches with different quantization scales and the relative shift into integer-only
+operations. Second, we introduce a minimax-optimized Swish
+approximation that minimizes the maximum error of the Swish
+output. Third, a layer-wise range analysis of activations yields
+two targeted remedies: an INT16 grid for the BatchNorm output and percentile calibration for the heavy-tailed pre-encoder
+activations. I-Parakeet achieves 4.97% WER on LibriSpeech
+test-other, running on a Qualcomm NPU at a real-time factor
+of 0.048, 7.5× faster than a CPU baseline.
+Index Terms— automatic speech recognition, quantization, neural processing units
+1. INTRODUCTION
+Automatic speech recognition (ASR) has achieved remarkable reductions in word error rate (WER) driven largely by
+Transformer-based architectures [1, 2, 3, 4, 5]. In particular,
+Conformer [5], which combines self-attention with convolution to capture both global and local dependencies, has become
+a de-facto standard. However, these gains have come through
+scale. For example, NVIDIA’s Parakeet-CTC [6], a representative modern Conformer, has 0.6B parameters. At this scale, the
+weights alone exceed 2.4 GB in single precision, and floatingpoint inference strains the memory, latency, and power of edge
+devices, making on-device deployment challenging.
+Quantization [7] addresses this deployment gap. INT8
+weights reduce the model size of Parakeet-CTC 0.6B from
+2.4GB to 600MB. Most importantly for edge deployment,
+modern mobile SoCs ship with neural processing units (NPUs)
+built for integer arithmetic: quantized inference can be offloaded entirely from the CPU/GPU, freeing them for other
+
+workloads while reducing power draw.
+However, most quantized ASR models are not integer-only.
+The INT8 weights are dequantized to FP16/FP32 to stabilize
+numerically sensitive operations such as normalization, softmax, and nonlinear activations. Such models cannot fully
+exploit NPUs and cannot run at all on processors that lack
+floating-point units, such as ARM Cortex-M. Kim et al. addressed this for language models with I-BERT [8], designing
+integer-only kernels for LayerNorm [9], Softmax, and GELU
+[10], and later extended the approach to ASR [11], demonstrating integer-only inference for CNN-[12] and Conformerbased models [5]. However, the hardware evidence across
+integer-only studies [8, 11] is limited to GPUs, and whether
+an integer-only Conformer actually runs on a mobile NPU
+remains unexplored.
+In this paper, we propose I-Parakeet, an integer-only implementation of NVIDIA’s Parakeet-CTC that runs on the NPU
+of a consumer smartphone. We use integer-only as a deployment property: no floating-point operator and no CPU fallback.
+To deploy a modern Conformer on a real NPU, we resolve
+three issues. First, the relative-positional self-attention at the
+core of the Conformer has not been explicitly formulated for
+integer-only inference. Its two score branches have different
+quantization scales, and the relative shift interleaves them with
+zero-padding. We derive an integer-only formulation that fuses
+the two branches and the relative shift (Section 3.1). Second,
+the Swish activations must be approximated in integer arithmetic. Prior work [8] fits the coefficients to the sigmoid or
+tanh rather than to the Swish output. We instead minimize
+the maximum error of the Swish output and show that this
+criterion matters for WER (Section 3.2). Third, several tensors
+exhibit activation ranges that INT8 cannot cover. Although
+naive INT8 quantization degrades Parakeet-CTC significantly,
+moving every tensor to a wider grid harms the NPU’s throughput. A layer-wise range analysis assigns an INT16 grid to
+the BatchNorm output and percentile calibration to the preencoder, while other tensors stay INT8 (Section 3.3).
+2. I-PARAKEET OVERVIEW
+2.1. Parakeet-CTC
+Fig. 1 (a) shows an overview of Parakeet-CTC-0.6B [13], a
+Conformer-based CTC model consisting of a convolutional
+
+LayerNorm
+
+symmetric quantization. A real tensor x is mapped to its b-bit
+integer tensor q x as
+
+
+q x = clip(x, −αx , αx ) / Sx , Sx = αx /(2b−1 − 1). (6)
+
+CTC head
+
+Linear
+
+Swish
+
+Linear
+
+LayerNorm
+
+ConvBlock
+Eq. (5)
+
+LayerNorm
+
+MHSA
+
+LayerNorm
+
+Linear
+
+FeedForward2
+
+Swish
+
+ConvBlock
+
+Linear
+
+MHSA
+
+LayerNorm
+
+Pre-Encoder
+(Conv,
+8x
+subsampling)
+
+FeedForward1
+
+Encoder / block x24
+
+(a) Parakeet-CTC-0.6B
+
+INT8 I-LayerNorm
+
+INT8 CTC head
+
+INT8 Linear
+
+INT8 Linear
+
+INT8 I-LayerNorm
+
+INT8 I-Swish
+
+INT8 I-LayerNorm
+
+ConvBlock
+INT8 & INT16
+
+INT8 I-LayerNorm
+
+INT8 I-MHSA
+
+FeedForward2
+
+INT8 Linear
+
+ConvBlock
+
+INT8 Linear
+
+MHSA
+
+INT8 I-Swish
+
+FeedForward1
+INT8 I-LayerNorm
+
+INT8 (p99.9)
+Pre-Encoder
+(Conv,
+8x
+subsampling)
+
+Encoder / block x24
+
+Section 3.3
+
+Section 3.2
+
+Section 3.1
+
+Section 3.3
+
+(b) Ours: I-Parakeet-CTC-0.6B
+
+Fig. 1: Model Overview. The integer relative-position selfattention, integer Swish, and quantization strategy in the preencoder/ConvBlock are described in Section 3.1, 3.2, and 3.3.
+
+The clipping range αx is a scalar computed offline from calibration data (LibriSpeech dev-other). The common choice
+is the min–max range αx = max |x| over the calibration set,
+which covers every observed value, but a few outliers spread
+the range and degrade the rounding precision. A percentile
+of |x| (e.g., 99.9%) is a robust alternative that clips the tail
+instead. The choice of αx significantly affects WER and is
+discussed in Section 3.3. While activations use one αx per
+tensor, weights have αx per channel, thus Eq (6) is applied
+independently channel by channel. The bit width b is 8 unless
+stated otherwise. A linear layer y = W x then needs only
+integer operations. The product q W q x accumulates in INT32
+and is requantized to the grid of y:
+jS S
+m 
+
+W x
+q W q x = 2−n m q W q x ,
+(7)
+Sy
+
+
+where the fixed-point multiplier m = 2n SW Sx /Sy is
+precomputed offline (n=16). Since the real-valued ratio
+SW Sx /Sy never appears at run time, a linear layer reduces
+to an integer matrix product, an integer multiplication by m,
+and a right n bit shift, with no floating-point operation and
+no division [16]. This is what we call integer-only arithmetic.
+Convolutions are linear as well and follow the same rule.
+BatchNorm is folded into the preceding depthwise convolution. For LayerNorm and Softmax we use the integer kernels
+proposed in I-BERT [8].
+To realize I-Parakeet, this paper addresses three issues that
+are not treated in the previous work. First, we derive an integer
+relative-positional MHSA, whose scores are the sum of two
+products with different scales and cannot be requantized by Eq
+(7) directly (Section 3.1). Second, we propose an integer Swish
+approximation and show that minimizing the maximum error
+of the Swish output matters for WER (Section 3.2, 4.2). Third,
+a layer-wise analysis of activations finds a few tensors whose
+range a single INT8 grid cannot cover: the BatchNorm output
+and the pre-encoder activations. We spread the grid from b=8
+to 16 for the former and squeeze αx to the 99.9th percentile
+for the latter, while all other tensors stay INT8 (Section 3.3).
+qy =
+
+pre-encoder, a stack of N =24 Conformer blocks (encoder),
+and a linear CTC head. Given the input log-mel spectrogram M ∈ R80×T0 (T0 is the number of input frames), the
+pre-encoder firstly reduces its frame rate by a factor of 8
+through three strided convolutions with ReLU activations.
+Then it projects the result to the model dimension d = 1024
+with a linear layer. This yields a feature sequence H (0) =
+[h1 , . . . , hL ]⊤ ∈ RL×d , where L = ⌈T0 /8⌉ and hl ∈ Rd is
+the feature vector of the l-th frame.
+To map H (0) to a representation suitable for CTC decoding, the encoder applies a stack of conformer blocks. Each
+block transforms X = H (i−1) into H (i) through four residual
+sub-modules:
+Z 1 = X + 0.5 FFN1 (LN(X)) ,
+
+(1)
+
+Z 2 = Z 1 + MHSA(LN(Z 1 )) ,
+
+(2)
+
+Z 3 = Z 2 + Conv(LN(Z 2 )) ,
+
+(3)
+
+(i)
+
+(4)
+
+H
+
+= LN(Z 3 + 0.5 FFN2 (LN(Z 3 ))) ,
+
+where the ConvBlock Conv in Eq (3) is a five-stage pipeline:
+Conv(U ) = PW2 (Swish(BN(DW(GLU(PW1 (U )))))) ,
+(5)
+with PW1,2 pointwise convolutions, GLU the gated linear unit,
+DW a depthwise convolution (K=9), and BN BatchNorm. In
+Eq (1)–Eq (4), LN denotes LayerNorm, FFN1,2 are feedforward networks with Swish activations [14], and MHSA is
+multi-head self-attention with relative positional encoding [15].
+Finally, the CTC head projects each frame to a vocabulary size
+and greedy decoding produces the transcription.
+2.2. Quantization of Parakeet-CTC
+Fig. 1(b) shows I-Parakeet, which runs the entire network of
+Parakeet-CTC in integer arithmetic. Every tensor uses uniform
+
+3. METHOD
+3.1. Integer Relative-Positional Self-Attention
+In this section, we derive an integer-only formulation of the
+relative-positional MHSA in Parakeet. We first describe its
+floating-point definition. For one head, let Q, K, V ∈ RL×dk
+be the query, key, and value obtained by linear projections of
+the block input, and let P ∈ R(2L−1)×dk be the projection
+of the sinusoidal relative-position embeddings. With learned
+
+where Φ is the relative-shift operation that realigns the (2L−1)
+relative positions to the L absolute key positions. An integeronly implementation must fix one INT8 grid per tensor at
+compile time. The two branches are calibrated independently,
+Ac ≈ Sc q c and Ap ≈ Sp q p with Sc = SQ SK and Sp =
+SQ SP . Since Sc ̸= Sp in general, the sum q c + q p does
+not represent Ac + Ap . Therefore, the two tensors must be
+converted to a common grid before the addition in Eq (9).
+√To resolve this, we fuse the conversion, addition, and the
+1/ dk scaling into a single requantization. Given the grid of
+fused scores Ss , the fused integer scores are computed as:
+
+
+Sc
+Sp
+√ q c + √ Φ(q p )
+qs =
+(10)
+Ss dk
+Ss dk
+ −n
+
+= 2
+mc q c + mp Φ(q p ) ,
+(11)
+
+
+√ 
+√ 
+where mc = 2n Sc /(Ss dk ) and mp = 2n Sp /(Ss dk ) .
+The softmax and the product with V follow I-BERT and Eq (7),
+so the whole MHSA runs in integer arithmetic. For efficient
+inference, we note two points on the position branch. First, P
+depends only on the sequence length, so we quantize it offline
+and store q P as an INT8 constant. Second, Φ only moves
+values and inserts zeros without any arithmetic. Since moving
+values does not change them, Φ gives the same result before
+and after quantization: Φ(S q) = S Φ(q). Hence, we apply
+Φ to the integer tensor q p directly, which we implement as a
+static index map.
+3.2. Minimax-Optimized Integer Swish
+Parakeet-CTC has the Swish activation sw(x) = x σ(x) in every feed-forward and ConvBlock layer, and the sigmoid σ has
+no integer kernel. As with I-BERT [8], we approximate σ with
+a second-order polynomial. Since σ(x) = (1 + tanh(x/2))/2,
+we approximate tanh, which is an odd function, thus is enough
+to fit the polynomial on u ≥ 0 and mirror it to u < 0. Following previous work, we use the polynomial a(u − c)2 + 1,
+whose vertex at u = c takes the value 1 (the saturated value of
+tanh) and clip the output to 1 for u > c:
+h
+i
+2
+[
+tanh(u)
+= sgn(u) a (min(|u|, c) − c) + 1 .
+(12)
+I-BERT adopts least-squares fit to optimize (a, c) to minimize
+[ and tanh.
+the mean squared error (L2 ) between tanh
+However, we found that this approach is sub-optimal for
+Parakeet-CTC due to two issues. First, the L2 treats all x
+equally, whether x is near 0 or far from it, but in Swish, the
+
+(a) 10,759
+max/med
+
+biases u, v ∈ Rdk , the attention scores decompose into a
+content branch Ac and position branch Ap :
+
+
+Ac = (Q + 1u⊤ ) K ⊤ , Ap = Φ (Q + 1v ⊤ ) P ⊤ , (8)
+
+p 
+A = softmax (Ac + Ap ) / dk , O = AV
+(9)
+
+1,136
+
+103
+101
+0
+
+5
+
+10
+
+layer
+
+15
+
+20
+
+pre-enc. (b)
+encoder
+100
+
+max / p99.9
+
+101
+
+Fig.p2: (a) Per-channel spread of the BatchNorm scale
+γc / σc2 + ϵ per layer (max/median). (b) Ratio of the observed max to the 99.9 percentile for all calibrated activations.
+σ is multiplied by x, causing the big error on large |x| (e.g.,
+The same σ error is 40 times larger at x = 4 than at x = 0.1).
+Based on this, we assume that minimizing the maximum error
+(L∞ ) over x is better than the average L2 . Second, although
+I-BERT fits the tanh, the coefficients that best fit the tanh are
+not necessarily the ones that best fit the Swish output. To this
+end, we focus on fitting the Swish output directly to reduce
+the error at the output.
+Based on them, we optimize (a, c) that minimizes the
+maximum error of the Swish output:
+(a∗ , c∗ ) = arg min max |sw(x) − sc
+w(x; a, c)| ,
+a, c
+
+x
+
+(13)
+
+[
+where sc
+w(x; a, c) = x (1 + tanh(x/2))/2.
+We solve Eq (13)
+∗
+numerically and obtain a = −0.1240 and c∗ = 2.4632.
+3.3. Layer-wise Activation Range Analysis
+We profile the ranges of all activations over the calibration data
+and find that the default settings (bit-width b = 8 and min–max
+range αx for every tensor) fails at two places due to outliers
+[17, 18]. Fig. 2 summarizes the analysis. We change b at one
+place and αx at the other, and keep the default elsewhere.
+The first failure is the BatchNorm output in the ConvBlock.
+Fig. 2 (a) shows the ratio of
+p the max to the median of the
+BatchNorm coefficient γc / σc2 + ϵ across channels. The
+ratio exceeds four orders of magnitude in several layers. A
+per-tensor INT8 grid must cover the few extreme channels, so
+the remaining channels are left with almost no quantization
+levels. We therefore set b = 16 for the BatchNorm output. In
+Table 3 we call this setting per-tensor INT16, and the default
+per-tensor INT8; both names refer to the BatchNorm only.
+The second failure is the pre-encoder activations. Fig. 2
+(b) shows the ratio of the max to the 99.9th percentile of the
+activation values. In the pre-encoder the ratio reaches 11–21×,
+so a min–max αx spends most of the INT8 grid on a 0.1% tail.
+Inside the encoder it stays at 2–3×. Therefore we set αx to
+the 99.9th percentile in the pre-encoder and keep min–max in
+the encoder. In Table 3 we call this hybrid scaling.
+
+Table 1: On-device comparison on LibriSpeech test-other
+(Nothing Phone (3a)). The unit of peak memory is MiB.
+Method
+parakeet.cpp [19]
+parakeet.cpp [19]
+Stock FP16
+Stock INT8 PTQ
+I-Parakeet
+
+Backend
+
+Weights / compute
+
+WER
+
+RTF
+
+Peak memory
+
+CPU
+CPU
+
+FP16 / FP32
+INT8 / FP32
+
+3.76
+3.76
+
+0.36
+0.42
+
+1517
+1045
+
+NPU
+NPU
+NPU
+
+FP16 / FP16
+100.0
+–
+INT8 / INT8
+100.0
+–
+INT8 / INT8 & INT16 4.97 0.048
+
+–
+–
+612
+
+4. EXPERIMENTS
+
+Table 2: Simulated WER on PyTorch; on-device results are in
+Table 1.
+LibriSpeech
+Model
+
+Common Voice
+
+test-clean test-other
+
+test
+
+Parakeet-CTC (FP32)
+
+1.87
+
+3.76
+
+10.55
+
+I-BERT recipe [8, 11]
+Naive INT8
+I-Parakeet
+
+3.41
+3.01
+2.61
+
+7.41
+6.38
+5.32
+
+19.05
+16.54
+14.70
+
+Table 3: Ablation on LibriSpeech test-other (WER). Max err.
+is the max absolute error of the approximated Swish output.
+
+4.1. On-Device Results
+Settings. We evaluate WER, RTF, and peak memory on a midrange consumer smartphone (Nothing Phone (3a), Snapdragon
+7s Gen 3, SM7635) with QNN SDK (QAIRT 2.47) as the
+NPU runtime. Since the NPU requires static shapes, we follow
+prior work [20] and compile graphs for input lengths of 3 to
+35 seconds, routing each utterance to the smallest graph that
+contains it. Padding with silence features adds 23% to the
+processed frames, and all RTFs include this overhead. WER
+is computed with the Whisper English text normalizer. The
+baselines are parakeet.cpp [19] on two CPU threads with FP16
+and q8 0 weights (both with FP32 compute), and the same
+checkpoint converted by the stock Qualcomm SDK toolchain
+to FP16 and to INT8 by post-training quantization.
+Results. Table 1 summarizes the results. I-Parakeet runs
+entirely on the NPU without CPU fallback, 7.5× faster than
+FP16 parakeet.cpp with 60% less peak memory, at a WER
+cost of 1.21 points. Weight-only INT8 does not speed up the
+CPU path, so the gain comes from integer compute on the
+NPU, not from smaller weights. The on-device WER of 4.97%
+is slightly below the 5.32% of our integer simulator (Section
+4.2) because the NPU evaluates the sigmoid in Swish with a
+hardware lookup table instead of the polynomial. Both stock
+paths give 100% WER: the FP16 failure is consistent with the
+pre-encoder activations of Fig. 2 exceeding the FP16 range,
+and the INT8 failure shows that tool-supported post-training
+quantization is not sufficient for this model.
+4.2. Accuracy Analysis in Simulation
+Settings. To isolate each design choice, we use a PyTorch
+implementation of the integer arithmetic that mirrors the deployed graph but has Swish polynomial approximation in Section 3.2. We evaluate on LibriSpeech [21] and Common Voice
+[22]. We compare I-Parakeet with two integer-only baselines
+that share the integer attention of Section 3.1. I-BERT recipe
+[8, 11] quantizes every tensor to INT8 with min–max ranges
+and approximates Swish by the least-squares fit to the tanh.
+Naive INT8 uses the same INT8 min–max quantization but
+our minimax Swish, thus the difference between Naive INT8
+and I-Parakeet is the two range remedies of Section 3.3.
+Results. Table 2 reports WER on both datasets. I-Parakeet
+
+Configuration
+
+Max err. WER
+
+Swish approximation (Sec. 3.2)
+L∞ fit to Swish (ours)
+L2 fit to Swish
+L∞ fit to tanh
+L2 fit to tanh
+Hard-Swish
+
+0.039
+0.045
+0.068
+0.073
+0.142
+
+5.32
+5.49
+5.81
+5.95
+6.33
+
+–
+–
+–
+
+5.32
+5.29
+5.91
+
+BatchNorm output precision (Sec. 3.3)
+per-tensor INT16 (ours)
+per-channel INT16 (not deployable)
+per-tensor INT8 (min–max)
+
+Scale calibration on pre-encoder and encoder (Sec. 3.3)
+hybrid scaling of min–max and p99.9 (ours)
+–
+min–max only
+–
+p99.9 only
+–
+
+5.32
+5.64
+8.03
+
+reaches 2.61% on test-clean and 5.32% on test-other, 0.74/1.56
+points behind FP32. Compared with Naive INT8, it recovers
+0.40/1.06 points, the contribution of the two range remedies,
+and the same ordering holds on Common Voice.
+Ablation 1: Swish approximation. Table 3 varies one design
+choice at a time. The ranking of the maximum output error
+matches the ranking of WER. On the norm perspective, L∞
+beats L2 for both fitting targets. In terms of fitting target
+function, fitting the Swish output beats fitting the tanh under
+both norms. Therefore, the two axes contribute independently.
+Hard-Swish [23] degrades WER by one point.
+Ablation 2: BatchNorm output precision. Per-tensor INT8
+for the BatchNorm output degrades WER to 5.91. Per-channel
+INT16 reaches 5.29 but is not supported for activations on the
+NPU. Our deployable per-tensor INT16 attains 5.32, within
+0.03 points of per-channel INT16.
+Ablation 3: Scale calibration. Hybrid scaling beats min–max
+everywhere. Applying p99.9 everywhere is far worse (8.03),
+so clipping helps only where the distribution is heavy-tailed.
+5. CONCLUSION
+We proposed I-Parakeet, an integer-only Parakeet-CTC-0.6B
+running on a smartphone NPU at an RTF of 0.048 with 4.97%
+WER on LibriSpeech test-other, showing that modern Conformer ASR needs no floating-point inference.
+
+6. REFERENCES
+[1] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob
+Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser,
+and Illia Polosukhin, “Attention is all you need,” in Proc.
+NeurIPS, 2017.
+[2] Alec Radford, Jong Wook Kim, Tao Xu, Greg Brockman,
+Christine Mcleavey, and Ilya Sutskever, “Robust speech
+recognition via large-scale weak supervision,” in Proc.
+ICML, 2023.
+[3] Alexei Baevski, Henry Zhou, Abdelrahman Mohamed,
+and Michael Auli, “wav2vec 2.0: A framework for selfsupervised learning of speech representations,” in Proc.
+NeurIPS, 2020.
+[4] Yifan Peng, Jinchuan Tian, William Chen, Siddhant
+Arora, Brian Yan, Yui Sudo, Muhammad Shakeel,
+Kwanghee Choi, Jiatong Shi, Xuankai Chang, Jee weon
+Jung, and Shinji Watanabe, “Owsm v3.1: Better and
+faster open whisper-style speech models based on ebranchformer,” in Proc. Interspeech, 2024.
+[5] Anmol Gulati, James Qin, Chung-Cheng Chiu, Niki Parmar, Yu Zhang, Jiahui Yu, Wei Han, Shibo Wang, Zhengdong Zhang, Yonghui Wu, and Ruoming Pang, “Conformer: Convolution-augmented transformer for speech
+recognition,” in Proc. Interspeech, 2020.
+[6] Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman,
+Somshubra Majumdar, Vahid Noroozi, He Huang, Oleksii Hrinchuk, Krishna Puvvada, Ankur Kumar, Jagadeesh
+Balam, and Boris Ginsburg, “Fast conformer with linearly scalable attention for efficient speech recognition,”
+in Proc. ASRU, 2023.
+[7] Amir Gholami, Sehoon Kim, Zhen Dong, Zhewei Yao,
+Michael W. Mahoney, and Kurt Keutzer, “A survey of
+quantization methods for efficient neural network inference,” in arXiv, 2021.
+[8] Sehoon Kim, Amir Gholami, Zhewei Yao, Michael W.
+Mahoney, and Kurt Keutzer, “I-bert: Integer-only bert
+quantization,” in Proc. ICML, 2021.
+[9] Jimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E. Hinton, “Layer normalization,” in arXiv, 2016.
+[10] Dan Hendrycks and Kevin Gimpel, “Gaussian error
+linear units (gelus),” in arXiv, 2016.
+[11] Sehoon Kim, Amir Gholami, Zhewei Yao, Nicholas
+Lee, Patrick Wang, Aniruddha Nrusimha, Bohan Zhai,
+Tianren Gao, Michael W. Mahoney, and Kurt Keutzer,
+“Integer-only zero-shot quantization for efficient speech
+recognition,” in Proc. ICASSP, 2022.
+
+[12] Samuel Kriman, Stanislav Beliaev, Boris Ginsburg, Jocelyn Huang, Oleksii Kuchaiev, Vitaly Lavrukhin, Ryan
+Leary, Jason Li, and Yang Zhang, “Quartznet: Deep automatic speech recognition with 1d time-channel separable
+convolutions,” in Proc. ICASSP, 2020.
+“nvidia/parakeet-ctc-0.6b,” https://
+[13] NVIDIA,
+huggingface.co/nvidia/parakeet-ctc-0.
+6b.
+[14] Prajit Ramachandran, Barret Zoph, and Quoc V. Le,
+“Searching for activation functions,” in Proc. ICLR, 2018.
+[15] Zihang Dai, Zhilin Yang, Yiming Yang, Jaime Carbonell,
+Quoc Le, and Ruslan Salakhutdinov, “Transformer-xl:
+Attentive language models beyond a fixed-length context,”
+in Proc. ACL, 2019.
+[16] Randy Yates, “Fixed-point arithmetic: An introduction,” https://www.cpplab.net/web/dsp/
+fp.pdf.
+[17] Tim Dettmers, Mike Lewis, Younes Belkada, and Luke
+Zettlemoyer, “Llm.int8(): 8-bit matrix multiplication for
+transformers at scale,” in Proc. NeurIPS, 2022.
+[18] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu,
+Julien Demouth, and Song Han, “Smoothquant: Accurate and efficient post-training quantization for large
+language models,” in Proc. ICML, 2023.
+[19] mudler,
+“https://github.com/mudler/parakeet.cpp,”
+https://github.com/mudler/parakeet.
+cpp.
+[20] Sihyeon Lee, Hojeong Lee, Sungwon Woo, Chengpo
+Yan, Suman Banerjee, and Seyeon Kim, “Npusper: Eliminating redundant computation for real-time whisper on
+mobile npus,” in arXiv, 2026.
+[21] Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur, “Librispeech: An asr corpus based on
+public domain audio books,” in Proc. ICASSP, 2015.
+[22] Rosana Ardila, Megan Branson, Kelly Davis, Michael
+Kohler, Josh Meyer, Michael Henretty, Reuben Morais,
+Lindsay Saunders, Francis Tyers, and Gregor Weber,
+“Common voice: A massively-multilingual speech corpus,” in Proc. LREC, 2020.
+[23] Andrew Howard, Mark Sandler, Grace Chu, Liang-Chieh
+Chen, Bo Chen, Mingxing Tan, Weijun Wang, Yukun
+Zhu, Ruoming Pang, Vijay Vasudevan, Quoc V. Le, and
+Hartwig Adam, “Searching for mobilenetv3,” in Proc.
+ICCV, 2019.
+
+

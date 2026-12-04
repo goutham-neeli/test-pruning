@@ -1,0 +1,2441 @@
+ROAD: Modern Adversarial Training for
+Simple One-Step Distillation at Scale
+arXiv:2610.39539v1 [cs.CV] 29 Oct 2026
+
+Xiaoou Li1
+1
+
+Shan You2
+
+Shanghai Jiao Tong University
+2
+
+SenseTime
+
+Tao Huang1
+(sjtu.edu.cn)
+
+(sensetime.com)
+
+Code: https://github.com/Lixiaoou729/ROAD
+
+Abstract
+One-step distillation turns pretrained diffusion models into fast generators, but strong
+results often require substantial training machinery and compute. Pure adversarial
+distillation offers a simpler route, yet has struggled at modern text-to-image scale. To
+address this limitation, we propose ROAD (Representation-grounded One-step Adversarial
+Distillation), a one-stage framework that distills text-to-image models with one adversarial
+objective and a lightweight representation-space critic. First, we replace the classical
+convolutional head with a Lipschitz-controlled Transformer head with token-level text
+conditioning, which matches the semantic tokens of modern visual encoders. Second,
+we observed a fixed random feature mixing leads to long-horizon degradation. We
+attribute it to generator–critic co-adaptation around one realization-specific view, and
+periodically re-draw the mixing to keep the randomization effective. Third, for our dense
+and vector-valued logits, we introduce Jacobian R1 which penalizes the full input–logit
+Jacobian, overcoming pooled R1’s limitation of neglecting most of logit sensitivities. A
+single adversarial objective then suffices: in one step, ROAD reaches 11.03 FID on SDXL
+and 13.73 on SD3.5-M on COCO-10K, surpassing the multi-step teachers at a fraction of
+distribution matching’s training compute.
+
+1
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Contents
+1 Introduction
+
+3
+
+2 Preliminaries
+
+4
+
+3 Scaling Pure Adversarial Distillation with a Representation-Grounded Critic
+3.1 A Transformer Head for Semantic Token Representations . . . . . . . . . . . . . . . .
+3.2 Periodic Mixing Refresh Prevents Critic Co-adaptation . . . . . . . . . . . . . . . . . .
+3.3 Jacobian R1 Regularization for Dense Critics . . . . . . . . . . . . . . . . . . . . . . .
+3.4 The complete recipe. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+5
+5
+7
+9
+10
+
+4 Experiments
+4.1 Main Results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+4.2 Ablation Study . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+4.3 Further Analysis of Mixing, Regularization, and Augmentation . . . . . . . . . . . . .
+
+10
+11
+12
+13
+
+5 Conclusion and limitations
+AI use statement . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+Reproducibility statement . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+14
+14
+15
+
+References
+
+15
+
+A Lipschitz Analysis of the Transformer Head
+
+18
+
+B Persistent Random Mixing: Analysis and Diagnostics
+B.1 The implemented random mixing and anisotropy . . . . . . . . . . . . . . . . . . . .
+B.2 Gain-weighted correction under fixed and refreshed draws . . . . . . . . . . . . . . .
+B.3 Diagnostics . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+B.4 Longitudinal probes on a fixed-mixing run . . . . . . . . . . . . . . . . . . . . . . . .
+B.5 Scope of the account . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+21
+21
+22
+23
+24
+24
+
+C Jacobian R1: Analysis and Estimation
+C.1 Jacobian R1 versus pooled R1 . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+C.2 Rademacher estimator: unbiasedness and variance . . . . . . . . . . . . . . . . . . .
+C.3 Minibatch implementation and normalization . . . . . . . . . . . . . . . . . . . . . .
+
+24
+25
+26
+27
+
+D Related Work
+
+27
+
+E Implementation Details
+E.1 Critic design . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+E.2 Dataset and evaluation protocols . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+E.3 Training hyperparameters . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+29
+29
+30
+31
+
+F Qualitative Results
+F.1 Prompts for Qualitative Figures . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+F.2 Qualitative Samples from ROAD . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+F.3 Qualitative Comparison with Other Distillation Methods . . . . . . . . . . . . . . . .
+
+32
+32
+34
+36
+
+2
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Figure 1. A single adversarial loss suffices for one-step distillation. Left: samples from ROAD. Right:
+one-step SDXL FID vs. training GPU-hours (our runs). DMD2 starts from the base model; DMD2-ODE init
+[released recipe; 1] starts with a regression stage on teacher ODE pairs. ROAD needs no such stage, beats
+both baselines’ best FID early, and keeps improving.
+
+1 Introduction
+Diffusion and flow models have achieved remarkable quality in text-to-image generation, but
+their iterative sampling remains expensive at inference time. Step distillation therefore aims
+to compress a many-step generator into one or a few evaluations. Paradoxically, however, the
+strongest one-step methods often simplify inference by making training substantially more
+complicated: distribution matching introduces an online score network at base-model scale [2–5],
+while competitive systems commonly rely on additional objectives, auxiliary models, or multiple
+stages (Tab. 2, Sec. D). Thus, one-step inference has become simple, but one-step training has not.
+Adversarial distillation offers a strikingly simpler alternative. Rather than matching scores or
+trajectories, it can train a one-step generator directly against real data with a single adversarial
+objective, without an online score network or repeated teacher queries. Yet this simplicity has not
+carried over to modern text-to-image models. Pure adversarial training at this scale has struggled
+with stability and prompt alignment [1, 6]. As a result, adversarial losses are typically used only to
+assist a heavier distillation objective [6, 7]. When adversarial training becomes the main objective,
+existing methods often recover performance by introducing other sources of complexity, such as
+teacher-generated supervision, previously distilled generators, or large trainable critics [8–10].
+This leaves open a more fundamental question: is pure adversarial distillation itself unable to scale,
+or is the critic used to train it the actual bottleneck?
+We investigate the latter possibility. The critic used in adversarial distillation is largely inherited
+from projected GANs [11, 12], while the representation space it operates on has changed substantially. Modern visual encoders such as DINOv3 and Perception Encoder already map images
+into contextual, semantically organized token representations [13, 14]. Yet these representations
+are still read through lightweight convolutional heads; the random feature transform is sampled once and held fixed throughout training; and gradient regularization acts only on a scalar
+obtained by pooling the dense critic outputs. We find that these seemingly innocuous design
+choices become increasingly restrictive at modern model scale. They limit how the critic interprets
+3
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+semantic representations, allow its judgments to become increasingly tied to a single feature view
+during prolonged optimization, and leave individual logit sensitivities insufficiently controlled.
+This diagnosis leads us to revisit pure adversarial distillation with a modern critic tailored to
+today’s representations and optimization dynamics, making its simple training recipe effective
+at text-to-image scale. We instantiate this idea in ROAD, Representation-grounded One-step
+Adversarial Distillation.
+Reading modern representations with modern ViT heads. The inherited convolutional
+readout builds a visual pyramid over fixed neighborhoods, whereas modern token representations
+call for a head that selects and relates semantic evidence by content. We therefore use ViT heads
+made viable for adversarial training through Lipschitz controls, while cross-attention to individual
+prompt tokens improves text alignment. The resulting critic clearly outperforms similar-sized
+convolutional heads in fidelity and alignment (Sec. 3.1).
+Keeping the random mixing random. Projected critics read the frozen features through a
+random mixing, drawn once and held fixed so that the critic does not rely on a few dominant
+feature directions [11]. This protection, however, does not last over long horizons: training
+under a fixed draw converges quickly, then oscillates and slowly deteriorates. We attribute this
+to generator–critic co-adaptation around one persistent view of the representation: directions
+measured weakly by that view can remain poorly corrected. ROAD periodically redraws the mixing
+while carrying forward the generator, heads, and optimizer states. This changes the feature view
+without restarting learning, limits prolonged co-adaptation, and sustains improvement where
+fixed-mixing runs deteriorate (Sec. 3.2).
+Adapting R1 to dense, vector-valued critics. The classical R1 penalty regularizes a scalar
+critic through its input gradient on real images and is a staple of stable GAN training [15–17].
+ROAD’s critic, however, is dense and vector-valued, and the adversarial loss acts on every logit,
+whereas the customary extension pools the logits into a scalar before applying R1 [18–20]. Pooling
+keeps only one direction of the critic’s output space, so the input–logit Jacobian’s sensitivities in
+every other direction, however large, never enter the penalty. The proposed Jacobian R1 (JR1)
+instead penalizes every logit’s input gradient, i.e., the squared Frobenius norm of the input–logit
+Jacobian. A single unbiased Hutchinson probe makes it practical with one vector–Jacobian product
+(Sec. 3.3).
+ROAD proves to be a simple, low-cost, and strong one-step distillation method: with one loss
+and one stage, it reaches 11.03 FID on SDXL and 13.73 on SD3.5-M on COCO-10K. On SDXL, it
+reaches the best FID of ODE-initialized DMD2 using 1/9.25 of the training GPU-hours (Fig. 1).
+
+2 Preliminaries
+Pure adversarial one-step distillation. Given a pretrained text-to-image diffusion model, we
+initialize a one-step student Gθ from its architecture and weights. The student maps Gaussian
+noise ϵ ∼ N (0, I) and a prompt c ∼ pc directly to an image at a fixed conditioning timestep,
+without querying the teacher thereafter. Following Projected GAN, the critic judges images
+through a frozen pretrained encoder F , whose features are tapped at L = 4 depths, fℓ (x) for
+ℓ = 1, . . . , L. The conditional head at level ℓ emits dense Nℓ per-position logits. Concatenating the
+P
+logits across all levels gives a vector Dϕ (x, c) = [D1 (x, c), . . . , Dn (x, c)]⊤ ∈ Rn , where n = ℓ Nℓ .
+
+4
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+For real image–prompt pairs (x, c) ∼ pr , the critic and generator minimize, respectively,
+hX
+hX
+i
+i
+ωi ζ − Di (x, c) + Eϵ,c
+ωi ζ Di (Gθ (ϵ, c), c) ,
+LD = E(x,c)∼pr
+i
+i
+hX
+i
+LG = Eϵ,c
+ωi ζ − Di (Gθ (ϵ, c), c) ,
+
+(1)
+
+i
+
+where ωi = 1/n and ζ is the softplus function. These are the logistic critic and non-saturating
+generator losses [21], with the nonlinear loss applied to each logit before uniform averaging. We
+alternate minimizing LG over θ and LD + RD over ϕ, where RD is the critic gradient penalty
+defined below and is zero in unregularized configurations.
+
+Random mixing in projected critics. Projected GAN feeds the frozen features through nonlearned random affine maps (i.e., CCM and CSM) before the trainable multi-scale heads. CCM
+reorganizes channels within each feature level, and CSM further combines information from
+different levels along a top-down path. We denote the collection of mixing parameters by M ,
+the critic’s measurement basis (subscripts index feature levels; parenthesized superscripts index
+draws). Schematically,
+
+f˜ℓ = Mℓcc fℓ ,
+fˆℓ = Mℓcs fˆℓ+1 + f˜ℓ ,
+fˆL = MLcs f˜L ,
+(2)
+
+where the top-down recursion applies for ℓ = L − 1, · · · , 1. In the classical design, these maps
+are sampled at initialization and then held fixed. By expressing pretrained features in mixed
+coordinates, the heads base their decisions on combinations of cues across channels and depths.
+This prevents the discriminator from relying solely on a few dominant feature directions and
+encourages broader feature use [11].
+Pooled R1 regularization. For the vector-valued critic of Eq. (1), the pooled R1 first averages
+the n logits and applies the classical R1 penalty to the resulting scalar:
+X
+ 2
+γ
+R1pool = E(x,c)∼pr ∇x n1
+Di (x, c) 2 .
+(3)
+i
+2
+This pooled form controls the input sensitivity of the averaged logit. The common practice is to
+apply this regularization lazily to reduce cost [16, 20].
+
+3 Scaling Pure Adversarial Distillation with a Representation-Grounded Critic
+ROAD trains the one-step student with the dense adversarial losses and the JR1 penalty against
+a projected critic assembled from three parts: the frozen encoder, the random mixings, which
+ROAD periodically re-draws, and trainable Transformer heads that attend to the prompt’s text
+tokens and emit dense per-position logits (Fig. 2). The teacher appears only as the student’s
+initialization.
+3.1 A Transformer Head for Semantic Token Representations
+
+A natural starting point is to retain the convolutional discriminator design of Projected GAN [11].
+In our one-step distillation setting, this convolutional (Conv) readout remains trainable but
+underperforms in both image quality and prompt adherence, and simply increasing its capacity
+(Deep Conv) further degrades performance, as shown in rows 1 and 2 of Tab. 1, respectively.
+We attribute this to a change in what the trainable head is for. A modern ViT backbone such as
+DINOv3 already maps an image into a contextual, semantic representation space, and every tap
+returns the same number of tokens. The head need not rebuild the visual pyramid that projected
+5
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Figure 2. Overall architecture and critic head’s ViT block of ROAD. Left: generated and real images
+are encoded into multi-level semantic features, transformed by periodically re-drawn random mixings M ,
+and scored by Transformer critic heads. Right: a Lipschitz-controlled ViT block uses spectral-normalized
+scaled-cosine self-attention, token-level cross-attention, and an FFN, together with RMSNorm and learnable
+residual scales.
+Table 1. Critic head design and text conditioning. Fixed mixing and pooled R1 are used with 2B
+generator (SDXL). Left: Conv follows the convolutional head of Projected GAN. Raising its capacity does
+not improve performance, whereas our ViT head substantially improves both fidelity and alignment; the
+naive Transformer head collapses. Right: Pooled-text projection provides only a minor gain over the
+unconditional critic, whereas token-level cross-attention yields a stronger improvement in text–image
+alignment.
+1
+2
+3
+4
+5
+
+Critic head
+
+Param.
+
+FID ↓
+
+CLIP ↑
+
+Conv
+Deep Conv
+Naive Transformer
+ViTGAN
+ViT (ours)
+
+24.8M
+54.8M
+54.4M
+54.3M
+54.3M
+
+19.02
+21.52
+Collapse
+15.40
+14.54
+
+0.317
+0.311
+–
+0.319
+0.331
+
+6
+7
+8
+
+Text conditioning
+
+CLIP ↑
+
+Unconditional
+Miyato-style
+pooled-text projection
+Token-level cross-attention
+
+0.320
+0.322
+0.331
+
+GAN’s convolutional heads construct; it has only to decide which tokens matter and how they
+relate. Convolution aggregates over predetermined neighborhoods with fixed, translation-shared
+weights, an inductive bias suited to building a hierarchy from raw pixels rather than to reading
+backbone features: two tokens are combined because they are adjacent, not because their content
+is related. Self-attention decides instead from the tokens themselves which of them are combined
+and how strongly, which makes a Transformer head the more promising choice.
+Lipschitz control, however, is necessary to make this replacement viable in the adversarial
+game [22, 23]. It limits how strongly the critic can amplify changes in its input and thereby
+constrains abrupt variation in the signal returned to the generator. A naive Transformer head
+collapses in our setting (Tab. 1, row 3). This failure is consistent with a known difficulty: standard
+dot-product softmax attention is not globally Lipschitz in its inputs, even when the learned linear
+maps have bounded spectral norm [24].
+A Lipschitz-controlled ViT head is therefore introduced, which constrains the gain of every
+trainable component through three complementary mechanisms. First, spectral normalization
+[23] is applied to every learned linear map in attention, the FFN, and the logit readout, so that its
+spectral norm is no more than 1. Second, cosine attention with a clamped temperature normalizes
+6
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+every query and key before their comparison under a learnable per-head temperature clamped at
+smax [25]. This removes their raw activation magnitudes from the attention logits and bounds the
+remaining scale explicitly. Third, each residual branch uses a learnable per-channel scale initialized
+to 1/Bℓ for a level-ℓ head of depth Bℓ , preventing the cumulative residual gain from growing
+excessively with the head depth. On any convex region where queries and keys keep a norm
+floor before ℓ2 -normalization, these controls make the head’s map from mixed tokens to logits
+Lipschitz with the explicit constant Λℓ of Eq. (7), proved as Lemma A.1 in Sec. A.
+With the controls in place, the ViT head trains successfully and substantially improves the quality
+of generated images (Tab. 1, row 5). ViTGAN [26] provides an alternative ViT discriminator
+design, but remains inferior to our head under the same protocol (Tab. 1, row 4). The weak prompt
+adherence long associated with adversarial distillation, however, persists [1, 6]. Comparing textconditioning schemes, we attribute this shortfall to the pooled prompt vector: a single pooled
+embedding cannot express fine-grained linguistic structure.
+
+Token-level text conditioning via cross-attention. The Transformer head admits token-level
+cross-attention naturally, and cross-attention provides a direct mechanism for image tokens at
+different spatial positions to interact differently with individual text tokens. We insert cosine
+cross-attention into the first block of every head, with subsequent blocks refining the conditioned
+representation through self-attention and FFN layer. Each level keeps its own text key/value
+projections, allowing different semantic depths to read the same prompt differently. Under the
+unified protocol, Miyato-style pooled-text projection provides only a minor improvement over
+the unconditional critic, whereas token-level cross-attention yields a much stronger gain in CLIP
+score (Tab. 1, rows 6-8).
+
+Multi-branch random mixing. Projected GAN’s random mixing is tailored to a convolutional
+pyramid, where CCM is a 1×1 convolution within a level and CSM adds 3×3 convolutions between
+levels of differing resolution. A ViT backbone has no such pyramid, since all taps share one uniform
+patch-token grid, so both maps reduce to a plain 1×1 convolution that mixes channels alone.
+We therefore replace each single-kernel mixing by an average of three size-preserving random
+convolutions over the patch tokens, with kernels 1×1, 3×3, and 5×5; the summary token is
+transformed separately by a random linear map. The wider branches let a token’s mixed value
+draw on its spatial neighbors, so evidence is spread across positions as well as channels and depths.
+Sec. 4.3 shows the advantage of this design. These frozen multi-branch maps constitute the
+mixing M that Sec. 3.2 re-draws, and Sec. B.1 gives its matrix form and analyzes its anisotropy.
+3.2 Periodic Mixing Refresh Prevents Critic Co-adaptation
+
+With the Transformer head of Sec. 3.1, training converges quickly to good performance, then
+begins to oscillate and slowly deteriorate (Fig. 3a). The symptom resembles discriminator
+overfitting, yet standard augmentation remedies such as DiffAugment [27] and ADA [28] do
+not materially alleviate this late-stage degradation under fixed mixing (Sec. 4.3). We therefore
+examine other possible causes and finally focus on the random mixing, held fixed throughout
+training in the classical design. We argue that its anisotropy persistently biases long-horizon
+optimization toward the same feature directions. The generator and the critic then form a
+realization-specific co-adaptation around this single view, which eventually erodes generation
+quality.
+A persistent critic state. We diagnose the critic with two measurements, Pre-projection Feature
+Utilization Coverage (PFUC) and the logit margin (Sec. B.3). PFUC is the first-order sensitivity of
+the critic’s mean logit to each backbone channel before mixing, expressed in backbone coordinates.
+7
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Figure 3. Diagnosing co-adaptation under fixed random mixing. (a) FID oscillates and eventually
+deteriorates. (b) PFUC settles into a persistent per-channel pattern. (c) The change between consecutive
+PFUC profiles, measured by total variation (TV), decays toward a floor. (d) The logit margin stays high
+and nearly stationary even as FID degrades. The twin run refreshed every 5k steps is faded for reference.
+Sec. B.3 describes the measurements in detail.
+
+It settles after an early phase of training and barely moves thereafter (Fig. 3b): the TV between
+consecutive profiles decays to a floor (Fig. 3c). The logit margin is the batch-mean real logit
+minus the batch-mean generated logit, measuring how confidently the critic separates the two
+populations. After the first few thousand steps, the margin stays large and nearly stationary
+(Fig. 3d), even though FID has already begun its usual oscillation and deterioration. Because the
+generator is still changing, a critic decision that has stopped moving is not by itself a healthy sign.
+Together, the panels show a persistent critic state, i.e., hardened per-channel sensitivity profile
+and stationary logit margin.
+
+Coupling to the fixed mixing. Write the critic as Dϕ M (0) f (x) , where M (0) is the training
+draw. Across training, Dϕ supplies the generator with an optimization signal shaped by this
+one realization. Gradually M (0) is absorbed into the critic’s parameters and becomes the fixed
+geometry within which the adversarial game continues to be optimized. Finally, the way the signal
+uses the features itself hardens, producing the phenomena of Fig. 3b–d. We test this account with
+two post-hoc experiments: fresh-draw transfer and a linear probe. First, we hold one checkpoint
+fixed and replace only M (0) by independently drawn mixings. Across six checkpoints from 5k to
+30k steps, the logit margin is about 5.0 under M (0) but about 0 under a fresh draw, indicating
+the critic’s real–generated separation does not transfer to a fresh measurement basis. Second,
+at each level, we fit a separate linear classifier to the frozen mixed features to distinguish real
+from generated samples. From 2.5k steps on, the two populations are harder to separate under
+M (0) than under a fresh draw, particularly at the shallow levels. This suggests that what still
+distinguishes generated from real images is least visible under M (0) , the view through which the
+generator was trained. The two diagnostics together show that the critic’s separation is specific to
+the pairing Dϕ ◦ M (0) .
+Anisotropy-based co-adaptation ends in degradation. Stack the frozen features as f and write
+the affine mixing as fˆ = M f + b (Sec. B.1). As a random M is anisotropic (Sec. B.1), the gain
+λM (η) = ∥M η∥ that it applies to a unit feature direction η varies widely from one direction to
+another. This gain decides both how much the critic’s logits change when the features move along
+a direction and how much of the generator’s correction reaches it. Specifically, the directional
+derivatives of the critic and the generator along η are bounded as |⟨η, ∇f Di ⟩| ≤ λM (η)Λℓ and
+|⟨η, ∇f LG ⟩| ≤ λM (η)∥∇fˆLG ∥, where Λℓ is the Lipschitz bound of Lemma A.1 for the level-ℓ head
+that produces Di . So a small-gain direction moves the logits little and is slowly corrected in the
+8
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Figure 4. Periodic mixing refresh breaks the persistent critic state. The refreshed run (blue, every 5k
+steps) is foregrounded, with fixed mixing faded for reference. (a) FID improves after re-draws and avoids
+the late deterioration of fixed mixing. (b) PFUC reorganizes under each new view. (c) The PFUC change
+spikes after each re-draw and then decays; filled dots mark the value at each re-draw. (d) The logit margin
+resets toward zero at each re-draw and re-forms as the heads adapt.
+
+generator, however the critic behaves; we call it weakly measured. The minimal measured-gap
+surrogate in Prop. B.1(i) shows the feature-space residual between generated and real data decays
+along a right-singular direction at a rate equal to the square of that direction’s gain. In light of
+the proposition, high-gain directions are corrected early, whereas weakly measured directions
+persist, concentrating the surviving residual in them. We thus hypothesize that an unchanging
+gain landscape sustains realization-specific co-adaptation.
+
+Periodic mixing refresh suppresses co-adaptation-induced degradation. Given a refresh
+interval τ , at the start of the k-th period we re-draw the mixing M (k) from its initialization law.
+The generator, the critic heads, and the optimizer states remain unchanged, and no learnable
+parameter is reset or added. Each re-draw replaces the draw-specific gain landscape, so a
+residual direction that is weakly measured under M (k) may receive a higher gain under M (k+1) .
+Under the right-isotropy assumption, independent re-draws prevent any fixed direction from
+retaining a privileged slow correction rate (Prop. B.1(ii)). After a refresh, the critic heads adapted
+to the preceding mixing are therefore temporarily mismatched with the new measurement
+geometry. Accordingly, PFUC reorganizes at each re-draw (Fig. 4b,c), while the logit margin
+resets toward zero and then re-forms as the heads adapt (Fig. 4d). By shortening how long the
+generator–critic pair can co-adapt to one fixed view, periodic refresh interrupts realization-specific
+co-adaptation and can re-expose weak residual directions to adversarial correction. Consistent
+with this mechanism, the refreshed run re-enters an improving trajectory after re-draws and
+maintains a more stable and lower FID over long-horizon training (Fig. 4a).
+3.3 Jacobian R1 Regularization for Dense Critics
+
+The objective in Eq. (1) defines per-logit nonlinear loss across positions and levels. So its
+regularizer should control the sensitivities of these individual decisions, not only their aggregate.
+We abbreviate the vector-valued logit Dϕ (x, c) as D(x) as both ϕ and c are fixed for gradient
+regularization. Let J(x) = ∂D(x)/∂x ∈ Rn×dx where dx is input dimension, with the i-th row
+being gi⊤ = (∇x Di )⊤ .
+Pooled R1 misses logit sensitivities. To facilitate analysis, we write the pooled R1 as
+Pn
+2
+R1pool = γ2 Ex∼pr n12 ∥J(x)⊤ 1∥22 = γ2 Ex∼pr n1 i=1 gi (x) 2 ,
+(4)
+
+9
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+which penalizes the squared norm of the averaged gradient. The per-image energy qpool (x) =
+1
+1
+⊤
+2
+⊤
+⊤
+n2 ∥J(x) 1∥2 = n2 tr(J 11 J) shows that pooled R1 only regularizes the direction spanned by
+the all-ones vector in the n-dimensional output space, while leaving the remaining n−1 directions
+unpenalized. Particularly, for J ⊤ 1 = 0 the averaged logit is insensitive to every input perturbation
+to first order, while the individual logits need not be. In this case, pooled R1 does not impose any
+regularization at all, even though the dense loss of Eq. (1) is driven by those individual logits.
+JR1 exploits full logit sensitivities. Motivated by input–output Jacobian sensitivity [29] and
+logit-level gradient penalties [30], we penalize the full input–logit Jacobian:
+Pn
+(5)
+R1J = γ2J Ex∼pr n1 ∥J(x)∥2F = γ2J Ex∼pr n1 i=1 ∥gi (x)∥22 .
+So JR1 penalizes the mean of the individual squared norms rather than the squared norm of
+the mean. In light of the per-image energy qJac (x) = n1 ∥J(x)∥2F , all n directions of output space
+are regularized, including the n−1 that pooled R1 neglects. Particularly, when J ⊤ 1 = 0, pooled
+R1 imposes no regularization while JR1 retains every individual sensitivity. Prop. C.1 provides
+detailed theoretical comparison between pooled R1 and JR1.
+Efficient estimation with Hutchinson probes. Exact JR1 requires backpropagating each of the
+n logits separately, i.e., one vector–Jacobian product (VJP), which is computationally expensive.
+We instead use the classical Hutchinson trace estimator [31], following its use for Jacobian
+regularization [30, 32]. Let v ∈ {−1, +1}n have independent, equiprobable signs, so that
+E[vv ⊤ ] = In . As Ev ∥J ⊤ v∥22 = tr(J ⊤ E[vv ⊤ ]J) = ∥J∥2F , we have
+R1J =
+
+γJ
+2
+Ex∼pr Ev J(x)⊤ v 2 .
+2n
+
+(6)
+
+In practice we approximate Ev by a Monte-Carlo average over P independent probes, and use
+P =1 per real image, drawn afresh on the lazy schedule of JR1 critic updates. Prop. C.2 shows
+that the estimate is unbiased and provides its variance.
+3.4 The complete recipe.
+
+So far, the three components accomplish modernization of projected GAN, addressing three
+degrees of freedom of a representation-space critic, what judges (Sec. 3.1), through what measurement (Sec. 3.2), and how sharply (Sec. 3.3). Together they make the minimal objective of
+Eq. (1) sufficient at modern text-to-image scale.
+
+4 Experiments
+Setup. We train one-step generators for SDXL [33], a diffusion model with a UNet architecture,
+and SD3.5-M, a flow-matching model with an MMDiT architecture. Across the paper, DINOv3
+ViT-B is chosen as the backbone for feature extraction unless otherwise specified. We use a dataset
+of 500K images from LAION-Aesthetic 5.5+ [34] built by DMD2. Following [1, 6, 35], we evaluate
+on a random set of 10K COCO-2014 validation prompts. For both models we report FID, CLIP
+score, and aesthetic score. We additionally report human-preference metrics: PickScore [36] and
+HPSv2 [37] for SDXL, as in [38, 39], and PickScore, HPSv2, ImageReward [40], and GenEval [41]
+for SD3.5-M, following [9, 42]. Complete descriptions of the dataset and evaluation metrics,
+training hyperparameters, and additional experiments are provided in Secs. E.2, E.3, and 4.3,
+respectively.
+
+10
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Table 2. Evaluation of one-step SDXL. All results are reproduced under our protocol with official
+checkpoints, except DMDX, whose values are from its paper. Unlike prior methods that require multiple
+objectives and multi-stage training (Sec. D), ROAD uses a single stage with a pure GAN loss.
+Training
+
+Method
+
+Tech.
+
+SDXL base (cfg 6)
+
+–
+Traj.+Reward+
+ScoreD+GAN
+ScoreD+GAN
+Adv. ScoreD
+ScoreD+GAN
+GAN+ScoreD
+Traj.+GAN
+ScoreD+GAN
+GAN
+
+Hyper-SDXL
+DMD2
+DMDX
+SiDa
+SDXL-Turbo
+SDXL-Lightning
+NitroSD-Realism
+ROAD (ours)
+
+FID ↓
+
+CLIP ↑
+
+HPSv2 ↑
+
+Pick ↑
+
+Aes ↑
+
+–
+
+19.29
+
+0.331
+
+28.33
+
+22.11
+
+6.19
+
+6
+
+33.66
+
+0.328
+
+29.97
+
+22.71
+
+6.59
+
+2
+2
+1
+1
+5
+3
+1
+
+19.01
+–
+15.23
+24.56
+23.93
+20.80
+11.03
+
+0.336
+0.352
+0.326
+0.337
+0.316
+0.335
+0.338
+
+28.36
+27.70
+27.80
+28.53
+28.13
+28.84
+28.58
+
+22.09
+22.27
+21.72
+22.40
+21.92
+22.37
+22.13
+
+6.09
+–
+6.16
+6.08
+6.19
+6.31
+6.67
+
+Stage
+
+Table 3. Evaluation of few-step SD3.5-M. All results are reproduced under our protocol with official
+4-step checkpoints; there are no 1-step methods yet, to the best of our knowledge.
+Method
+
+Tech.
+
+NFE
+
+FID ↓
+
+CLIP ↑ HPSv2 ↑
+
+IR ↑
+
+SD3.5-M (cfg 4.5) –
+
+40
+
+18.01
+
+0.341
+
+29.19
+
+1.00 22.38
+
+6.12
+
+0.69
+
+SD3.5-M-Turbo
+SenseFlow
+SwD
+SiD-DiT
+ROAD (ours)
+
+4
+4
+4
+4
+1
+
+23.22
+28.07
+26.56
+22.02
+13.73
+
+0.330
+0.328
+0.338
+0.338
+0.342
+
+26.80
+29.54
+29.48
+29.36
+28.85
+
+0.47
+0.93
+1.15
+1.01
+0.94
+
+5.86
+6.28
+6.39
+6.24
+6.15
+
+0.55
+0.62
+0.71
+0.64
+0.66
+
+–
+ScoreD+GAN+Traj.
+ScoreD+GAN+MMD
+ScoreD
+GAN
+
+Pick ↑ Aes ↑ GE ↑
+21.59
+22.59
+22.91
+22.59
+22.00
+
+4.1 Main Results
+
+Does a single GAN loss reach state-of-the-art one-step quality? On SDXL, we compare with strong
+baselines in Tab. 2. Typically, most of these methods consist of multiple training losses and require
+trajectory (traj.) distillation, score distillation (ScoreD), GAN, and reward learning, along with
+multiple stages such as ODE regression training followed by ScoreD+GAN. Compared to them,
+ROAD is much simpler, with a pure GAN loss and a single training stage. Nevertheless, it achieves
+11.03 FID, ahead of all the baselines, and is also competitive on CLIP score, aesthetic score, and
+preference scores, suggesting that ROAD does not trade preference or alignment for fidelity. The
+comparison on SD3.5-M, a flow-based MMDiT generator, is given in Tab. 3. To the best of our
+knowledge, no one-step generators exist for it yet, so we compare with few-step models. Again,
+one-step ROAD achieves strong results on FID, much better than the competing methods as well
+as the teacher. Its CLIP score is among the best, indicating promising text-image alignment, while
+its preference scores are slightly inferior to those of the compared methods. We note that all these
+SOTA methods use 4 steps against our single step and are therefore 4 times slower than ours,
+while most adopt three training losses against our single GAN loss.
+
+11
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Table 4. Analysis of key components of ROAD.
+(a) Component decomposition
+
+(b) Frozen backbone
+
+(c) Regularizer
+
+Critic Lip. Ctrl. Refresh Regularizer FID ↓ CLIP ↑
+
+Frozen backbone FID ↓ CLIP ↑
+
+Regularizer FID ↓ CLIP ↑
+
+ViT
+ViT
+ViT
+ViT
+ViT
+
+PE-Spatial ViT-B
+SigLIP2 ViT-B
+DINOv3 ViT-S
+DINOv3 ViT-B
+DINOv3 ViT-L
+
+Pooled R1
+Feature R1
+Approx. R1
+JR1 (ours)
+
+Pooled R1
+Pooled R1
+Pooled R1
+JR1
+JR1
+
+✗
+✗
+5k
+✗
+5k
+
+τ=2k
+
+τ=5k
+
+collap
+14.54
+12.08
+13.62
+11.03
+
+τ=10k
+
+–
+0.331
+0.335
+0.332
+0.338
+
+24
+
+18
+
+12
+0
+
+10k
+
+20k
+
+30k
+
+13.59
+13.37
+15.14
+12.08
+16.33
+
+0.332
+0.334
+0.328
+0.335
+0.325
+
+28
+
+fixed
+
+FID ↓
+
+FID ↓
+
+30
+
+✗
+✓
+✓
+✓
+✓
+
+Training Steps
+
+0.335
+0.327
+0.330
+0.338
+
+no R1
+pooled R1
+JR1
+
+22
+
+16
+
+10
+0
+
+40k
+
+12.08
+13.65
+14.49
+11.03
+
+10k
+
+20k
+
+30k
+
+Training Steps
+
+Figure 5. Effect of refresh interval without gradi- Figure 6. Pooled R1 against Jacobian R1 (JR1).
+ent regularization.
+
+4.2 Ablation Study
+
+Across this section, the one-step SDXL generator is used for ablation, in which the refresh interval
+τ is 5k and the regularization is JR1 with γJ = 7.5 × 10−3 unless otherwise specified.
+
+Transformer head. Tab. 1 (Sec. 3.1) isolates the critic head design and the text conditioning
+under fixed mixing and pooled R1. Increasing the capacity of the convolutional head does not
+improve performance. Our Lipschitz-controlled ViT head instead yields a substantial gain in both
+fidelity and alignment, and it also outperforms the ViTGAN alternative. For conditioning, tokenlevel cross-attention provides a clearly stronger alignment gain than Miyato-style pooled-text
+projection.
+Component decomposition. Tab. 4(a) presents a breakdown of ROAD’s three components.
+Lipschitz control first makes the ViT head trainable, indicating its importance for stabilizing
+GAN. Periodic refresh then improves FID from 14.54 to 12.08 and CLIP from 0.331 to 0.335,
+demonstrating its benefit of refresh mixing over no refresh (i.e. fixed mixing). Finally, three
+components together reduces FID to 11.03 while improving CLIP to 0.338. Further, trajectorylevel comparison (Fig. 6) shows JR1’s benefit persists across training rather than appearing only
+at the selected checkpoint.
+Frozen backbone. Tab. 4(b) contrasts feature extractors from several different foundation models.
+Among DINOv3 ViTs of different capacities, ViT-B is the strongest, while both the smaller ViT-S
+and the larger ViT-L underperform it. This suggests that a stronger representation does not
+necessarily translate into better GAN performance. PE-Spatial ViT-B and SigLIP2 ViT-B are close
+behind DINOv3 ViT-B, so ROAD is not tied to one feature extractor.
+Regularizer. Tab. 4(c) compares JR1 with pooled R1, feature R1 that moves R1 penalty from
+image space to the frozen feature taps [6, 47], and Approx. R1 (APT) that approximates the imagespace penalty without a double backward pass [10]. JR1 is the strongest of the four. It improves
+on pooled R1 from 12.08 to 11.03 FID, whereas both the feature-space and the approximate
+penalty fall behind pooled R1. Sec. 4.3 further shows that JR1 consistently outperforms pooled
+R1 across a broad range of γJ .
+12
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Trajectory of Refresh interval. Fig. 5 analyzes the effect of periodic refresh at τ ∈ {2k, 5k, 10k},
+without gradient regularization to isolate the refresh effect. Fixed mixing oscillates strongly and
+deteriorates late in training, whereas all refreshed variants remain markedly more stable and
+achieve better FID. More frequent refresh yields smoother trajectories, consistent with periodic
+re-drawing interrupting co-adaptation to a single random view. The best FIDs nevertheless remain
+close across intervals, indicating low sensitivity to τ . We use τ = 5k by default.
+Trajectory of Jacobian R1. Fig. 6 contrasts no gradient regularization, pooled R1, and JR1
+with refresh interval τ = 5k. Pooled R1 yields a smoother FID trajectory than the unregularized
+run, and JR1 maintains a consistently lower FID with smaller fluctuations across training. This
+suggests that gradient regularization is complementary to our refresh mechanism; besides, the
+optimization benefits more from JR1 which regularizes the full logit sensitivities.
+4.3 Further Analysis of Mixing, Regularization, and Augmentation
+
+We further examine the mixing design, sensitivity to the JR1 coefficient, and augmentation
+controls for the fixed-mixing degradation.
+
+Random mixing configuration FID ↓ CLIP ↑
+
+12.0
+
+Projected GAN
+
+14.80 0.328
+
+11.6
+
+1×1+3×3
+
+14.48 0.328
+
+3×3+5×5
+
+13.35 0.333
+
+1×1+3×3+5×5
+
+11.03 0.338
+
+Pooled R1
+11.86
+
+Best FID
+
+11.70
+11.36
+
+11.2
+10.8
+
+Table 5. Multi-branch mixing design. SDXL ablations differing only in the composition of the random mixings M .
+
+11.03
+
+7.5 × 10 4
+
+2.5 × 10 3
+
+7.5 × 10 3
+
+JR1 coefficient J
+
+5 × 10 2
+
+Figure 7. JR1 coefficient sensitivity on SDXL. Best
+FID for each γJ ; the dashed line is the pooled-R1
+baseline.
+
+Analysis of multi-branch random mixing. The tested configurations compare different receptivefield supports. Both pairs average two supports and differ only in which ones, yet 3×3+5×5
+reaches 13.35 against 14.48 for 1×1+3×3, suggesting a benefit from broader spatial mixing in
+this comparison. The triple then improves on both pairs by at least 2.32 FID, a margin larger
+than the 1.13 separating the pairs. These results suggest complementary benefits from the three
+kernels in the tested configurations: averaging kernels with different supports combines random
+maps operating over different spatial extents.
+Sensitivity to the JR1 coefficient. We scan the JR1 coefficient (γJ ) on SDXL and compare the
+best FID of each setting with the pooled-R1 baseline. Every tested JR1 coefficient improves over
+pooled R1. The best result is obtained at γJ = 7.5 × 10−3 , while the overall variation across the
+scanned range remains modest, suggesting limited sensitivity within the tested coefficient range
+under this SDXL configuration.
+Discriminator augmentation under fixed mixing. Late-stage degradation can resemble
+discriminator overfitting, for which data augmentation is a standard remedy. So we examine
+DiffAugment [27] and adaptive discriminator augmentation (ADA) [28] to test whether these
+remedies alleviate the observed degradation.
+
+13
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+FID (lower is better)
+
+We follow the SDXL protocol of Sec. E.3 and compare fixed mixing with no augmentation,
+DiffAugment, or ADA, alongside the 5k-refresh reference. All configurations share the Transformer
+critic with pooled R1, training data, optimization settings, and a 40k-step budget. Performance is
+evaluated with the shared COCO-10K protocol (Sec. E.2).
+Fixed
+Fixed + ADA
+
+30
+
+Fixed + DiffAugment
+Refresh (5k)
+
+Mixing / augmentation
+
+24
+18
+12
+
+0
+
+10k
+
+20k
+
+Training Steps
+
+30k
+
+40k
+
+Figure 8. Augmentation under fixed mixing. Representative discriminator anti-overfitting interventions
+do not materially alleviate late-stage FID degradation.
+
+Best FID ↓
+
+Fixed
+
+14.54
+
+Fixed + DiffAugment
+
+14.46
+
+Fixed + ADA
+
+14.38
+
+Refresh (5k)
+
+12.08
+
+Table 6. Best FID on COCO-10K. Augmentation controls under fixed mixing, with 5k refresh
+for reference. Unaugmented results are from
+Tab. 4(a).
+
+The FID trajectories (Fig. 8) show that neither augmentation materially alleviates late-stage
+degradation under fixed mixing; Tab. 6 reports the best FID. The persistence of this failure mode
+despite these standard remedies supports the diagnosis in Sec. 3.2.
+
+5 Conclusion and limitations
+We modernize Projected GAN for one-step diffusion distillation with a Lipschitz-controlled Transformer head, a periodic refresh of the random mixing, and a Jacobian R1 penalty. The resulting
+method, ROAD, converges fast and attains the best FID on both SDXL and SD3.5-M with a single adversarial objective and one training stage, whereas competing methods combine several objectives
+and stages. To our knowledge, ROAD is among the first to obtain a competitive one-step SD3.5-M
+generator. Its preference scores, however, still trail those of few-step competitors (Tab. 3). Text
+reaches the critic only through cross-attention, so an explicit text–image alignment term is a natural next step, though it would mean replacing DINOv3 with a contrastively trained encoder such as
+SigLIP2 (Tab. 4(b)). Scaling the frozen encoder does not help by itself either, since within DINOv3
+ViT-B beats ViT-S and ViT-L (Tab. 4(b)). We attribute this to the two-player game’s balance, which
+our refresh mechanism improves but does not settle, and addressing it directly is future work.
+AI use statement
+
+In this work, we used generative AI tools to clean and reformat datasets, and provide feedback
+on experiments. We did not use generative AI tools to generate synthetic datasets; help develop
+theoretical models or conceptual frameworks; formulate mathematical claims; provide critical
+ingredients for proving mathematical claims; assist in the writing of proofs; propose or refine
+hypotheses; implement methods; or interpret results. Assistance with translation and support for
+qualitative and thematic data analysis were not applicable to this work.
+
+14
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Additionally, we used generative AI tools to modify scientific figures, create or edit software
+code, summarize or analyze existing literature, edit the research paper to improve readability,
+and format references.
+We carefully reviewed all AI-assisted work. AI-assisted code modifications were manually
+inspected, debugged, and tested before being incorporated into the final implementation. We also
+verified all edited portions of the manuscript to ensure that our intended meaning was preserved.
+References formatted with AI assistance were carefully checked for formatting accuracy against
+the corresponding bibliographic information. We take responsibility for the final content of this
+work, including text, claims, code, and other artifacts produced with the aid of generative AI.
+Reproducibility statement
+
+Training configurations for both base models are listed in Sec. E.3 as extracted from the launch
+scripts, including teacher, batch, learning rates, head and mixing configuration, and refresh
+interval; unavailable launch-script fields are marked in the table. The shared evaluation protocol
+for SDXL and SD3.5-M, including prompt set, resolution, FID reference, and CLIP encoder, is
+given in Sec. E.2, together with the checkpoint-selection rule (best FID on a 500-step evaluation
+grid, CLIP from the same checkpoint). The JR1 estimator, including probe distribution, count and
+lazy scaling, is specified in Sec. C. The ROAD implementation and configuration files are publicly
+available at https://github.com/Lixiaoou729/ROAD.
+
+References
+[1] Tianwei Yin, Michaël Gharbi, Taesung Park, Richard Zhang, Eli Shechtman, Frédo Durand, and
+William T Freeman. Improved distribution matching distillation for fast image synthesis. In NeurIPS,
+2024.
+
+[2] Weijian Luo, Tianyang Hu, Shifeng Zhang, Jiacheng Sun, Zhenguo Li, and Zhihua Zhang. Diff-Instruct:
+A universal approach for transferring knowledge from pre-trained diffusion models. In NeurIPS, 2023.
+[3] Tianwei Yin, Michaël Gharbi, Richard Zhang, Eli Shechtman, Frédo Durand, William T Freeman, and
+Taesung Park. One-step diffusion with distribution matching distillation. In CVPR, 2024.
+
+[4] Thuan Hoang Nguyen and Anh Tran. SwiftBrush: One-step text-to-image diffusion model with
+variational score distillation. In CVPR, 2024.
+
+[5] Mingyuan Zhou, Huangjie Zheng, Zhendong Wang, Mingzhang Yin, and Hai Huang. Score identity
+distillation: Exponentially fast distillation of pretrained diffusion models for one-step generation. In
+ICML, 2024.
+
+[6] Axel Sauer, Dominik Lorenz, Andreas Blattmann, and Robin Rombach. Adversarial diffusion distillation. In ECCV, 2024.
+[7] Mingyuan Zhou, Huangjie Zheng, Yi Gu, Zhendong Wang, and Hai Huang. Adversarial score identity
+distillation: Rapidly surpassing the teacher in one step. In ICLR, 2025.
+
+[8] Axel Sauer, Frederic Boesel, Tim Dockhorn, Andreas Blattmann, Patrick Esser, and Robin Rombach.
+Fast high-resolution image synthesis with latent adversarial diffusion distillation. In SIGGRAPH Asia
+2024 Conference Papers, 2024.
+[9] Dar-Yen Chen, Hmrishav Bandyopadhyay, Kai Zou, and Yi-Zhe Song. NitroFusion: High-fidelity
+single-step diffusion through dynamic adversarial training. In CVPR, 2025.
+
+[10] Shanchuan Lin, Xin Yang, Yuxi Li, Xing Xia, et al. Diffusion adversarial post-training for one-step
+video generation. In ICML, 2025.
+
+[11] Axel Sauer, Kashyap Chitta, Jonas Müller, and Andreas Geiger. Projected GANs converge faster. In
+NeurIPS, 2021.
+
+15
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+[12] Axel Sauer, Tero Karras, Samuli Laine, Andreas Geiger, and Timo Aila. StyleGAN-T: Unlocking the
+power of GANs for fast large-scale text-to-image synthesis. In ICML, 2023.
+
+[13] Oriane Siméoni, Huy V. Vo, Maximilian Seitzer, Federico Baldassarre, Maxime Oquab, Cijo Jose, Vasil
+Khalidov, Marc Szafraniec, Seungeun Yi, Michaël Ramamonjisoa, Francisco Massa, Daniel Haziza,
+Luca Wehrstedt, Jianyuan Wang, Timothée Darcet, Théo Moutakanni, Leonel Sentana, Claire Roberts,
+Andrea Vedaldi, Jamie Tolan, John Brandt, Camille Couprie, Julien Mairal, Hervé Jégou, Patrick
+Labatut, and Piotr Bojanowski. DINOv3. TMLR, 2026.
+[14] Daniel Bolya, Po-Yao Huang, Peize Sun, Jang Hyun Cho, Andrea Madotto, Chen Wei, Tengyu Ma,
+Jiale Zhi, Jathushan Rajasegaran, Hanoona Rasheed, Junke Wang, Marco Monteiro, Hu Xu, Shiyu
+Dong, Nikhila Ravi, Daniel Li, Piotr Dollár, and Christoph Feichtenhofer. Perception Encoder: The
+best visual embeddings are not at the output of the network. In NeurIPS, 2025.
+[15] Lars Mescheder, Andreas Geiger, and Sebastian Nowozin. Which training methods for GANs do
+actually converge? In ICML, 2018.
+[16] Tero Karras, Samuli Laine, Miika Aittala, Janne Hellsten, Jaakko Lehtinen, and Timo Aila. Analyzing
+and improving the image quality of StyleGAN. In CVPR, 2020.
+
+[17] Minguk Kang, Richard Zhang, Connelly Barnes, Sylvain Paris, Suha Kwak, Jaesik Park, Eli Shechtman,
+Jun-Yan Zhu, and Taesung Park. Distilling diffusion models into conditional GANs. In ECCV, 2024.
+[18] Bowen Zheng and Tianming Yang. Revisiting diffusion models: From generative pre-training to
+one-step generation. In ICML, 2025.
+
+[19] Roman Suvorov, Elizaveta Logacheva, Anton Mashikhin, Anastasia Remizova, Arsenii Ashukha, Aleksei
+Silvestrov, Naejin Kong, Harshith Goka, Kiwoong Park, and Victor Lempitsky. Resolution-robust large
+mask inpainting with fourier convolutions. In WACV, 2022.
+[20] Minguk Kang, Jun-Yan Zhu, Richard Zhang, Jaesik Park, Eli Shechtman, Sylvain Paris, and Taesung
+Park. Scaling up GANs for text-to-image synthesis. In CVPR, 2023.
+[21] Ian Goodfellow, Jean Pouget-Abadie, Mehdi Mirza, Bing Xu, David Warde-Farley, Sherjil Ozair, Aaron
+Courville, and Yoshua Bengio. Generative adversarial nets. In NeurIPS, 2014.
+
+[22] Zhiming Zhou, Jiadong Liang, Yuxuan Song, Lantao Yu, Hongwei Wang, Weinan Zhang, Yong Yu, and
+Zhihua Zhang. Lipschitz generative adversarial nets. In ICML, volume 97 of Proceedings of Machine
+Learning Research, pages 7584–7593, 2019.
+
+[23] Takeru Miyato, Toshiki Kataoka, Masanori Koyama, and Yuichi Yoshida. Spectral normalization for
+generative adversarial networks. In ICLR, 2018.
+[24] Hyunjik Kim, George Papamakarios, and Andriy Mnih. The Lipschitz constant of self-attention. In
+ICML, 2021.
+[25] Ze Liu, Han Hu, Yutong Lin, Zhuliang Yao, Zhenda Xie, et al. Swin transformer V2: Scaling up
+capacity and resolution. In CVPR, 2022.
+
+[26] Kwonjoon Lee, Huiwen Chang, Lu Jiang, Han Zhang, Zhuowen Tu, and Ce Liu. ViTGAN: Training
+GANs with vision transformers. In ICLR, 2022.
+
+[27] Shengyu Zhao, Zhijian Liu, Ji Lin, Jun-Yan Zhu, and Song Han. Differentiable augmentation for
+data-efficient GAN training. In NeurIPS, 2020.
+[28] Tero Karras, Miika Aittala, Janne Hellsten, Samuli Laine, Jaakko Lehtinen, and Timo Aila. Training
+generative adversarial networks with limited data. In NeurIPS, 2020.
+
+[29] Roman Novak, Yasaman Bahri, Daniel A. Abolafia, Jeffrey Pennington, and Jascha Sohl-Dickstein.
+Sensitivity and generalization in neural networks: an empirical study. In ICLR, 2018.
+[30] Dániel Varga, Adrián Csiszárik, and Zsolt Zombori. Gradient regularization improves accuracy of
+discriminative models. Schedae Informaticae, 27:31–45, 2018.
+
+[31] Michael F Hutchinson. A stochastic estimator of the trace of the influence matrix for Laplacian
+smoothing splines. Communications in Statistics—Simulation and Computation, 18(3):1059–1076,
+1989.
+
+[32] Judy Hoffman, Daniel A Roberts, and Sho Yaida. Robust learning with Jacobian regularization.
+arXiv:1908.02729, 2019.
+16
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+[33] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe Penna,
+and Robin Rombach. SDXL: Improving latent diffusion models for high-resolution image synthesis.
+In ICLR, 2024.
+
+[34] Christoph Schuhmann et al. LAION-5B: An open large-scale dataset for training next generation
+image-text models. In NeurIPS, 2022.
+
+[35] Mingyuan Zhou, Zhendong Wang, Huangjie Zheng, and Hai Huang. Long and short guidance in
+score identity distillation for one-step text-to-image generation. In ICLR, 2025.
+
+[36] Yuval Kirstain, Adam Polyak, Uriel Singer, Shahbuland Matiana, Joe Penna, and Omer Levy. Pick-a-Pic:
+An open dataset of user preferences for text-to-image generation. In NeurIPS, 2023.
+
+[37] Xiaoshi Wu, Yiming Hao, Keqiang Sun, Yixiong Chen, Feng Zhu, Rui Zhao, and Hongsheng Li. Human
+preference score v2: A solid benchmark for evaluating human preferences of text-to-image synthesis.
+arXiv preprint arXiv:2306.09341, 2023.
+[38] Yanzuo Lu, Yuxi Ren, Shanchuan Lin, Xin Xia, Xing Wang, Xuefeng Xiao, Andy J Ma, Xiaohua Xie,
+and Jian-Huang Lai. Adversarial distribution matching for diffusion distillation towards efficient
+image and video synthesis. In ICCV, 2025.
+
+[39] Yuxi Ren, Xin Xia, Yanzuo Lu, Jiacheng Zhang, Jie Wu, Pan Xie, Xing Wang, and Xuefeng Xiao.
+Hyper-SD: Trajectory segmented consistency model for efficient image synthesis. In NeurIPS, 2024.
+[40] Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and Yuxiao Dong.
+ImageReward: Learning and evaluating human preferences for text-to-image generation. In NeurIPS,
+2023.
+[41] Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt. GenEval: An object-focused framework
+for evaluating text-to-image alignment. In NeurIPS, 2023.
+
+[42] Nikita Starodubcev, Ilya Drobyshevskiy, Denis Kuznedelev, Artem Babenko, and Dmitry Baranchuk.
+Scale-wise distillation of diffusion models. In ICLR, 2026.
+[43] Shanchuan Lin, Anran Wang, and Xiao Yang. SDXL-Lightning: Progressive adversarial diffusion
+distillation. arXiv:2402.13929, 2024.
+
+[44] Xingtong Ge et al. SenseFlow: Scaling distribution matching for flow-based text-to-image distillation.
+In ICLR, 2026.
+[45] Mingyuan Zhou, Yi Gu, Huangjie Zheng, Liangchen Song, Guande He, Yizhe Zhang, Wenze Hu, and
+Yinfei Yang. Score distillation of flow matching models. arXiv:2509.25127, 2025.
+
+[46] Michael Tschannen, Alexey Gritsenko, Xiao Wang, Muhammad Ferjad Naeem, Ibrahim Alabdulmohsin,
+Nikhil Parthasarathy, Talfan Evans, Lucas Beyer, Ye Xia, Basil Mustafa, Olivier Hénaff, Jeremiah
+Harmsen, Andreas Steiner, and Xiaohua Zhai. SigLIP 2: Multilingual vision-language encoders with
+improved semantic understanding, localization, and dense features. arXiv:2502.14786, 2025.
+[47] Min Jin Chong, Krishna Kumar Singh, Yijun Li, Jingwan Lu, and David Forsyth. P2D: Plug and play
+discriminator for accelerating GAN frameworks. In WACV, 2024.
+[48] Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun. Delving deep into rectifiers: Surpassing
+human-level performance on ImageNet classification. In ICCV, pages 1026–1034, 2015.
+
+[49] Alexandre Araujo, Benjamin Negrevergne, Yann Chevaleyre, and Jamal Atif. On Lipschitz regularization of convolutional layers using Toeplitz matrix theory. In AAAI, volume 35, pages 6661–6669,
+2021.
+[50] Hanie Sedghi, Vineet Gupta, and Philip M. Long. The singular values of convolutional layers. In ICLR,
+2019.
+[51] Xiaohan Ding, Xiangyu Zhang, Jungong Han, and Guiguang Ding. Diverse branch block: Building a
+convolution as an inception-like unit. In CVPR, pages 10886–10895, 2021.
+
+[52] Xiaohan Ding, Xiangyu Zhang, Ningning Ma, Jungong Han, Guiguang Ding, and Jian Sun. RepVGG:
+Making VGG-style convnets great again. In CVPR, pages 13733–13742, 2021.
+[53] Vladimir A Marchenko and Leonid A Pastur. Distribution of eigenvalues for some sets of random
+matrices. Mathematics of the USSR-Sbornik, 1(4):457–483, 1967.
+
+17
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+[54] Karen Simonyan, Andrea Vedaldi, and Andrew Zisserman. Deep inside convolutional networks:
+Visualising image classification models and saliency maps. In ICLR Workshop, 2014.
+[55] Axel Sauer, Katja Schwarz, and Andreas Geiger. StyleGAN-XL: Scaling StyleGAN to large diverse
+datasets. In SIGGRAPH, 2022.
+
+[56] Yifan Jiang, Shiyu Chang, and Zhangyang Wang. TransGAN: Two pure transformers can make one
+strong GAN, and that can scale up. In NeurIPS, 2021.
+
+[57] Bowen Zhang, Shuyang Gu, Bo Zhang, Jianmin Bao, Dong Chen, Fang Wen, Yong Wang, and Baining
+Guo. StyleSwin: Transformer-based GAN for high-resolution image generation. In CVPR, 2022.
+
+[58] Long Zhao, Zhixing Zhang, Ting Chen, Dimitris N Metaxas, and Han Zhang. Improved transformer
+for high-resolution GANs. In NeurIPS, 2021.
+[59] Jeeseung Park and Younggeun Kim. Styleformer: Transformer based generative adversarial networks
+with style vector. In CVPR, 2022.
+
+[60] Drew A Hudson and C Lawrence Zitnick. Generative adversarial transformers. In ICML, volume 139
+of Proceedings of Machine Learning Research, pages 4487–4499, 2021.
+
+[61] Xianbiao Qi, Jianan Wang, Yihao Chen, Yukai Shi, and Lei Zhang. LipsFormer: Introducing Lipschitz
+continuity to vision transformers. In ICLR, 2023.
+
+[62] Behnam Neyshabur, Srinadh Bhojanapalli, and Ayan Chakrabarti. Stabilizing GAN training with
+multiple random projections. arXiv:1705.07831, 2017.
+
+[63] Timothy I Cannings and Richard J Samworth. Random-projection ensemble classification. Journal of
+the Royal Statistical Society Series B, 2017.
+
+[64] Hmrishav Bandyopadhyay et al. SD3.5-Flash: Distribution-guided distillation of generative flows.
+arXiv:2509.21318, 2025.
+[65] Evgenii Nikishin, Max Schwarzer, Pierluca D’Oro, Pierre-Luc Bacon, and Aaron Courville. The primacy
+bias in deep reinforcement learning. In ICML, 2022.
+
+[66] Ghada Sokar, Rishabh Agarwal, Pablo Samuel Castro, and Utku Evci. The dormant neuron phenomenon in deep reinforcement learning. In ICML, 2023.
+[67] Jordan T Ash and Ryan P Adams. On warm-starting neural network training. In NeurIPS, 2020.
+
+[68] Shibhansh Dohare, J Fernando Hernandez-Garcia, Qingfeng Lan, Parash Rahman, A Rupam Mahmood,
+and Richard S Sutton. Loss of plasticity in deep continual learning. Nature, 632:768–774, 2024.
+[69] Kevin Roth, Aurelien Lucchi, Sebastian Nowozin, and Thomas Hofmann. Stabilizing training of
+generative adversarial networks through regularization. In NeurIPS, 2017.
+[70] Yiwen Huang, Aaron Gokaslan, Volodymyr Kuleshov, and James Tompkin. The GAN is dead; long
+live the GAN! A modern GAN baseline. In NeurIPS, 2024.
+[71] Daniel Jakubovitz and Raja Giryes. Improving DNN robustness to adversarial attacks using Jacobian
+regularization. In ECCV, pages 514–529, 2018.
+
+A Lipschitz Analysis of the Transformer Head
+This appendix supports Sec. 3.1. We bound the sensitivity of one Transformer head, viewed as the
+map from the mixed tokens of its feature level to the dense logits of that level at a fixed prompt.
+Setting. Fix a feature level ℓ and a prompt c. The head reads the mixed tokens X = fˆℓ ∈ RNℓ ×d of
+Eq. (2), where d is the token width, and returns the Nℓ logits Dℓ (X, c) ∈ RNℓ of level ℓ. The head
+has Bℓ pre-norm blocks (Sec. E.1). Each block contains a cosine self-attention branch followed by
+an FFN branch. The first block also contains a cosine cross-attention branch between the two. Its
+queries are the patch tokens, and its keys and values are computed from the Nc text tokens of
+c. Every branch applies RMSNorm to its input, passes the result through its sublayer, multiplies
+the output channel-wise by a learnable scale in Rd , and adds the product to the input. We write
+(b)
+(b)
+αsa and αffn for the residual scales of block b and αca for the cross-attention gate, and we set
+18
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+asa = ∥αsa ∥∞ , affn = ∥αffn ∥∞ , and aca = ∥αca ∥∞ . A final RMSNorm and the linear logit head
+of Sec. E.1 produce the logits.
+(b)
+
+(b)
+
+(b)
+
+(b)
+
+We measure token matrices in the Frobenius norm, logit vectors in the Euclidean norm, and
+Jacobians in the operator norm induced by these two norms. We write Lip(f ; S) for the Lipschitz
+constant of f on a set S. The RMSNorm
+layers use ε > 0 and learnable weights w with ∥w∥∞ ≤ w̄,
+√
+√
+and we set cn = w̄/ ε and ν = d w̄. The FFN activation is GELU, and cffn = supt∈R |GELU′ (t)| ≤
+1.13. Attention head h has temperature sh , and its clamped parametrization (Sec. E.1) guarantees
+0 < sh ≤ smax . In cross-attention head h, let Vc,h be the value matrix computed from the text
+tokens of c, and let κc = maxh ∥Vc,h ∥2 .
+Lemma A.1 (Conditional Lipschitz bound for a Transformer head). Assume that every spectrally
+normalized linear map W of the head satisfies ∥W ∥2 ≤ 1. Let S ⊂ RNℓ ×d be a convex set such
+that, for every X ∈ S, every query and key vector has norm at least ρ > 0 immediately before
+ℓ2 -normalization. Set
+√
+√
+p 
+smax Nℓ ν 
+smax Nc κc
+,
+cca =
+.
+csa = Nℓ 1 +
+ρ
+2ρ
+
+Then the Jacobian of Dℓ (·, c) has norm at most Λℓ at every X ∈ S, and Lip Dℓ (·, c); S ≤ Λℓ , where
+Λℓ = cn 1 + aca cn cca
+
+Bℓ
+Y
+
+
+
+(b)
+1 + a(b)
+sa cn csa 1 + affn cn cffn .
+
+(7)
+
+b=1
+
+The cross-attention factor is absent in a head without cross-attention. At initialization, the
+gate satisfies aca = 0, and every residual scale equals 1/Bℓ (Sec. E.1). Since (1 + t/Bℓ )Bℓ ≤ et
+for t ≥ 0, the bound at initialization satisfies Λℓ ≤ cn exp cn (csa + cffn ) for every depth Bℓ . The
+residual scaling therefore keeps the initial bound below a constant that does not depend on the
+depth of the head.
+Proof. All bounds below concern Jacobians at a point of S, and δ(·) denotes the first-order change
+caused by a perturbation δX. By the chain rule, the Jacobian norm of the head is at most the
+product of the Jacobian norms of its layers. Because S is convex, integrating this bound along
+segments in S gives the Lipschitz bound.
+p
+Step 1: RMSNorm and FFN. For one token x ∈ Rd , let r(x) =
+∥x∥22 /d + ε, so that
+RMSNorm(x) = w ⊙ x/r(x). Its Jacobian is
+diag(w) 
+xx⊤ 
+Id −
+.
+r(x)
+d r(x)2
+The matrix in parentheses has eigenvalue 1 on x⊥ and eigenvalue
+ε/r(x)2 ≤ 1 along x. Since
+√
+√
+r(x) ≥ ε, the Jacobian has norm at most cn . Since ∥x∥2 < d r(x), every output token has
+norm at most ν. RMSNorm acts on each token separately. On token matrices, its Jacobian also
+√
+has norm at most cn , and ∥RMSNorm(X)∥F ≤ Nℓ ν. The FFN composes two linear maps of
+norm at most one with GELU, so its Jacobian has norm at most cffn .
+
+Step 2: Cosine self-attention. Two primitives are shared with cross-attention. The map u 7→
+u/∥u∥2 has Jacobian (I − u
+bu
+b⊤ )/∥u∥2 with u
+b = u/∥u∥2 , whose norm is at most 1/ρ when ∥u∥2 ≥ ρ.
+At a probability vector p, softmax has Jacobian diag(p) − pp⊤ , whose largest eigenvalue is at most
+1/2. Row-wise softmax therefore has Jacobian norm at most 1/2.
+
+19
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Let Z = RMSNorm(X) be the input of the sublayer. For head h = 1, . . . , H, let
+Qh = ZWQ,h ,
+
+Kh = ZWK,h ,
+
+Vh = ZWV,h ,
+
+Ph = softmax(Ah ),
+
+b h and K
+b h normalize each row, with rows qbh,i and b
+bh K
+b ⊤ , the matrices Q
+where Ah = sh Q
+kh,j ,
+h
+and softmax acts on each row. The sublayer output is [P1 V1 , . . . , PH VH ]WO . Rotary position
+embeddings rotate each query and key by an orthogonal matrix, so they change none of the norms
+below. Each per-head projection is a column block of its full projection, so that, for example,
+P
+2
+2
+2
+h ∥δVh ∥F = ∥δZ WV ∥F ≤ ∥δZ∥F . The perturbation of each head output splits into a value path
+and a weight path, δ(Ph Vh ) = Ph δVh + δPh Vh .
+√
+For the value path, each row of Ph is a probability vector, so ∥Ph ∥2 ≤ ∥Ph ∥F ≤ Nℓ . The value
+√
+path therefore contributes at most Nℓ ∥δZ∥F . For
+ the weight path, the normalized rows have
+unit norm, so |δAh,ij | ≤ smax ∥δb
+qh,i ∥2 + ∥δ b
+kh,j ∥2 . Squaring with (a + b)2 ≤ 2a2 + 2b2 , summing
+over i, j and h, and applying the 1/ρ bound to each row gives
+X
+h
+
+∥δAh ∥2F ≤
+
+4s2max Nℓ
+∥δZ∥2F ,
+ρ2
+
+X
+s2 Nℓ
+∥δPh ∥2F ≤ max2 ∥δZ∥2F ,
+ρ
+h
+
+√
+where the second inequality uses the softmax bound. Since ∥Vh ∥2 ≤ ∥Z∥F ≤ Nℓ ν, the weight
+path contributes at most (smax Nℓ ν/ρ)∥δZ∥F . The output projection WO has norm at most one.
+Adding the two paths shows that the sublayer has Jacobian norm at most csa .
+Step 3: Cosine cross-attention. The keys and values of cross-attention come from the fixed text
+tokens, so only the queries vary with X. The argument of Step 2 then gives |δAh,ij | ≤ smax ∥δb
+qh,i ∥2
+for each of the Nc keys j. Summing over keys, queries,
+and heads, and applying the 1/ρ and
+
+P
+softmax bounds, gives h ∥δPh ∥2F ≤ s2max Nc /(4ρ2 ) ∥δZ∥2F . The value matrices contribute the
+factor κc , and WO has norm at most one, so the sublayer has Jacobian norm at most cca . Selecting
+the patch-token queries and writing the output back into the full token matrix are maps of norm
+one, so they leave this bound unchanged.
+Step 4: Composition. The Jacobian of a branch is the identity plus the product of three factors:
+the channel-wise scale, the sublayer Jacobian, and the RMSNorm Jacobian. The first factor
+has norm ∥α∥∞ , and the last has norm at most cn . By Steps 1–3, the self-attention and FFN
+(b)
+(b)
+branches of block b therefore have Jacobian norms at most 1 + asa cn csa and 1 + affn cn cffn , and the
+cross-attention branch has Jacobian norm at most 1 + aca cn cca . The final RMSNorm contributes
+cn . The linear logit head maps each token to one logit with a vector of norm at most one, so it
+contributes at most one. The product of these factors is Λℓ in Eq. (7).
+Scope of the bound. Lemma A.1 is conditional. The floor ρ is an assumption about the forward
+pass, and the architecture does not enforce it. The bound diverges as a query or key approaches
+zero before normalization. The RMSNorm weights and the residual scales are trainable, so Λℓ
+(b)
+(b)
+changes during training through w̄, aca , asa , and affn . The lemma treats ∥W ∥2 ≤ 1 as exact.
+Spectral normalization with finitely many power iterations satisfies this condition only approximately, and any realized norm above one must be included in the bound of the corresponding
+sublayer. The bound concerns the head alone at a fixed prompt. Extending it to images requires, in
+addition, Jacobian bounds for the frozen encoder and the current random mixing. The constants
+are worst-case. For example, the RMSNorm Jacobian attains cn only near the zero token, and
+√
+the factors Nℓ come from Frobenius-norm accounting over all tokens. The lemma shows how
+spectral normalization, clamped cosine attention, RMSNorm, and residual scaling each enter a
+finite sensitivity budget. Tab. 1 evaluates the three controls of Sec. 3.1 jointly.
+20
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+B Persistent Random Mixing: Analysis and Diagnostics
+This appendix supports Sec. 3.2. We describe the implemented operator and its gain spectrum,
+make precise the sense in which a direction is weakly measured under a draw, and isolate the
+long-horizon consequence in a minimal measured-gap model. We report the empirical diagnostics
+in Sec. B.3–B.4 and state the limits of the account in Sec. B.5.
+B.1 The implemented random mixing and anisotropy
+
+Random mixing in matrix form. Eq. (2) composes CCM and CSM along a top-down path, but
+it leaves the two operators unspecified. We specify them here, and, because the mixing path
+carries no nonlinearity, we follow each one through to the matrix that Sec. 3.2 reasons about.
+The construction proceeds in three steps: the matrix of one convolutional branch, then the matrix
+of one mixing, then the matrix through which the head of a given level reads.
+Setting. For both Mℓcc and Mℓcs , the patch tokens are reshaped to their two-dimensional grid.
+On a ViT backbone all L taps share that grid, so every level carries the same number Np of patch
+positions, each of token width d. The summary token is carried by its own random linear map,
+and it enters neither the matrices below nor the analysis that follows, so fℓ and fˆℓ denote the
+patch part of the level-ℓ features throughout this appendix. We vectorize a level channel-major,
+so the features of one level form a vector of dimension Np d.
+Branch matrices. Each operator passes the grid through three independent, size-preserving
+d → d convolutions, whose 1×1, 3×3, and 5×5 kernels are drawn by fan-in-scaled Kaiminguniform initialization [48]. Write M(W ) for the matrix of one such convolution with kernel W .
+A 1×1 kernel W (1) ∈ Rd×d recombines channels and leaves positions untouched, so M(W (1) ) =
+W (1) ⊗ INp . A k×k kernel W (k) ∈ Rd×d×k×k gives the standard matrix of a multi-channel twodimensional convolution [49, 50]. That matrix is a d × d array of blocks, and its (c′ , c) block is
+(k) 
+(k)
+the matrix T Wc′ c of order Np generated by the k×k slice Wc′ c on the patch grid,
+id
+ h
+(k) 
+M W (k) = T Wc′ c
+∈ RNp d×Np d .
+′
+c ,c=1
+
+The convolutions zero-pad, so each block is banded doubly block-Toeplitz [49]. Circular padding
+would instead make each block doubly block-circulant and would block-diagonalize the operator
+by the two-dimensional DFT, which is the standard idealization of a zero-padded layer [50].
+We invoke it only where the gain spectrum is needed, because decomposing the
+implemented
+(1) 
+(1)
+operator directly is intractable at this width. Setting k = 1 recovers T Wc′ c = Wc′ c INp , for
+which the two paddings agree exactly.
+Mixing matrices. Each mixing averages its three branches, so
+X
+
+Mℓcc = 13
+M W (k) ,
+k∈{1,3,5}
+
+and Mℓcs takes the same form from its own independent draw. All of these parameters are frozen
+after sampling, and they are reinitialized together at every refresh. Both matrices are square of
+order Np d, so each mixing preserves the backbone’s channel width. The three branches share
+their stride and their sliding-window alignment, so this average is itself a single 5×5 convolution.
+Zero-padding W (1) and W (3) to a 5×5 support and averaging the three kernels gives one kernel
+P
+W̄ with 13 k M W (k) = M(W̄ ) [51, 52]. The branches therefore do not enlarge the operator
+class, and what they change is the law from which the 5×5 kernel is drawn. Fan-in scaling gives
+branch k an entry variance proportional to 1/(dk 2 ), so the taps of W̄ are center-heavy: the central
+21
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+tap receives all three branches, the remaining 3×3 taps receive two, and the outer 5×5 ring
+receives one. Mixing therefore stays predominantly a channel mixer, and it couples positions
+through a decaying spatial tail.
+The mixing matrix. Stacking the levels, f = [f1⊤ , . . . , fL⊤ ]⊤ and fˆ = [fˆ1⊤ , . . . , fˆL⊤ ]⊤ , the recursion
+of Eq. (2) unrolls into the affine map fˆ = M f + b used throughout the analysis. Its matrix is
+block upper triangular in the level index,
+(
+ cc
+cs
+cs
+cs
+
+L
+M
+M
+·
+·
+·
+M
+Mm , m ≥ ℓ,
+m
+ℓ
+ℓ+1
+M = Mℓm ℓ,m=1 ∈ Rdf ×df , Mℓm =
+df = LNp d.
+0,
+m < ℓ,
+Every block is square of order Np d, so each level keeps the backbone’s channel width. Two
+readings of this matrix matter later. Row ℓ vanishes to the left of the diagonal, which says that the
+head of level ℓ reads the backbone features of levels ℓ through L and of those alone. The diagonal
+block Mℓℓ = Mℓcs Mℓcc is the CCM–CSM composition at that level, and it dominates column ℓ,
+because every off-diagonal block reaching that column carries at least one further CSM factor.
+Since the diagonal blocks are almost surely invertible, so is M , and no feature direction is left
+unmeasured; what varies is how strongly each one is measured.
+Anisotropy.
+For a unit direction η, we define its gain as λM (η) = ∥M η∥. In the circular-padding idealization
+of the token-grid convolutions above [50], these gains follow the singular values of square random
+matrices [53]. With the implemented initialization, a single CCM or CSM has a median gain of
+0.27, and ∼5% of directions lie below one tenth of that median. The diagonal block Mℓℓ , which
+composes CCM with CSM, broadens the spectrum further, to a median of 0.063 with ∼12% of
+directions below one tenth of the median; these blocks set the scale of the spectrum of M , whose
+off-diagonal blocks are smaller by a further CSM factor each. Zero padding truncates the kernels
+at the grid border, so the implemented operator has medians about 4% and 9% below these two
+values, and its tail fractions are unchanged. The exact weak directions depend on the draw. The
+overall scale of the head gradient may change during training, but a fixed draw preserves the
+relative gain profile throughout the refresh interval.
+B.2 Gain-weighted correction under fixed and refreshed draws
+
+We isolate the effect of the mixing draw with a deliberately minimal surrogate. Let δ ∈ Rdf
+be a feature-space discrepancy between generated and real data, and let the generator reduce
+P
+the measured gap 12 ∥M δ∥2 by the gradient flow δ̇ = −M ⊤ M δ. Write M = i λi ai ψi⊤ for its
+singular value decomposition. Because M is almost surely invertible (Sec. B.1), the ψi form an
+orthonormal basis of Rdf and every λi is positive, so the expansions below are over a full basis.
+Proposition B.1 (Correction under a fixed draw and refreshed draws).
+fixed M ,
+X
+2
+δ(t) =
+e−λi t ⟨ψi , δ(0)⟩ψi .
+
+(i) Fixed draw. For a
+
+i
+
+Hence, the component along ψi decays at rate λ2i .
+(1)
+(K)
+(ii) Independent refreshes. Suppose that independent draws
+act for consecutive
+ M ,...,M
+(k)
+(k) ⊤
+(k)
+intervals of length τ . Let A = exp −τ (M ) M
+, and assume that their law is rightisotropic in the sense that E[(A(k) )⊤ A(k) ] = c(τ )I. Then
+
+E∥δ(Kτ )∥2 = c(τ )K ∥δ(0)∥2 .
+22
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Thus, in expectation, no fixed direction retains a privileged slow rate across refresh periods.
+P
+Proof. Part (i). Because M ⊤ M = i λ2i ψi ψi⊤ , the coefficient of δ(t) along ψi satisfies δ̇i (t) =
+−λ2i δi (t). Solving each scalar equation gives the stated expansion.
+Part (ii). By construction, δ(Kτ ) = A(K) · · · A(1) δ(0). Condition on y = A(K−1) · · · A(1) δ(0).
+Independence and the right-isotropy assumption give E[∥A(K) y∥2 | y] = y ⊤ E[(A(K) )⊤ A(K) ]y =
+c(τ )∥y∥2 . Iterating this identity over the K periods proves the result.
+Part (i) formalizes the fixed-draw selection described in Sec. 3.2. High-gain components decay
+first, so the surviving residual becomes enriched in weakly measured directions. The measured
+gap can therefore settle while a feature-space residual remains. Weak measurement here is a
+matter of degree rather than of kind: no direction is annihilated, because M is almost surely
+invertible, but a direction with a small λi is corrected at the far smaller rate λ2i and can therefore
+survive an entire fixed-draw run.
+Part (ii) isolates the effect of refresh. Each independent draw replaces the gain landscape, so in
+expectation no fixed direction is systematically attenuated over the whole run. The implemented
+convolutional law has exact permutation and sign symmetries over channel coordinates, and
+every level is read chiefly through the diagonal block that dominates its column, so the expected
+gain is comparable across levels. Right isotropy over the full feature space is the corresponding
+idealization, and we use it only to make this temporal distinction precise.
+The surrogate predicts differential correction and stall. The nonlinear claim that realizationspecific co-adaptation leaves new discrepancies uncorrected in weak directions and causes FID
+oscillation or degradation therefore remains a hypothesis. The refresh intervention in Sec. 3.2
+validates this hypothesis.
+B.3 Diagnostics
+Definitions.. For an image x, let fℓ (x) ∈ RNℓ ×d denote the level-ℓ backbone features after
+P
+register-token handling and before mixing, and let D̄(x) = n1 i Di (x) be the mean critic logit.
+With the encoder detached, the gradient ∇fℓ D̄(x) is the critic sensitivity in the shared backbone
+coordinates. We define the Pre-projection Feature Utilization Coverage (PFUC) profile by
+q
+.P
+2
+PNℓ
+′
+uc (x) = σc N1ℓ j=1
+∂ D̄(x)/∂fℓ,j,c (x) ,
+Uc = Ex [uc (x)],
+πc = Uc
+c′ Uc ,
+
+where j indexes tokens, σc is the feature scale of channel c, computed once on a reference set
+and shared across runs, and the expectation is over a fixed diagnostic set of real and generated
+images. We quantify the change between two PFUC profiles by their total-variation distance,
+P
+TV(π, π ′ ) = 12 c |πc − πc′ |,
+which is the fraction of normalized sensitivity mass reassigned across channels. PFUC characterizes
+the breadth and stability of the critic’s input-gradient sensitivity [54].
+The logit margin is mt = rt − qt , where rt and qt are the batch-mean values of D̄ on the real
+and generated halves of the step-t batch, respectively. We apply ±150-step smoothing only for
+display. Unlike accuracy, mt retains the magnitude of the real–generated separation, and the
+separate traces of rt and qt reveal how that separation changes.
+
+23
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Measured values (Figs. 3 and 4).. The two diagnostic runs use SDXL with an effective batch
+size of 32 and share the seeds, data, diagnostic set, and channel feature scales. They differ only
+in whether M is fixed or re-drawn every 5k steps. The PFUC heat maps display the first 64 of 768
+channels at the deepest tap on a shared logarithmic color scale, with one profile every 500 steps;
+all TV values use the complete 768-channel profiles. In the refresh run, an additional profile is
+recorded immediately after each re-draw.
+B.4 Longitudinal probes on a fixed-mixing run
+
+The fixed-run measurements in Sec. B.3 establish a persistent critic state, but they do not determine
+whether its separation is specific to the training realization M (0) . We therefore apply two post-hoc
+diagnostics to frozen checkpoints of the same run.
+Fresh-draw transfer. At every 5k-step checkpoint from 5k to 30k, we hold the checkpoint,
+critic head, and matched real and generated batches fixed, and replace only M (0) by eight
+independently drawn mixings. The margin under M (0) remains 5.1–5.3 through 25k (4.5 at 30k),
+whereas the margins under fresh draws are approximately zero at every checkpoint. Because only
+the mixing changes, this collapse shows that the fixed head’s real–generated separation does not
+transfer to a fresh measurement basis. This result directly supports its coupling to M (0) .
+Linear probe. We also fit a separate linear classifier to the frozen mixed features at each level to
+distinguish real from generated samples. This classifier is used only as a diagnostic and does not
+update the generator, backbone, mixing, or critic. Beginning at approximately 2.5k steps, real
+and generated samples are harder for a linear classifier to distinguish under M (0) than under
+fresh draws, particularly for the shallow-level features.
+Over the same fixed-mixing run, FID oscillates and later worsens, whereas the margin under the
+fixed training mixing M (0) remains large and nearly stationary. The fresh-draw and linear-probe
+diagnostics show that this separation is specific to the pairing Dϕ ◦ M (0) .
+B.5 Scope of the account
+
+The account makes two claims at different strengths. First, Prop. B.1 shows in a linear surrogate
+why weak-direction residuals persist under a fixed draw and why independent draws remove a
+permanently privileged direction in expectation. The chain-rule bounds of Sec. 3.2 tie the visibility
+and correction of a direction to its gain. Second, the realization-specific co-adaptation of Sec. 3.2,
+in which prolonged optimization under the fixed gain landscape hardens both players around it
+until quality degrades, is a mechanistic reading of the ongoing nonlinear game. It is supported
+jointly by PFUC, the margin, the fresh-draw probes of Sec. B.4, and the fixed-versus-refreshed
+intervention, but none of these alone establishes it.
+
+C Jacobian R1: Analysis and Estimation
+This appendix supports Sec. 3.3. We compare pooled R1 and JR1 in the output space of the
+critic in Sec. C.1, analyze the Rademacher estimator of JR1 in Sec. C.2, and specify its minibatch
+implementation in Sec. C.3.
+All quantities are evaluated at a fixed prompt c, critic parameters ϕ, and mixing M . We use the
+notation of Sec. 3.3, where J(x) ∈ Rn×dx is the input–logit Jacobian with rows gi (x)⊤ , and dx is
+the dimension of the image x. Pooled R1 and JR1 in Eqs. (4) and (5) are the expectations of the
+per-image energies qpool (x) and qJac (x) over real images, scaled by γ/2 and γJ /2. The Jacobian
+is taken through the entire critic, including the frozen encoder F and the mixing M . Freezing
+24
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+their parameters excludes them from optimization, but it does not remove them from the path
+of the input gradient. Because both energies depend on x only through J(x), we also evaluate
+them at an arbitrary matrix J ∈ Rn×dx and write qpool (J) and qJac (J). Both energies are built
+from averages over the n logits. We call this 1/n normalization the averaging convention, and the
+estimator and the minibatch penalty in Sec. C.2–C.3 retain it.
+C.1 Jacobian R1 versus pooled R1
+
+Sec. 3.3 makes three claims about pooled R1. First, pooled R1 penalizes only the direction
+spanned by 1 in the n-dimensional output space, and it leaves the n − 1 orthogonal directions
+unpenalized. Second, a nonzero Jacobian can therefore incur zero pooled penalty. Third, the
+dense loss of Eq. (1) still depends on the sensitivities that pooling neglects. Parts (i)–(iii) of
+Prop. C.1 establish these claims in turn, and each part also states the corresponding property of
+JR1.
+Fix an image x, and abbreviate J = J(x) and gi = gi (x). We use the orthogonal projectors
+onto span{1} and onto its (n − 1)-dimensional orthogonal complement 1⊥ , together with the
+mean gradient:
+Pn
+Π∥ = n1 11⊤ ,
+Π⊥ = In − Π∥ ,
+ḡ = n1 i=1 gi = n1 J ⊤ 1.
+The r-th column jr = ∂D(x)/∂xr of J is the response of the logit vector to the r-th input
+coordinate. We call
+Pdx
+q⊥ (x) = n1 ∥Π⊥ J∥2F = n1 r=1
+∥Π⊥ jr ∥22
+the neglected energy. It measures how strongly input perturbations move the logit vector within
+the n − 1 directions orthogonal to 1.
+Proposition C.1 (Pooled R1 and JR1 in output space).
+satisfies qpool (x) = n1 ∥Π∥ J∥2F , and
+qJac (x) = qpool (x) + q⊥ (x),
+
+(i) Decomposition. The pooled energy
+
+q⊥ (x) = n1
+
+Pn
+
+2
+i=1 ∥gi − ḡ∥2 .
+
+(8)
+
+(ii) Zero set. The pooled energy qpool (J) vanishes exactly on the (n − 1)dx -dimensional subspace
+Z = {J ∈ Rn×dx : J ⊤ 1 = 0}. In contrast, qJac (J) vanishes only at J = 0.
+Pn
+(iii) Dense-loss gradient. Let ℓreal (x) = n1 i=1 ζ(−Di (x)) be the per-image real-image term of
+LD in Eq. (1). Then
+∥∇x ℓreal (x)∥22 ≤ qJac (x).
+(9)
+In contrast, qpool admits no such bound. If the logits Di (x) are not all equal, then ∥∇x ℓreal (x)∥2
+is unbounded as J(x) ranges over Z with D(x) held fixed.
+Proof. Part (i). Since Π∥ J = 1ḡ ⊤ , every row of Π∥ J equals ḡ ⊤ , and the i-th row of Π⊥ J = J −Π∥ J
+P
+equals (gi − ḡ)⊤ . Hence n1 ∥Π∥ J∥2F = ∥ḡ∥22 = qpool (x), and q⊥ (x) = n1 i ∥gi − ḡ∥22 . The deviations
+gi − ḡ sum to zero. Averaging ∥gi ∥22 = ∥ḡ + (gi − ḡ)∥22 over i therefore cancels the cross terms
+and gives qJac (x) = ∥ḡ∥22 + q⊥ (x).
+
+Part (ii). By definition, qpool (J) = n12 ∥J ⊤ 1∥22 vanishes if and only if J ⊤ 1 = 0. This condition
+places each of the dx columns of J in the (n − 1)-dimensional subspace 1⊥ , so dim Z = (n − 1)dx .
+The energy qJac (J) = n1 ∥J∥2F is a scaled squared norm, so it vanishes only at J = 0.
+Part (iii). Let η ∈ Rn collect the logit derivatives ηi = ∂ℓreal /∂Di = − n1 ζ ′ (−Di (x)). The
+chain rule gives ∇x ℓreal (x) = J ⊤ η. The derivative ζ ′ is the logistic function, which takes values
+25
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+in (0, 1), so ∥η∥22 < 1/n. The spectral norm of J is at most its Frobenius norm. Therefore
+∥J ⊤ η∥22 ≤ ∥J∥2F ∥η∥22 ≤ n1 ∥J∥2F = qJac (x), which is Eq. (9). For the second statement, note that
+η depends only on D(x), which is held fixed. The logistic function is strictly increasing. If the
+logits are not all equal, the entries of η are therefore not all equal, and η⊥ = Π⊥ η ̸= 0. Fix a unit
+vector a ∈ Rdx , and let Jt = t η⊥ a⊤ for t > 0. Because 1⊤ η⊥ = 0, we have Jt⊤ 1 = 0, and hence
+⊤
+Jt ∈ Z. Because η⊥
+η = ∥η⊥ ∥22 , we also have Jt⊤ η = t∥η⊥ ∥22 a, whose norm grows without bound
+as t → ∞.
+C.2 Rademacher estimator: unbiasedness and variance
+
+Let v1 , . . . , vP ∈ {−1, +1}n be independent probes, and let each probe have independent,
+equiprobable signs, as in Sec. 3.3. The per-image estimator replaces Ev in Eq. (6) by an average
+over the P probes:
+P
+1 X
+qbP (x) =
+∥J(x)⊤ vp ∥22 .
+nP p=1
+Its factor 1/n follows the averaging convention,
+ so qbP (x) estimates qJac (x). This is the trace
+estimator of Hutchinson [31] for tr J(x)J(x)⊤ = ∥J(x)∥2F , which earlier work also used for
+Jacobian regularization [30, 32]. Prop. C.2 restates its standard properties under the averaging
+convention.
+Proposition C.2 (Unbiasedness and variance). Fix an image x, and write gi = gi (x).
+(i) Unbiasedness. Ev [b
+qP (x)] = qJac (x). If J(x) is differentiable in ϕ, then also Ev [∇ϕ qbP (x)] =
+∇ϕ qJac (x).
+(ii) Variance. The variance over the probes is
+Varv [b
+qP (x)] =
+
+2 X ⊤ 2
+gi gj .
+n2 P
+i̸=j
+
+It vanishes if and only if the per-logit gradients are pairwise orthogonal.
+
+(iii) Relative variance. If J(x) ̸= 0, then Varv [b
+qP (x)] ≤ P2 1 − n1 qJac (x)2 . Equality holds when
+every gi equals ±g for a common vector g ̸= 0.
+Proof. For a single probe v, the identity vi2 = 1 gives
+X
+X
+X
+∥J(x)⊤ v∥22 =
+vi vj gi⊤ gj =
+∥gi ∥22 + 2
+vi vj gi⊤ gj .
+i,j
+
+i
+
+i<j
+
+Each product vi vj with i < j has zero mean and unit variance, and distinct products are uncorrelated.
+P
+Part (i). The cross terms have zero mean, so Ev ∥J(x)⊤ v∥22 = i ∥gi ∥22 = n qJac (x). Averaging
+over the P probes and dividing by n gives the first identity. The probe law is uniform on the finite
+set {−1, +1}n and does not depend on ϕ. The expectation Ev is therefore a finite average, which
+commutes with ∇ϕ .
+Part (ii). The cross terms are uncorrelated and have unit variance. A single probe therefore
+P
+P
+gives Varv ∥J(x)⊤ v∥22 = 4 i<j (gi⊤ gj )2 = 2 i̸=j (gi⊤ gj )2 . The P probes are independent, so
+averaging over them divides this variance by P . The factor 1/n divides it by n2 .
+
+26
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Part (iii). The Cauchy–Schwarz inequality gives (gi⊤ gj )2 ≤ ∥gi ∥22 ∥gj ∥22 for every pair, and it also
+
+P
+P
+2 2
+gives i ∥gi ∥42 ≥ n1
+i ∥gi ∥2 . Hence
+X
+2 X
+2 
+
+X
+1 2
+1 X
+(gi⊤ gj )2 ≤
+n qJac (x)2 .
+∥gi ∥22 −
+∥gi ∥22 = 1 −
+∥gi ∥42 ≤ 1 −
+n
+n
+i
+i
+i
+i̸=j
+
+Substituting this bound into part (ii) gives the claim. If every gi equals ±g, both inequalities hold
+with equality.
+Choice of Rademacher probes. Gaussian probes v ∼ N (0, In ) also satisfy E[vv ⊤ ] = In , so
+they also give an unbiased estimator. For Gaussian probes, however, the diagonal terms vi2 ∥gi ∥22
+P
+fluctuate. At equal probe count, they add n22P i ∥gi ∥42 to the variance of part (ii). Rademacher
+signs remove this term because vi2 = 1 holds exactly.
+C.3 Minibatch implementation and normalization
+
+Consider a minibatch B of real image–prompt pairs (x, c). For each pair, we draw P probes
+vx,1 , . . . , vx,P with the law of Sec. C.2. The probes are independent across pairs, and they are
+drawn afresh at every evaluation of the penalty. The minibatch penalty is
+X
+γJ
+b J = γJ
+R
+qbP (x) =
+1
+2|B|
+2n|B|P
+(x,c)∈B
+
+P
+X X
+
+ 2
+⊤
+∇x vx,p
+D(x) 2 ,
+
+(10)
+
+(x,c)∈B p=1
+
+where D(x) is evaluated
+ at the prompt c paired with x. TheJ second form uses the identity
+⊤
+⊤
+b over the probes and over miniJ(x) v = ∇x v D(x) . By Prop. C.2(i), the expectation of R
+1
+J
+batches drawn from pr is R1 of Eq. (5). The same holds for its gradient with respect to ϕ. The
+probes are independent across images, so the probe noise in Eq. (10) is averaged over the |B|
+images as well as over the P probes.
+Cost and order of operations. Each term of Eq. (10) is one vector–Jacobian product (VJP). A
+⊤
+single backward pass of the scalar vx,p
+D(x) through the critic returns J(x)⊤ vx,p . The estimator
+therefore costs P VJPs per image, whereas the exact penalty costs n VJPs per image (Sec. 3.3).
+Pooled R1 in Eq. (3) backpropagates the scalar n1 1⊤ D(x) in the same way. With P = 1, the two
+penalties therefore have the same cost, and they differ only in the weights of the logit sum. Each
+probe gradient must be squared before the average over probes is taken. Averaging the P probe
+gradients first would give an estimate with expectation qJac (x)/P .
+Lazy scaling and reported coefficients. We apply the lazy regularization of Sec. 2 [16]. On
+bJ . On all other critic
+every klazy -th critic update, the critic objective LD + RD uses RD = klazy R
+1
+updates, RD = 0. Both configurations in Tab. 7 use P = 1 and klazy = 16. The table reports
+γJ as the coefficient of the averaged penalty in Eq. (5), before the factor klazy is applied. The
+reported values, γJ = 7.5 × 10−3 for SDXL and γJ = 7.5 × 10−4 for SD3.5-M, therefore require
+no conversion.
+
+D Related Work
+Few-step distillation of text-to-image diffusion models. Multi-objective or multi-stage training. The existing methods mostly use multiple training objectives and often consist of multiple
+training stages. Hyper-SD employs a six-phase hybrid training pipeline: four stages of trajectorysegmented consistency distillation, followed by human-feedback optimization and DMD-based
+one-step score distillation [39]. For the one-step SDXL model, DMD2 uses a two-stage pipeline
+27
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+consisting of brief regression pretraining followed by joint distribution-matching and adversarial
+training stabilized by a two-timescale update rule [1, Sec. F.4]; DMDX is also a two-stage pipeline,
+consisting of adversarial distillation pretraining on teacher-generated ODE pairs with hybrid
+latent- and pixel-space discriminators, along with adversarial distribution-matching fine-tuning
+[38]. SiDA jointly trains a one-step generator with score-identity and adversarial losses, reusing
+the fake score network’s encoder as a parameter-free discriminator [7]. ADD (SDXL-Turbo) uses
+single-stage joint training with teacher-based score distillation and a DINOv2-feature adversarial
+loss [6]. SDXL-Lightning employs a five-stage progressive distillation pipeline: one MSE-based
+trajectory-distillation stage followed by four adversarial stages [43]. NitroFusion uses dynamic
+adversarial refinement with a pool of conditional and unconditional global–local discriminators,
+relying on a DMD2 one-step student and four-step teacher [9], so separate score-based pretraining is a prerequisite. SenseFlow combines score-based distribution matching, trajectory-based
+intra-segment guidance, and timestep-aware VFM adversarial supervision [44]. SwD produces a
+progressive few-step generator that increases latent resolution across denoising steps, combining
+patch-level MMD with score-based distribution matching and adversarial loss [42]. Adversarial
+objective as a single loss. Both APT [10] and LADD [8] perform latent-space adversarial training
+and derive multilevel discriminator features from pretrained diffusion models. LADD freezes the
+diffusion teacher, attaches discriminator heads to its intermediate features, and uses teachergenerated samples as real targets. APT initializes a separate discriminator from the pretrained
+diffusion model, adds multilevel output heads, and fine-tunes it against real data. D2O [18]
+converts a pretrained diffusion U-Net into a one-step generator through pure adversarial finetuning; it is evaluated only on low-resolution unconditional and class-conditional benchmarks and
+does not address text-to-image synthesis. Unlike APT and LADD, both of which use diffusionbased critics—trainable in APT and frozen in LADD—ROAD uses a frozen foundation model (e.g.,
+DINOv3) with lightweight, prompt-conditioned Transformer heads. Compared with D2O, we
+propose Transformer heads, refreshed mixing, and JR1, thereby scaling pure adversarial training
+to large-scale text-to-image generation.
+Projected GAN and adjacent critic architectures. Convolutional heads over frozen encoders.
+Projected GAN trains shallow convolutional heads over a frozen pretrained encoder, whose
+features are scattered by fixed random cross-channel and cross-scale mixings [11]; StyleGAN-XL
+scales it to ImageNet [55], inheriting Projected GAN’s heads, and StyleGAN-T to text-to-image
+with 1-D convolutional heads over frozen ViT tokens [12]. Every head in this line is convolutional,
+the only reported head comparison being 1-D versus 2-D convolution [12], and positions are
+scored independently, so the critic is vector-valued, a property ROAD keeps and regularizes. As
+far as we know, no work in this line attaches a Transformer head to frozen features. Transformer
+discriminators from scratch. ViTGAN scores a ViT on raw pixels from the class token, stabilized
+by L2 attention with tied query and key projections, and applies spectral normalization only to
+initialize the linear weights [26]. It reports that the vanilla ViT discriminator trains markedly
+worse than the stabilized one. TransGAN’s convolution-free discriminator ingests patches of
+several sizes [56]. Other work pairs Transformer generators with convolutional discriminators or
+embeds attention inside a CNN [57–60]. Our Lipschitz controls build on analyses of attention
+[24, 61], scaled cosine attention [25], and spectral normalization [23]; their combination into the
+projected critic’s ViT head with an explicit bound (Lemma A.1) and its conditioning on individual
+prompt tokens are new.
+Random feature mixing and time-varying discriminators. Fixed random mixing. Projected
+GAN samples the mixing once at initialization and holds it fixed for the whole run [11], and every
+method in that line inherits the choice; the consequence of one draw persisting through long
+28
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+training, a critic that specializes to it, is, to our knowledge, unexamined. Previously, multiplerandom-projection GANs train simultaneous discriminators on a fixed ensemble of input projections [62], as do random-projection ensembles for classification [63]; in both, the set of views
+is fixed in advance. Renewing trainable parameters. The closest precedents do alter the discriminator over time. NitroFusion keeps a pool of trainable heads, samples a subset per iteration,
+and re-initializes a small fraction of it, and SD3.5-Flash follows with stochastic head renewal
+[9, 64]; SDXL-Lightning resets its discriminator between progressive-distillation stages rather
+than within one [43]. Outside GANs, re-initializing trainable parameters is the standard remedy
+for lost plasticity, through last-layer resets, recycling of dormant neurons, shrink-and-perturb,
+and continual backpropagation [65–68]. Our ROAD instead re-draws the frozen measurement
+basis, the random mixings, at deterministic intervals while every trainable parameter persists,
+so it targets not lost plasticity in the head but the head’s specialization to a single persistent
+realization.
+Discriminator gradient regularization. Zero-centered penalties in GANs. Zero-centered
+discriminator-gradient penalties stabilize GAN training and admit local convergence analyses
+under suitable assumptions [15, 69], and R3GAN combines R1 and R2 [70]. D2O applies pooled
+R1 to the averaged logit [18], ADD and P2D regularize in feature space [6, 47], and APT uses a
+finite-difference approximation [10]. Each constrains a scalar critic output, or an aggregate of
+a vector-valued one, which is the assumption our ROAD removes. Jacobian regularization in
+classification. Novak et al. [29] study the empirical relationship between input–output Jacobian
+sensitivity and generalization, whereas Jakubovitz and Giryes [71] explicitly regularize the logit
+Jacobian to improve adversarial robustness, and Varga et al. [30], Hoffman et al. [32] develop
+efficient randomized Jacobian regularization. We apply a squared Jacobian-norm penalty to real
+images in a dense adversarial game, motivated specifically by the limitation of pooled R1, which
+aggregates the vector-valued logit (Sec. 3.3). Through Rademacher Hutchinson estimation [31]
+we recover the Jacobian energy in expectation with one input VJP per probe.
+
+E Implementation Details
+E.1 Critic design
+
+This subsection specifies the critic heads of Sec. 3.1. The critic has one head per feature level,
+so it has L = 4 heads (Sec. 2). Head ℓ reads the mixed tokens fˆℓ of Eq. (2), which the random
+mixing computes from the features of the frozen encoder F (Sec. B.1).
+Level and depth schedules. Let LF be the number of blocks of the frozen encoder, indexed from
+0 to LF − 1. The features fℓ of Eq. (2) are the tokens output by block tℓ of F , and the head of
+level ℓ has Bℓ Transformer blocks, where
+j ℓL k
+
+F
+tℓ =
+− 1,
+Bℓ = min L − ℓ + 1, 4 ,
+ℓ = 1, . . . , L.
+L
+
+The first rule divides F into L contiguous spans of equal length and taps the last block of each
+span, so the deepest level always taps the final block, tL = LF − 1. The second rule gives the
+deepest level a single block, because its tokens are already highly semantic and need only light
+adaptation. The depth then increases by one per level toward the shallowest level, which receives
+the most reorganization. The cap of four blocks keeps the heads shallow and limits the number of
+factors in the Lipschitz bound of Eq. (7). For the configuration used throughout the paper, DINOv3
+ViT-B with LF = 12, the taps are (2, 5, 8, 11), and the depths are (B1 , . . . , B4 ) = (4, 3, 2, 1), which
+29
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+gives ten trainable blocks in total. Applied to a 24-block ViT-L, the same rule gives the taps
+(5, 11, 17, 23). The depths depend only on L, so they are unchanged.
+
+Transformer block. A block follows the pre-norm Transformer design. It contains a self-attention
+branch followed by an FFN branch, and the first block of every head contains a cross-attention
+branch between the two. The block departs from the standard design in four ways. First,
+RMSNorm replaces LayerNorm. Second, queries and keys have width d/2, where d is the token
+width. Third, the FFN uses GELU with an expansion ratio of 2 instead of 4. Fourth, self- and
+cross-attention use cosine attention with a clamped temperature. All learned linear maps of the
+head are spectrally normalized (Sec. 3.1), and token positions are encoded with rotary position
+embeddings (Tab. 7). Sec. A analyzes the resulting head.
+
+Cross-attention. The cross-attention branch has the same cosine form. Its queries are the patch
+tokens of the level, and its keys and values are computed from the prompt. The summary token is
+excluded from the queries, so conditioning acts on the patch tokens only. The token sequences of
+all text encoders are concatenated along the channel axis into a single sequence and normalized
+without affine parameters. Two spectrally normalized linear maps then project this sequence to
+the widths of the visual queries and values. Each level has its own pair of text projections, so
+different levels can read the same prompt differently.
+Attention temperature. Each attention head h has a learnable temperature sh . It is stored
+in the log domain, initialized at log sinit , and clamped at log smax before exponentiation, with
+sinit = 10 and smax = 100. This parametrization guarantees 0 < sh ≤ smax . Queries and keys are
+ℓ2 -normalized, the normalized queries are multiplied by sh , and the result is passed to scaled
+dot-product attention. Normalization, scaling, and attention are computed in single precision and
+cast back to the training precision. This keeps the clamp exact under mixed-precision training.
+Residual scales and gate. Each self-attention and FFN branch of block b has its own learnable
+(b)
+(b)
+per-channel scale, αsa ∈ Rd or αffn ∈ Rd . For example, the self-attention branch maps its input X
+
+(b)
+to X + αsa ⊙ SA RMSNorm(X) , where SA is the cosine self-attention sublayer and the product
+acts on the channels of every token. Both scales are initialized to the constant 1/Bℓ . A head of Bℓ
+blocks therefore starts as a small perturbation of the identity whose size is set by its depth, and
+Sec. A shows that this initialization keeps the bound of Eq. (7) below a constant that does not
+depend on the depth. The cross-attention branch has the same form with a gate αca in place of the
+residual scale. The gate is initialized to zero, so conditioning contributes nothing at initialization.
+The output projection of the cross-attention branch is initialized normally (Sec. E.3), so the gate
+receives a nonzero gradient from the first update.
+Logit head. Every head ends in a final RMSNorm and a linear logit head, which applies one
+spectrally normalized linear map to each token independently. Each patch token and the summary
+token therefore yields one logit. Level ℓ thus emits Nℓ logits, and concatenating the L levels gives
+P
+the n = ℓ Nℓ logits of Eq. (1). We also implemented a convolutional logit head. It reshapes the
+patch tokens to their spatial grid and applies consecutive spectrally normalized 4 × 4 grouped
+convolutions, which reduce the grid to a 5 × 5 logit map. In this head, the summary token can
+contribute one further logit through its own linear map. In our experiments, the two logit heads
+performed comparably. We therefore report only the linear head, which is also the head analyzed
+in Sec. A.
+E.2 Dataset and evaluation protocols
+
+Real-image training set. We use the fixed dataset of 500K real image–caption pairs constructed
+by DMD2 [1] from LAION-Aesthetics 5.5+ [34] for both SDXL and SD3.5-M. The dataset discards
+30
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+unsafe images and images whose width or height is below 1024 pixels. Model-specific decoding,
+resizing, and feature extraction are applied only after sampling from this common pool.
+
+COCO evaluation sets. For both models, we follow the DMD2 SDXL protocol without resampling
+its prompts or reference images. We use the fixed draw of 10K distinct images from the COCO-2014
+validation set and one associated caption per image, as stored in the coco10k/all_prompts.pkl
+file and paired coco10k/subset directory. We generate one 1024 × 1024 image per prompt. The
+prompt order and sampling seeds are fixed and shared by all methods.
+
+FID and CLIP score. We compute FID with the DMD2 implementation of clean-fid in its clean
+mode. Before Inception feature extraction, the longer spatial dimension is center-cropped to
+form a square and the image is resized to 512 × 512 with Lanczos interpolation. The resulting
+FID compares 10K generated images with their corresponding 10K real images. We compute
+CLIP score with the DMD2 evaluator for both models. It center-crops each generated image,
+resizes it to 256 × 256, and applies the OpenCLIP ViT-g/14 model pretrained on LAION-2B
+(laion2b_s12b_b42k). The text encoder receives the original caption prefixed by “A photo depicts”.
+We report the mean cosine similarity over all generated image–caption pairs.
+Auxiliary metrics. All auxiliary COCO metrics use the same generated images and the unmodified captions used by the corresponding FID evaluation. We report the mean raw score
+of LAION-Aesthetics Predictor V2, the official HPSv2 score [37], and the score produced by
+yuvalkirstain/PickScore_v1 [36]. HPSv2 and PickScore are shown on the ×100 scale used in the
+tables. ImageReward is the mean raw score from ImageReward-v1.0 [40]. GenEval [41], reported
+only for SD3.5-M, is evaluated separately because it defines its own prompt suite. We use the
+released 553 prompts, generate four images per prompt, run the official Mask2Former/OpenCLIP
+evaluator with its default thresholds, and report the unweighted mean accuracy over its six
+compositional tasks.
+Checkpoint selection. We evaluate ROAD checkpoints every 500 training steps and select the
+checkpoint with the lowest FID. Every other metric in a row is computed from that same checkpoint;
+we never select a separate checkpoint for alignment, aesthetics, human preference, or GenEval.
+Public baselines are evaluated with the same prompt files, reference images, preprocessing, metric
+implementations, and reporting scales as the corresponding ROAD model.
+E.3 Training hyperparameters
+
+Tab. 7 lists the training configurations of SDXL and SD3.5-M. On SDXL the critic scores the
+summary (cls) token alongside the patch tokens, the register tokens of DINOv3 are dropped, the
+cross-attention gate is zero-initialized while its output projection is normally initialized, and the
+critic and student are updated at a 1:1 ratio. Each of the four projected feature levels receives
+its own head, with depths decreasing from shallow to deep, Bℓ =(4, 3, 2, 1): shallower backbone
+representations receive more trainable reorganization steps, while already highly semantic deep
+representations need only light adaptation; every head ends in a token-wise linear logit map
+(block structure in Sec. A). SD3.5-M uses the same head design as SDXL.
+
+31
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Table 7. Training configurations of SDXL and SD3.5-M.
+Setting
+
+SDXL
+
+SD3.5-M
+
+Teacher model
+Teacher arch.
+Conditioning timestep / σ
+GPUs × batch
+G learning rate
+D learning rate
+Optimizer
+
+SDXL-Base-1.0
+UNet
+t=999
+8×8 = 64
+5×10−7
+5×10−6
+AdamW, β=(0, 0.99), no weight
+decay
+10 / 10
+RoPE / SN
+5k
+γJ =7.5×10−3 with one
+Rademacher probe; lazy interval
+klazy =16.
+
+SD3.5-Medium
+MMDiT
+σ=1.0
+8×4 = 32
+5×10−7
+5×10−6
+AdamW, β=(0, 0.99), no weight
+decay
+1.0 / 10.0, global L2 norm
+RoPE / SN
+5k
+γJ =7.5×10−4 with one
+Rademacher probe; lazy interval
+klazy =16.
+
+Gradient clipping (G / D)
+Position / linear norm
+Refresh interval τ
+Gradient penalty
+
+F Qualitative Results
+F.1 Prompts for Qualitative Figures
+We use the following prompts for Fig. 1, ordered by the top-left corner of each image, from top to bottom
+and then left to right:
+• A steampunk woman wearing brass goggles stands by a sunlit window in an ornate Victorian room,
+beside a large vintage mechanical instrument.
+• bedroom melting into the galaxy, penthouse apartment bedroom with big windows, unsplash, photo of
+the day
+• mystical fantasy cat of many colors
+• Ship in the form of a fish tank with fish and corals
+• crowd of people on top of a skyscraper at night standing near a spotlight cityscape around them, from
+high angle looking down on rooftop, bladerunner
+• Photo English country palace of aristocrats on a background of nature painted in watercolor on paper
+• a unicorn standing in a meadow, morning sun in the background.
+• concept art of a handsome and regal looking evil sorcerer with a circlet of thorns on his head, magic
+and lightning
+• A glass teapot filled with blooming jasmine tea on a wooden table by a rainy window.
+• A teddy bear reading a newspaper on a park bench.
+
+The prompts for the SDXL comparison in Fig. 11, from top to bottom, are:
+• isometric beach scenery
+• Russian-inspired building with towers and spires, smokestacks spewing smoke in the background against a red sky.
+• A cute mouse with a dress in a kitchen, fantasy, cinematic, door
+• An old man playing chess against a robot.
+• steampunk chameleon automaton bot, close up, realistic, highly detail
+• An oil painting of a young woman dressed in a flowing, white dress sitting on a chair with a
+red drape. An easel rests on her knees and she is evidently drawing. She is gazing directly at
+the observer.
+The prompts for the SD3.5-M comparison in Fig. 12, from top to bottom, are:
+• an anthropomorphic owl courier, monochromatic with subtle red accents
+32
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+• A futuristic city with flying cars, tall glass towers covered in plants, and a large park in the
+center, bright daylight.
+• A bookshelf filled with colorful books, a potted plant and a small globe.
+• A photo of an cosplay girl dressed as a fantasy warrior, with a full suit of armor and a sword
+at her side, standing on a hilltop with a dramatic sunset behind her
+• bedroom melting into the galaxy, penthouse apartment bedroom with big windows, unsplash,
+photo of the day
+• A teddy bear reading a newspaper on a park bench.
+
+33
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+F.2 Qualitative Samples from ROAD
+
+Figures 9 and 10 show qualitative generations from ROAD distilled on SDXL and SD3.5-M,
+respectively.
+
+Figure 9. ROAD samples on SDXL. Qualitative generations from the distilled model.
+
+34
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+Figure 10. ROAD samples on SD3.5-M. Qualitative generations from the distilled model.
+
+35
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+
+F.3 Qualitative Comparison with Other Distillation Methods
+isometric beach scenery
+
+Russian-inspired building with towers and spires, smokestacks spewing smoke in the background against a red
+sky.
+
+A cute mouse with a dress in a kitchen, fantasy, cinematic, door
+
+An old man playing chess against a robot.
+
+steampunk chameleon automaton bot, close up, realistic, highly detail
+
+An oil painting of a young woman dressed in a flowing, white dress sitting on a chair with a red drape. An easel
+rests on her knees and she is evidently drawing. She is gazing directly at the observer.
+
+SDXL
+
+Hyper-SDXL
+
+DMD2
+
+NitroSD-Realism
+
+ROAD
+
+Figure 11. Qualitative SDXL comparison under shared prompts. The SDXL teacher uses 40
+inference steps; all four distilled methods use one step.
+
+36
+
+ROAD: Modern Adversarial Training for One-Step Distillation
+an anthropomorphic owl courier, monochromatic with subtle red accents
+
+A futuristic city with flying cars, tall glass towers covered in plants, and a large park in the center, bright daylight.
+
+A bookshelf filled with colorful books, a potted plant and a small globe.
+
+A photo of an cosplay girl dressed as a fantasy warrior, with a full suit of armor and a sword at her side, standing
+on a hilltop with a dramatic sunset behind her
+
+bedroom melting into the galaxy, penthouse apartment bedroom with big windows, unsplash, photo of the day
+
+A teddy bear reading a newspaper on a park bench.
+
+SD3.5-M
+
+40 steps / 80 NFE
+
+SiD-DiT
+
+4 steps / 4 NFE
+
+SwD
+
+4 steps / 4 NFE
+
+SenseFlow
+
+4 steps / 4 NFE
+
+ROAD
+
+1 step / 1 NFE
+
+Figure 12. Qualitative SD3.5-M comparison under shared prompts. Inference steps and
+network evaluations (NFE) are given below the columns.
+
+37
+
+
